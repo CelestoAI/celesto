@@ -17,7 +17,14 @@ from rich.text import Text
 
 from celesto._cloud import _CloudComputer
 from celesto.cli._credentials import read_credentials
-from celesto.cli.output import console_stderr, console_stdout, emit_error, emit_json, render_error
+from celesto.cli.output import (
+    console_stderr,
+    console_stdout,
+    emit_error,
+    emit_json,
+    format_ram_gb,
+    render_error,
+)
 
 
 class CIError(Exception):
@@ -248,7 +255,9 @@ def run_runners_list(*, json_output: bool) -> int:
         return 0
     print(f"{'LABEL':<18}  {'VCPU':>4}  {'RAM':>7}  {'DISK':>8}")
     for runner in data["runners"]:
-        ram, disk = _gib(runner["ram_mb"]), _gib(runner["disk_size_mb"])
+        ram_gb = runner.get("ram_gb")
+        ram = f"{ram_gb} GB" if ram_gb is not None else format_ram_gb(runner["ram_mb"])
+        disk = _gib(runner["disk_size_mb"])
         print(f"{runner['label']:<18}  {runner['vcpus']:>4}  {ram:>7}  {disk:>8}")
     return 0
 

@@ -24,6 +24,12 @@ from rich.panel import Panel
 from rich.text import Text
 
 
+def format_ram_gb(ram_mib: int) -> str:
+    """Format a memory allocation in decimal GB for terminal output."""
+    gb = ram_mib * 2**20 / 1_000_000_000
+    return f"{gb:.2f}".rstrip("0").rstrip(".") + " GB"
+
+
 def console_stdout() -> Console:
     """Return the Rich console configured for standard output."""
     return Console()
