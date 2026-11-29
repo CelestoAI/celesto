@@ -8,7 +8,7 @@ from celesto import CloudComputer
 
 def run_cloud_computer(args: SimpleNamespace) -> int:
     from celesto.cli.main import _emit_cli_error, _emit_command_result
-    from celesto.cli.output import emit_json, format_ram_gb
+    from celesto.cli.output import emit_json, format_size_gb
 
     action = args.computer_action
     command = f"computer.{action}"
@@ -51,7 +51,7 @@ def run_cloud_computer(args: SimpleNamespace) -> int:
                 for row in rows:
                     print(
                         f"{row['computer_id']}\t{row['status']}\t{row['vcpus']} vCPUs"
-                        f"\t{format_ram_gb(int(row['ram_mb']))} RAM"
+                        f"\t{format_size_gb(int(row['ram_mb']))} RAM"
                     )
                 if not rows:
                     print("No cloud computers found.")
@@ -70,7 +70,9 @@ def run_cloud_computer(args: SimpleNamespace) -> int:
             else:
                 for key, value in computer.items():
                     if key == "ram_mb":
-                        print(f"RAM: {format_ram_gb(int(value))}")
+                        print(f"RAM: {format_size_gb(int(value))}")
+                    elif key == "disk_size_mb":
+                        print(f"Disk: {format_size_gb(int(value))}")
                     else:
                         print(f"{key}: {value}")
         elif action == "run":

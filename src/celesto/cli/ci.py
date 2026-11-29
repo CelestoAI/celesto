@@ -22,7 +22,7 @@ from celesto.cli.output import (
     console_stdout,
     emit_error,
     emit_json,
-    format_ram_gb,
+    format_size_gb,
     render_error,
 )
 
@@ -215,10 +215,6 @@ def _handler(command: str) -> Callable[[Callable[..., int]], Callable[..., int]]
     return wrap
 
 
-def _gib(megabytes: int) -> str:
-    return f"{megabytes / 1024:g} GiB"
-
-
 def _status_text(status: str) -> Text:
     """Keep the API's status readable even without color."""
     styles = {
@@ -256,8 +252,9 @@ def run_runners_list(*, json_output: bool) -> int:
     print(f"{'LABEL':<18}  {'VCPU':>4}  {'RAM':>7}  {'DISK':>8}")
     for runner in data["runners"]:
         ram_gb = runner.get("ram_gb")
-        ram = f"{ram_gb} GB" if ram_gb is not None else format_ram_gb(runner["ram_mb"])
-        disk = _gib(runner["disk_size_mb"])
+        disk_gb = runner.get("disk_size_gb")
+        ram = f"{ram_gb} GB" if ram_gb is not None else format_size_gb(runner["ram_mb"])
+        disk = f"{disk_gb} GB" if disk_gb is not None else format_size_gb(runner["disk_size_mb"])
         print(f"{runner['label']:<18}  {runner['vcpus']:>4}  {ram:>7}  {disk:>8}")
     return 0
 
