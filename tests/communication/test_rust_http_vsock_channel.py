@@ -959,11 +959,16 @@ def _unix_guest(handlers, *, raw=False):
                         else:
                             requests.append(_read_http_request(conn))
                             conn.sendall(handler)
-                        conn.shutdown(socket.SHUT_WR)
+                        try:
+                            conn.shutdown(socket.SHUT_WR)
+                        except OSError as exc:
+                            if exc.errno == errno.ENOTCONN:
+                                return  # Darwin reports an already closed peer here.
+                            raise
                         assert conn.recv(1) == b"", "client retained its connection"
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # Expected when a bounded reader rejects a reply early.
-                except BaseException as exc:
+                except (Exception, pytest.fail.Exception) as exc:
                     errors.put(exc)
 
             def accept():
@@ -973,7 +978,7 @@ def _unix_guest(handlers, *, raw=False):
                         worker = threading.Thread(target=serve, args=(conn, handler))
                         workers.append(worker)
                         worker.start()
-                except BaseException as exc:
+                except (Exception, pytest.fail.Exception) as exc:
                     errors.put(exc)
 
             thread = threading.Thread(target=accept)
@@ -1233,11 +1238,15 @@ def test_native_exec_timeout_phases_and_cleanup(tmp_path, phase):
             thread.join(2)
 
 
-def test_native_exec_missing_socket_preserves_errno(tmp_path):
+def test_native_exec_missing_socket_preserves_errno():
     from celesto_core import guest_exec
 
-    with pytest.raises(FileNotFoundError) as caught:
-        guest_exec.request(str(tmp_path / "missing"), 1024, b"{}", 1.0, 2.0, 1024)
+    # macOS's pytest temporary directory can exceed sockaddr_un.sun_path.
+    with (
+        tempfile.TemporaryDirectory(prefix="missing-", dir="/tmp") as directory,
+        pytest.raises(FileNotFoundError) as caught,
+    ):
+        guest_exec.request(str(Path(directory) / "sock"), 1024, b"{}", 1.0, 2.0, 1024)
     assert caught.value.errno == errno.ENOENT
     assert str(caught.value) == str(FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT)))
 
@@ -1267,16 +1276,14 @@ def test_exec_ignores_bytes_after_declared_body(exec_route):
             http.client.IncompleteRead,
             "IncompleteRead(0 bytes read)",
         ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n5\r\nabc",
+            http.client.IncompleteRead,
+            "IncompleteRead(2 bytes read)",
+        ),
     ],
 )
-def test_exec_malformed_response_exact_errors(exec_route, request, response, exception, message):
-    if exec_route:
-        request.node.add_marker(
-            pytest.mark.xfail(
-                strict=True,
-                reason="Exact malformed-response error parity is required before native activation",
-            )
-        )
+def test_exec_malformed_response_exact_errors(exec_route, response, exception, message):
     with _unix_guest([response]) as (path, _):
         with pytest.raises(exception) as caught:
             RustHttpVsockChannel.from_uds(path).run("true")
@@ -1284,7 +1291,8 @@ def test_exec_malformed_response_exact_errors(exec_route, request, response, exc
 
 
 @pytest.mark.parametrize("phase", ["total_write", "response_read"])
-def test_exec_large_submission_preserves_timeout_phases(exec_route, phase):
+@pytest.mark.parametrize("receive_bytes", [1024, 16384])
+def test_exec_large_submission_preserves_timeout_phases(exec_route, phase, receive_bytes):
     from celesto_core import guest_exec
 
     body = json.dumps({"command": "x" * (1024 * 1024)}).encode()
@@ -1308,16 +1316,21 @@ def test_exec_large_submission_preserves_timeout_phases(exec_route, phase):
         )
         requests.append((method, path, b""))
         received = len(first)
+        started = time.monotonic()
+        upload_seconds = 0.65 if write_timeout else 0.3
         try:
             while received < size:
-                chunk = conn.recv(min(16384, size - received))
+                chunk = conn.recv(min(receive_bytes, size - received))
                 if not chunk:
                     break
                 received += len(chunk)
                 if write_timeout:
                     conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+                # Pace bytes, not recv calls: packet sizes differ across OSes.
                 # gstack-timing-ok: controlled peer backpressure is the timeout condition.
-                time.sleep(0.01 if write_timeout else 0.005)
+                delay = started + upload_seconds * received / size - time.monotonic()
+                if delay >= 0.01:
+                    time.sleep(delay)
             if received == size:
                 if not write_timeout:
                     # gstack-timing-ok: this is guest response latency, after its upload phase.
@@ -1366,3 +1379,250 @@ def test_native_exec_preserves_backlog_error():
                 with pytest.raises(BlockingIOError) as caught:
                     guest_exec.request(path, 1024, b"{}", 0.2, 0.5, 1024)
                 assert caught.value.errno == errno.EAGAIN
+
+
+@pytest.mark.parametrize("header", ["Content-Length", "x-celesto-file-size"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "+11",
+        "1_1",
+        "00011",
+        "-0",
+        " +11 ",
+        "\xa011\xa0",
+        "++11",
+        "1__1",
+        "11_",
+        "+_11",
+        "-11",
+        "bad",
+    ],
+)
+def test_exec_size_headers_preserve_python_integer_rules(exec_route, header, value):
+    payload = b'{"ok":true}'
+    response = (
+        f"HTTP/1.1 200 OK\r\n{header}: {value}\r\nConnection: close\r\n\r\n".encode("latin1")
+        + payload
+    )
+    with _unix_guest([response]) as (path, _):
+        channel = RustHttpVsockChannel.from_uds(path)
+        if value in ("++11", "1__1", "11_", "+_11", "-11", "bad"):
+            message = (
+                f"guest agent returned negative {header} for POST /exec"
+                if value == "-11"
+                else f"guest agent returned invalid {header} for POST /exec: {value!r}"
+            )
+            with pytest.raises(CelestoError) as caught:
+                channel.run("true")
+            assert str(caught.value) == message
+        elif header == "Content-Length" and value == "-0":
+            with pytest.raises(json.JSONDecodeError):
+                channel.run("true")
+        else:
+            assert channel.run("true").exit_code == -1
+
+
+@pytest.mark.parametrize("header", ["Content-Length", "x-celesto-file-size"])
+def test_exec_repeated_size_headers_preserve_combined_error(exec_route, header):
+    response = f"HTTP/1.1 200 OK\r\n{header}: 11\r\n{header}: 11\r\n\r\n".encode() + b'{"ok":true}'
+    with _unix_guest([response]) as (path, _), pytest.raises(CelestoError) as caught:
+        RustHttpVsockChannel.from_uds(path).run("true")
+    assert str(caught.value) == (f"guest agent returned invalid {header} for POST /exec: '11, 11'")
+
+
+@pytest.mark.parametrize("digits_limit", [0, 640])
+@pytest.mark.parametrize("header", ["Content-Length", "x-celesto-file-size"])
+def test_exec_size_headers_preserve_integer_digit_limit(exec_route, header, digits_limit):
+    value = "1" + "0" * 640
+    response = f"HTTP/1.1 200 OK\r\n{header}: {value}\r\n\r\n".encode()
+    original = sys.get_int_max_str_digits()
+    try:
+        sys.set_int_max_str_digits(digits_limit)
+        with _unix_guest([response]) as (path, _), pytest.raises(CelestoError) as caught:
+            RustHttpVsockChannel.from_uds(path).run("true")
+        expected = (
+            f"guest agent returned invalid {header} for POST /exec: {value!r}"
+            if digits_limit
+            else "guest agent response for POST /exec exceeded 8388608 bytes"
+        )
+        assert str(caught.value) == expected
+    finally:
+        sys.set_int_max_str_digits(original)
+
+
+@pytest.mark.parametrize("fragment_size", [1, 7])
+def test_exec_fragmented_truncated_chunk_keeps_only_complete_chunks(exec_route, fragment_size):
+    response = (
+        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"2\r\nok\r\n5\r\nabc"
+    )
+
+    def fragmented(conn, requests):
+        requests.append(_read_http_request(conn))
+        for start in range(0, len(response), fragment_size):
+            conn.sendall(response[start : start + fragment_size])
+            # gstack-timing-ok: exercise partial headers/chunks across socket reads.
+            time.sleep(0.001)
+
+    with (
+        _unix_guest([fragmented], raw=True) as (path, _),
+        pytest.raises(http.client.IncompleteRead) as caught,
+    ):
+        RustHttpVsockChannel.from_uds(path).run("true")
+    assert caught.value.partial == b"ok"
+    assert caught.value.expected is None
+    assert str(caught.value) == "IncompleteRead(2 bytes read)"
+
+
+@pytest.mark.parametrize("ending", [b"", b"\r", b"\r\n"])
+def test_exec_accepts_eof_after_zero_chunk(exec_route, ending):
+    response = (
+        b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{"ok":true}\r\n0' + ending
+    )
+    with _unix_guest([response]) as (path, _):
+        assert RustHttpVsockChannel.from_uds(path).run("true").exit_code == -1
+
+
+def test_exec_invalid_chunk_size_retains_complete_chunks(exec_route):
+    response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nwrong\r\n"
+    with _unix_guest([response]) as (path, _), pytest.raises(http.client.IncompleteRead) as caught:
+        RustHttpVsockChannel.from_uds(path).run("true")
+    assert caught.value.partial == b"hello"
+    assert caught.value.expected is None
+
+
+@pytest.mark.parametrize("length", ["", "bad", "11", "0"])
+@pytest.mark.parametrize("ending", [b"", b"\r", b"\r\n"])
+def test_exec_eof_during_headers_preserves_python_result(exec_route, length, ending):
+    response = f"HTTP/1.1 200 OK\r\nContent-Length: {length}".encode() + ending
+    with _unix_guest([response]) as (path, _):
+        channel = RustHttpVsockChannel.from_uds(path)
+        if length in ("", "bad"):
+            with pytest.raises(CelestoError) as caught:
+                channel.run("true")
+            assert str(caught.value) == (
+                f"guest agent returned invalid Content-Length for POST /exec: {length!r}"
+            )
+        elif length == "11":
+            with pytest.raises(http.client.IncompleteRead) as caught:
+                channel.run("true")
+            assert caught.value.partial == b""
+            assert caught.value.expected == 11
+        else:
+            with pytest.raises(json.JSONDecodeError):
+                channel.run("true")
+
+
+@pytest.mark.parametrize("kind", ["status line", "header line"])
+@pytest.mark.parametrize("line_size", [65536, 65537])
+def test_exec_preserves_unterminated_header_line_limits(exec_route, kind, line_size):
+    prefix = b"HTTP/1.1 200 " if kind == "status line" else b"X-Test: "
+    line = prefix + b"a" * (line_size - len(prefix))
+    response = line if kind == "status line" else b"HTTP/1.1 200 OK\r\n" + line
+    with _unix_guest([response]) as (path, _):
+        if line_size > 65536:
+            with pytest.raises(http.client.LineTooLong) as caught:
+                RustHttpVsockChannel.from_uds(path).run("true")
+            assert str(caught.value) == str(http.client.LineTooLong(kind))
+        else:
+            with pytest.raises(json.JSONDecodeError):
+                RustHttpVsockChannel.from_uds(path).run("true")
+
+
+@pytest.mark.parametrize("status,limit", [(200, 8 * 1024 * 1024), (500, 1024 * 1024)])
+def test_exec_chunked_body_cap_precedes_invalid_trailers(exec_route, status, limit):
+    from celesto.exceptions import GuestResponseTooLargeError
+
+    response = (
+        f"HTTP/1.1 {status} reply\r\nTransfer-Encoding: chunked\r\n\r\n{limit + 1:x}\r\n".encode()
+        + b"x" * (limit + 1)
+        + b"\r\n0\r\nX-Test: "
+        + b"a" * 65536
+        + b"\r\n\r\n"
+    )
+    with _unix_guest([response]) as (path, _), pytest.raises(GuestResponseTooLargeError) as caught:
+        RustHttpVsockChannel.from_uds(path).run("true")
+    assert caught.value.status_code == status
+    assert caught.value.limit_bytes == limit
+
+
+@pytest.mark.parametrize("kind", ["status line", "header line", "chunk size", "trailer line"])
+@pytest.mark.parametrize("line_size", [65535, 65536, 65537])
+def test_exec_preserves_http_line_limits(exec_route, kind, line_size):
+    payload = b'{"ok":true}'
+    if kind == "status line":
+        prefix = b"HTTP/1.1 200 "
+        response = prefix + b"a" * (line_size - len(prefix) - 2) + b"\r\n\r\n" + payload
+    elif kind == "header line":
+        prefix = b"X-Test: "
+        response = (
+            b"HTTP/1.1 200 OK\r\n"
+            + prefix
+            + b"a" * (line_size - len(prefix) - 2)
+            + b"\r\n\r\n"
+            + payload
+        )
+    else:
+        head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        if kind == "chunk size":
+            response = head + b"0" * (line_size - 3) + b"b\r\n" + payload + b"\r\n0\r\n\r\n"
+        else:
+            prefix = b"X-Test: "
+            response = (
+                head
+                + b"b\r\n"
+                + payload
+                + b"\r\n0\r\n"
+                + prefix
+                + b"a" * (line_size - len(prefix) - 2)
+                + b"\r\n\r\n"
+            )
+    with _unix_guest([response]) as (path, _):
+        if line_size > 65536:
+            with pytest.raises(http.client.LineTooLong) as caught:
+                RustHttpVsockChannel.from_uds(path).run("true")
+            assert str(caught.value) == str(http.client.LineTooLong(kind))
+        else:
+            assert RustHttpVsockChannel.from_uds(path).run("true").exit_code == -1
+
+
+@pytest.mark.parametrize("padding", [0, 17])
+def test_exec_padded_chunk_size_preserves_completed_partial(exec_route, padding):
+    response = (
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + b"0" * padding
+        + b"5\r\nhello\r\n5\r\nabc"
+    )
+    with _unix_guest([response]) as (path, _), pytest.raises(http.client.IncompleteRead) as caught:
+        RustHttpVsockChannel.from_uds(path).run("true")
+    assert caught.value.partial == b"hello"
+    assert caught.value.expected is None
+
+
+@pytest.mark.parametrize("kind", ["headers", "interim responses", "trailers"])
+@pytest.mark.parametrize("overflow", [False, True])
+def test_exec_preserves_http_count_limits(exec_route, kind, overflow):
+    payload = b'{"ok":true}'
+    if kind == "headers":
+        count = 100 if overflow else 99
+        response = b"HTTP/1.1 200 OK\r\n" + b"X: a\r\n" * count + b"\r\n" + payload
+    elif kind == "interim responses":
+        count = 100 if overflow else 99
+        response = b"HTTP/1.1 100 Continue\r\n\r\n" * count + b"HTTP/1.1 200 OK\r\n\r\n" + payload
+    else:
+        count = 101 if overflow else 100
+        response = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n"
+            + payload
+            + b"\r\n0\r\n"
+            + b"discarded\r\n" * count
+            + b"\r\n"
+        )
+    with _unix_guest([response]) as (path, _):
+        if overflow:
+            with pytest.raises(http.client.HTTPException) as caught:
+                RustHttpVsockChannel.from_uds(path).run("true")
+            assert str(caught.value) == f"got more than 100 {kind}"
+        else:
+            assert RustHttpVsockChannel.from_uds(path).run("true").exit_code == -1

@@ -275,7 +275,7 @@ fn guest_exec_request(
     body: &[u8],
     connect_timeout: f64,
     request_timeout: f64,
-    max_bytes: usize,
+    limits: (usize, usize),
 ) -> PyResult<(u16, pyo3::Py<pyo3::types::PyBytes>)> {
     use crate::guest_exec::Error;
     let (status, data) = py
@@ -286,7 +286,7 @@ fn guest_exec_request(
                 body,
                 connect_timeout,
                 request_timeout,
-                max_bytes,
+                limits,
             )
         })
         .map_err(|error| match error {
@@ -300,6 +300,8 @@ fn guest_exec_request(
             Error::TooLarge { status, limit } => GuestExecError::new_err(("size", status, limit)),
             Error::Handshake(line) => GuestExecError::new_err(("handshake", line)),
             Error::InvalidSize { name, value } => GuestExecError::new_err(("header", name, value)),
+            Error::LineTooLong(kind) => GuestExecError::new_err(("line", kind)),
+            Error::Protocol(message) => GuestExecError::new_err(("http", message)),
             Error::Incomplete { partial, expected } => GuestExecError::new_err((
                 "incomplete",
                 pyo3::types::PyBytes::new(py, &partial).unbind(),
@@ -322,7 +324,7 @@ fn guest_exec_request(
     _body: &[u8],
     _connect_timeout: f64,
     _request_timeout: f64,
-    _max_bytes: usize,
+    _limits: (usize, usize),
 ) -> PyResult<(u16, Vec<u8>)> {
     Err(pyo3::exceptions::PyOSError::new_err(
         "Not available on this platform",

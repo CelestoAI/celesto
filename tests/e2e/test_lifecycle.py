@@ -112,7 +112,7 @@ def test_exec(vm: Celesto, e2e_variant, native_exec, monkeypatch, tmp_path) -> N
                 if observed.stdout == "completed":
                     return observed.stdout
                 await asyncio.sleep(0.1)
-            pytest.fail("cancelled waiter lost the submitted guest outcome")
+            raise AssertionError("cancelled waiter lost the submitted guest outcome")
 
         try:
             evidence["guest_outcome_after_waiter_cancellation"] = asyncio.run(cancel_waiter())

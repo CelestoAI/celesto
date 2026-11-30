@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import os
+import sys
 
 from . import _ffi
 from .errors import CelestoCoreError, CoreUnavailableError
@@ -45,7 +46,12 @@ def request(
         raise CoreUnavailableError("Native guest execution is unavailable in this core wheel.")
     try:
         status, data = _ffi.guest_exec_request(
-            socket_path, port, body, connect_timeout, request_timeout, max_bytes
+            socket_path,
+            port,
+            body,
+            connect_timeout,
+            request_timeout,
+            (max_bytes, sys.get_int_max_str_digits()),
         )
         return int(status), bytes(data)
     except _ffi.GuestExecError as exc:
@@ -71,6 +77,8 @@ def request(
             ) from exc
         if kind == "incomplete":
             raise http.client.IncompleteRead(*details) from exc
+        if kind == "line":
+            raise http.client.LineTooLong(details[0]) from exc
         if kind == "disconnected":
             raise http.client.RemoteDisconnected(
                 "Remote end closed connection without response"
