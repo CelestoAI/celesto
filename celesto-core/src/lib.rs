@@ -11,8 +11,11 @@ pub mod error;
 pub mod firecracker;
 #[cfg(target_os = "linux")]
 pub mod network;
+#[cfg(target_os = "linux")]
+pub mod process;
 pub mod qmp;
 
+mod process_python;
 mod python;
 #[cfg(target_os = "linux")]
 mod route;

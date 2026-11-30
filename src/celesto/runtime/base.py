@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TextIO
 
+from celesto.runtime._process import ProcessHandle
 from celesto.types import (
     DesktopEndpoint,
     SnapshotArtifacts,
@@ -139,10 +140,10 @@ class RuntimeContext:
     and swtpm state (``swtpm/``). Empty for VMs that don't use UEFI
     firmware boot. Created by the manager during ``create()``."""
     log_files: dict[str, TextIO]
-    process_handles: dict[int, subprocess.Popen[bytes]]
+    process_handles: dict[int, ProcessHandle]
     resolve_boot_args: Callable[[VMInfo], str]
     start_firecracker: StartFirecracker
-    start_qemu: Callable[..., subprocess.Popen[bytes]]
+    start_qemu: Callable[..., ProcessHandle]
     unlink_socket: Callable[[Path], None]
     kill_process: Callable[[int], None]
     wait_for_process: Callable[[int, float], None]
