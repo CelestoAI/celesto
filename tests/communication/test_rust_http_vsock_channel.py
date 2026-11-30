@@ -32,6 +32,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -1619,10 +1620,22 @@ def test_exec_preserves_http_count_limits(exec_route, kind, overflow):
             + b"discarded\r\n" * count
             + b"\r\n"
         )
+    expected_error = f"got more than 100 {kind}" if overflow else None
+    if not exec_route:
+        # Python delegates these bounds to its interpreter; older supported
+        # patch releases have no interim/trailer count cap. Rust stays bounded.
+        expected_error = None
+        reference_socket = SimpleNamespace(makefile=lambda _mode: io.BytesIO(response))
+        with http.client.HTTPResponse(reference_socket) as reference:
+            try:
+                reference.begin()
+                reference.read()
+            except http.client.HTTPException as error:
+                expected_error = str(error)
     with _unix_guest([response]) as (path, _):
-        if overflow:
+        if expected_error is not None:
             with pytest.raises(http.client.HTTPException) as caught:
                 RustHttpVsockChannel.from_uds(path).run("true")
-            assert str(caught.value) == f"got more than 100 {kind}"
+            assert str(caught.value) == expected_error
         else:
             assert RustHttpVsockChannel.from_uds(path).run("true").exit_code == -1
