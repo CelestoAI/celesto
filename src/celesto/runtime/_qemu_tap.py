@@ -28,9 +28,15 @@ def open_qemu_tap(name: str) -> int:
             duplicate = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
             os.close(fd)
             fd = duplicate
-        # Linux TUNSETIFF, IFF_TAP | IFF_NO_PI. A nonprivileged pool user can
+        flags = 0x0002 | 0x1000  # IFF_TAP | IFF_NO_PI
+        try:
+            features = struct.unpack("I", fcntl.ioctl(fd, 0x800454CF, struct.pack("I", 0)))[0]
+        except OSError:
+            features = 0  # Match QEMU's fallback for kernels without TUNGETFEATURES.
+        flags |= features & 0x4000  # IFF_VNET_HDR, also needed by existing memory snapshots.
+        # Linux TUNSETIFF. A nonprivileged pool user can
         # attach only to a persistent TAP whose existing owner permits it.
-        request = struct.pack("16sH22x", name.encode("ascii"), 0x0002 | 0x1000)
+        request = struct.pack("16sH22x", name.encode("ascii"), flags)
         result = fcntl.ioctl(fd, 0x400454CA, request)
         actual_name = result[:16].split(b"\0", 1)[0].decode("ascii")
         if actual_name != name or socket.if_nametoindex(name) != original_index:

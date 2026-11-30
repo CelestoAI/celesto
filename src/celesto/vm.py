@@ -155,6 +155,12 @@ def _reject_external_qcow2_files(path: Path) -> None:
 
 logger = logging.getLogger(__name__)
 
+
+def _note_cleanup_failure(original: BaseException, cleanup: Exception) -> None:
+    original.add_note(str(cleanup))
+    logger.warning("%s", cleanup)
+
+
 # Default paths
 DEFAULT_DATA_DIR_ENV = "CELESTO_DATA_DIR"
 DEFAULT_SYSTEM_DATA_DIR = Path("/var/lib/celesto")
@@ -3008,7 +3014,10 @@ class CelestoManager:
                 clear_socket_path=True,
                 clear_display=True,
             )
-            self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+            try:
+                self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+            except Exception as cleanup_error:
+                _note_cleanup_failure(e, cleanup_error)
             raise
 
     def stop(self, vm_id: str, timeout: float = 10.0) -> VMInfo:
@@ -3038,7 +3047,9 @@ class CelestoManager:
         vm_info = self._unrecorded_public_launches.get(vm_id) or self.state.get_vm(vm_id)
 
         if vm_info.status not in (VMState.RUNNING, VMState.PAUSED):
-            if vm_info.status == VMState.STOPPED:
+            if vm_info.status == VMState.STOPPED or (
+                vm_info.status == VMState.ERROR and vm_id in self._qemu_console_relays
+            ):
                 self._close_runtime_log(
                     vm_id, self._backend_for_vm(vm_info), vm_info.control_socket_path
                 )
@@ -3050,13 +3061,20 @@ class CelestoManager:
         self._unrecorded_public_launches.pop(vm_id, None)
         self._stop_public_egress(vm_id)
         control_socket_path = vm_info.control_socket_path
-        vm_info = self.state.update_vm(
-            vm_id,
-            status=VMState.STOPPED,
-            clear_pid=True,
-            clear_socket_path=True,
-            clear_display=True,
-        )
+        try:
+            vm_info = self.state.update_vm(
+                vm_id,
+                status=VMState.STOPPED,
+                clear_pid=True,
+                clear_socket_path=True,
+                clear_display=True,
+            )
+        except Exception as persistence_error:
+            try:
+                self._close_runtime_log(vm_id, backend, control_socket_path)
+            except Exception as cleanup_error:
+                _note_cleanup_failure(persistence_error, cleanup_error)
+            raise
         self._close_runtime_log(vm_id, backend, control_socket_path)
         logger.info("VM stopped: %s (backend=%s)", vm_id, backend)
         return vm_info
@@ -3511,6 +3529,19 @@ class CelestoManager:
             raise ValueError("snapshot_id cannot be empty")
 
         snapshot = self.get_snapshot(snapshot_id)
+        with self._vm_operation_guard(snapshot.vm_id, "restore"):
+            current = self.get_snapshot(snapshot_id)
+            if current.vm_id != snapshot.vm_id:
+                raise CelestoError(
+                    f"Snapshot '{snapshot_id}' changed; retry "
+                    f"'celesto computer snapshot restore {snapshot_id}'."
+                )
+            return self._restore_snapshot_claimed(current, resume_vm=resume_vm, force=force)
+
+    def _restore_snapshot_claimed(
+        self, snapshot: SnapshotInfo, *, resume_vm: bool, force: bool
+    ) -> VMInfo:
+        snapshot_id = snapshot.snapshot_id
         if (
             snapshot.vm_config.internet_settings is not None
             and snapshot.vm_config.internet_settings.mode == "public"
@@ -3577,7 +3608,7 @@ class CelestoManager:
                 )
 
         if existing_vm is not None and existing_vm.status in (VMState.RUNNING, VMState.PAUSED):
-            self.stop(restore_vm_id)
+            self._stop_claimed(restore_vm_id, 10.0)
             existing_vm = self.state.get_vm(restore_vm_id)
 
         managed_disk_path = self._instance_disk_path(
@@ -3761,8 +3792,7 @@ class CelestoManager:
                         existing_vm.control_socket_path,
                     )
                 except CelestoError as cleanup_error:
-                    restore_error.add_note(str(cleanup_error))
-                    logger.warning("%s", cleanup_error)
+                    _note_cleanup_failure(restore_error, cleanup_error)
             if restore_disk_path != managed_disk_path and restore_disk_path.exists():
                 with suppress(Exception):
                     restore_disk_path.unlink()
@@ -4512,6 +4542,11 @@ class CelestoManager:
                 if cleanup.cancelled():
                     raise
                 cancelled = True
+            except Exception as cleanup_error:
+                if cancelled:
+                    logger.warning("%s", cleanup_error)
+                    raise asyncio.CancelledError from cleanup_error
+                raise
         if cancelled:
             raise asyncio.CancelledError
 
@@ -4577,11 +4612,9 @@ class CelestoManager:
     ) -> None:
         """Clean up resources for a VM.
 
-        Host teardown (network, leases, sockets) and artifact removal (disk,
-        firmware, runtime log) run as two independent steps on purpose. The
-        callers delete the VM row whatever cleanup manages to do, and a disk
-        with no row is unreachable, so a failing host step must never cost
-        the caller their disk.
+        Host teardown and artifact removal are separate steps. Required bridge
+        teardown or pending console cleanup retains the row and disk for retry;
+        unrelated host cleanup failures do not prevent independent releases.
 
         Args:
             vm_id: The VM identifier.
@@ -4646,6 +4679,8 @@ class CelestoManager:
             with suppress(CelestoError):
                 backend = self._backend_for_vm(vm_info)
 
+        if vm_id in self._qemu_console_relays:
+            self._close_runtime_log(vm_id, BACKEND_QEMU)
         lease = self.state.get_ip_lease(vm_id)
 
         # Check for a bridge-mode TAP allocation (no IP lease).
@@ -5541,7 +5576,10 @@ class CelestoManager:
                 clear_socket_path=True,
                 clear_display=True,
             )
-            await self._async_close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+            try:
+                await self._async_close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+            except Exception as cleanup_error:
+                _note_cleanup_failure(e, cleanup_error)
             raise
 
         if cancelled:
@@ -5578,7 +5616,9 @@ class CelestoManager:
         vm_info = self._unrecorded_public_launches.get(vm_id) or self.state.get_vm(vm_id)
 
         if vm_info.status not in (VMState.RUNNING, VMState.PAUSED):
-            if vm_info.status == VMState.STOPPED:
+            if vm_info.status == VMState.STOPPED or (
+                vm_info.status == VMState.ERROR and vm_id in self._qemu_console_relays
+            ):
                 await self._async_close_runtime_log(
                     vm_id, self._backend_for_vm(vm_info), vm_info.control_socket_path
                 )
@@ -5590,13 +5630,20 @@ class CelestoManager:
         self._unrecorded_public_launches.pop(vm_id, None)
         self._stop_public_egress(vm_id)
         control_socket_path = vm_info.control_socket_path
-        vm_info = self.state.update_vm(
-            vm_id,
-            status=VMState.STOPPED,
-            clear_pid=True,
-            clear_socket_path=True,
-            clear_display=True,
-        )
+        try:
+            vm_info = self.state.update_vm(
+                vm_id,
+                status=VMState.STOPPED,
+                clear_pid=True,
+                clear_socket_path=True,
+                clear_display=True,
+            )
+        except Exception as persistence_error:
+            try:
+                await self._async_close_runtime_log(vm_id, backend, control_socket_path)
+            except Exception as cleanup_error:
+                _note_cleanup_failure(persistence_error, cleanup_error)
+            raise
         await self._async_close_runtime_log(vm_id, backend, control_socket_path)
         logger.info("VM stopped (async): %s (backend=%s)", vm_id, backend)
         return vm_info
@@ -5821,6 +5868,8 @@ class CelestoManager:
             with suppress(CelestoError):
                 backend = self._backend_for_vm(vm_info)
 
+        if vm_id in self._qemu_console_relays:
+            await self._async_close_runtime_log(vm_id, BACKEND_QEMU)
         lease = self.state.get_ip_lease(vm_id)
 
         tap_alloc = self.state.get_tap_allocation(vm_id)

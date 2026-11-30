@@ -19,7 +19,7 @@ The extra options are an internal integration contract for a prepared Linux pool
 
 The SDK does not install the helper, grant sudo access, create policies or resource groups, or activate host-wide isolation. Missing preparation causes an opted-in launch to fail. Installed helper behavior, AppArmor enforcement, resource limits, network policy, and deadline enforcement require separate integration qualification.
 
-The launcher keeps the tracked process ID across execution. It closes unrelated descriptors and uses the existing clean environment when an AppArmor policy is selected. Both confinement and resource-group-only launches validate the computer identity before using it in a path. The trusted helper receives only the computer identity, launcher PID, and process start time; the SDK does not request permission to write shared resource-group ancestors.
+The launcher keeps the tracked process ID across execution. It closes unrelated descriptors and uses the existing clean environment when an AppArmor policy is selected. Both confinement and resource-group-only launches validate the computer identity before using it in a path. The inherited network descriptor requests supported virtual network headers, matching QEMU's default attachment mode. The trusted helper receives only the computer identity, launcher PID, and process start time; the SDK does not request permission to write shared resource-group ancestors.
 
 ## Console ownership and cleanup
 
@@ -27,11 +27,15 @@ Each bounded-console boot publishes a fresh private log inode, so output from an
 
 Each bounded console uses one background diagnostic reader in the SDK process. It retains at most 4 KiB of error output and logs an unexpected writer exit with the affected log path. It also reaps the writer, without retaining the manager or its log handle. Closing the manager leaves detached computers and their writers running.
 
-Stopping a computer records it as stopped before waiting for its console writer. If cleanup times out, the writer remains tracked; repeating stop retries cleanup without stopping the computer again. A new launch must finish that cleanup before replacing the tracked writer; a cleanup timeout leaves the computer stopped so it can be retried. Async cleanup waits in a worker and retains its lifecycle claim through cancellation. Failed snapshot restores still restore the original disk and ownership record if console cleanup is pending, and report that pending cleanup separately from the original restore error.
+Stopping a computer records it as stopped before waiting for its console writer. If cleanup times out, the writer remains tracked; repeating stop retries cleanup without stopping the computer again, including after a failed start or restore leaves an error state. Delete reaps the writer before removing its network interface or releasing its address. A new launch must finish pending cleanup before replacing the tracked writer; a cleanup timeout preserves its existing state so cleanup can be retried.
+
+Async cleanup waits in a worker and retains its lifecycle claim through cancellation. Cancellation is propagated after the worker finishes, with cleanup failures logged separately. Start and restore keep their original error when console cleanup also fails. Stop still attempts console cleanup if saving its stopped state fails. Restore uses the same per-computer lifecycle claim as start, stop and delete, and completes disk/owner rollback when console cleanup is pending.
 
 ## Verification and limits
 
-The [QEMU manager tests](../../tests/vm/test_vm_qemu.py) cover existing networking/AppArmor launches and the opted-in descriptor and environment contract. The [launcher tests](../../tests/runtime/test_qemu_launch_shim.py) cover helper refusal, deadlines, process identity, and assigned group membership.
+The [QEMU manager tests](../../tests/vm/test_vm_qemu.py) cover existing networking/AppArmor launches and the opted-in descriptor and environment contract. The [launcher tests](../../tests/runtime/test_qemu_launch_shim.py) cover preflight refusal, deadlines, process identity, and assigned group membership. Helper refusal is covered separately by the [startup diagnostics tests](../../tests/runtime/test_qemu_console_diagnostics.py).
+
+The [bridge E2E test](../../tests/e2e/test_bridge_networking.py) boots and snapshots QEMU through ordinary network attachment, then restores that memory snapshot with an inherited descriptor opened by the production helper. It checks supported header flags, restored guest execution and network connectivity, and writes a JSON receipt for CI artifacts.
 
 The console [startup](../../tests/runtime/test_qemu_console_startup.py), [relay](../../tests/runtime/test_qemu_console_relay.py), [identity](../../tests/runtime/test_qemu_console_identity.py), [diagnostics](../../tests/runtime/test_qemu_console_diagnostics.py), and [cleanup](../../tests/runtime/test_qemu_console_cleanup.py) tests exercise actual child processes and produce repeatable receipts. Root-only file-ownership cases need an isolated test container; they must not change host users or request interactive sudo.
 

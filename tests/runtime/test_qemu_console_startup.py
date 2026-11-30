@@ -34,6 +34,7 @@ receipt['child_soft_limit_changed'] = False
 worker = r'''
 import os, pathlib, signal, sys, time
 ready, mode, started = int(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
+signal.alarm(30)  # Outlive the 20-second probe, even if its teardown is killed.
 if mode == 'timeout':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 started.write_text('fixture child initialized\n')
@@ -88,7 +89,7 @@ try:
             finally:
                 receipt['startup_elapsed_seconds'] = time.monotonic() - started
                 receipt['children_reaped_on_startup_return'] = all(
-                    child.poll() is not None for child in children)
+                    child.returncode is not None for child in children)
                 receipt['stdin_closed_on_startup_return'] = all(
                     child.stdin is None or child.stdin.closed for child in children)
             if relay is not None:

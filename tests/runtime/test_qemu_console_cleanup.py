@@ -48,11 +48,7 @@ def test_close_reaps_console_without_stopping_detached_writer(
     log_path = tmp_path / "console.log"
     log = _open_runtime_log(log_path, read_write=True)
     relay = _start_bounded_console(log, 8 * 1024**2)
-    reader = next(
-        thread
-        for thread in threading.enumerate()
-        if thread.name == f"celesto-console-errors-{relay.pid}"
-    )
+    reader = None
     manager._qemu_console_relays["owned-fixture"] = relay
     manager._log_files["qemu:owned-fixture"] = log
     close_returned, watchdog_fired = threading.Event(), threading.Event()
@@ -66,6 +62,11 @@ def test_close_reaps_console_without_stopping_detached_writer(
 
     watchdog = threading.Thread(target=unblock_broken_close, daemon=True)
     try:
+        reader = next(
+            thread
+            for thread in threading.enumerate()
+            if thread.name == f"celesto-console-errors-{relay.pid}"
+        )
         if not running:
             relay.stdin.close()
             # The approved diagnostic reader now owns detached reaping too.
@@ -106,8 +107,9 @@ def test_close_reaps_console_without_stopping_detached_writer(
             relay.kill()
             relay.wait(timeout=5)
         log.close()
-        reader.join(timeout=5)
-        assert not reader.is_alive()
+        if reader is not None:
+            reader.join(timeout=5)
+            assert not reader.is_alive()
         if manager is not None:
             manager.close()
         if watchdog.ident is not None:

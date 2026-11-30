@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -22,7 +23,7 @@ import pytest
 
 from celesto.exceptions import CelestoError
 from celesto.runtime.base import RuntimeLaunch
-from celesto.types import NetworkConfig, VMConfig, VMState
+from celesto.types import NetworkConfig, SnapshotArtifacts, SnapshotInfo, VMConfig, VMState
 from celesto.vm import CelestoManager, _start_bounded_console
 from celesto.vm import __file__ as vm_file
 
@@ -196,28 +197,174 @@ async def test_async_console_cleanup_owns_claim_until_worker_finishes(
                 manager.stop("review-vm")
         assert "review-vm" in manager._active_vm_operations
         release.set()
-        if timeout:
-            with pytest.raises(CelestoError, match="Console cleanup is still pending"):
-                await task
-            assert manager._qemu_console_relays["review-vm"] is relay
-        elif cancel:
+        done, _ = await asyncio.wait({task}, timeout=5)
+        assert task in done, "operation did not finish after its worker was released"
+        if cancel:
             with pytest.raises(asyncio.CancelledError):
-                await task
+                task.result()
+        elif timeout and operation != "start-rollback":
+            with pytest.raises(CelestoError, match="Console cleanup is still pending"):
+                task.result()
         elif operation.startswith("start-"):
             with pytest.raises(CelestoError, match="launch failed"):
-                await task
+                task.result()
         elif operation == "stop":
-            assert (await task).status == VMState.STOPPED
+            assert task.result().status == VMState.STOPPED
         else:
-            assert await task is None
+            assert task.result() is None
+        if timeout:
+            assert manager._qemu_console_relays["review-vm"] is relay
         assert not manager._active_vm_operations
     finally:
         release.set()
         waiter.cancel()
+        done, _ = await asyncio.wait({task, waiter}, timeout=5)
+        assert task in done and waiter in done, "test cleanup did not finish"
         with suppress(Exception, asyncio.CancelledError):
-            await task
+            task.result()
         with suppress(asyncio.CancelledError):
-            await waiter
+            waiter.result()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("console_timeout", [False, True])
+async def test_stop_persistence_failure_still_cleans_log_and_preserves_error(
+    manager: CelestoManager,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    asynchronous: bool,
+    console_timeout: bool,
+) -> None:
+    original = CelestoError("stopped state could not be saved")
+    adapter = MagicMock(async_stop=AsyncMock())
+    monkeypatch.setattr(manager, "_runtime_adapter_for_backend", lambda _backend: adapter)
+    monkeypatch.setattr(manager.state, "update_vm", MagicMock(side_effect=original))
+    log = (tmp_path / "stop.log").open("w")
+    manager._log_files["qemu:review-vm"] = log
+    relay = MagicMock()
+    if console_timeout:
+        relay.wait.side_effect = subprocess.TimeoutExpired("console", 5)
+        manager._qemu_console_relays["review-vm"] = relay
+    try:
+        with pytest.raises(CelestoError, match="stopped state could not be saved") as caught:
+            if asynchronous:
+                await manager.async_stop("review-vm")
+            else:
+                manager.stop("review-vm")
+        assert caught.value is original
+        if console_timeout:
+            relay.wait.assert_called_once()
+            assert "Console cleanup is still pending" in " ".join(original.__notes__)
+            assert manager._qemu_console_relays["review-vm"] is relay
+        else:
+            assert log.closed
+    finally:
+        log.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_error_state_stop_retries_console_without_stopping_runtime(
+    manager: CelestoManager, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    manager.state.update_vm("review-vm", status=VMState.ERROR, clear_pid=True)
+    relay = MagicMock()
+    manager._qemu_console_relays["review-vm"] = relay
+    adapter = MagicMock(async_stop=AsyncMock())
+    monkeypatch.setattr(manager, "_runtime_adapter_for_backend", lambda _backend: adapter)
+    result = await manager.async_stop("review-vm") if asynchronous else manager.stop("review-vm")
+    assert result.status == VMState.ERROR
+    relay.wait.assert_called_once()
+    assert not manager._qemu_console_relays
+    adapter.stop.assert_not_called()
+    adapter.async_stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_failed_delete_preserves_tap_and_lease_until_console_is_reaped(
+    manager: CelestoManager, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    info = manager.state.get_vm("review-vm")
+    manager.state.update_vm(
+        "review-vm",
+        status=VMState.STOPPED,
+        clear_pid=True,
+        config=info.config.model_copy(update={"qemu_network": "tap"}),
+    )
+    manager.state.allocate_ip("review-vm", "tap42")
+    lease = manager.state.get_ip_lease("review-vm")
+    network = MagicMock(
+        async_cleanup_all_local_port_forwards=AsyncMock(),
+        async_remove_egress_rules=AsyncMock(),
+        async_cleanup_nat_rules=AsyncMock(),
+        async_cleanup_tap=AsyncMock(),
+        async_remove_network_policy=AsyncMock(),
+    )
+    monkeypatch.setattr(manager, "network", network)
+    relay = MagicMock()
+    relay.wait.side_effect = subprocess.TimeoutExpired("console", 5)
+    manager._qemu_console_relays["review-vm"] = relay
+    with pytest.raises(CelestoError, match="Console cleanup is still pending"):
+        if asynchronous:
+            await manager.async_delete("review-vm")
+        else:
+            manager.delete("review-vm")
+    assert manager.state.get_ip_lease("review-vm") == lease
+    network.cleanup_tap.assert_not_called()
+    network.async_cleanup_tap.assert_not_awaited()
+    assert manager.state.get_vm("review-vm").status == VMState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_restore_cannot_replace_console_while_stop_owns_cleanup(
+    manager: CelestoManager, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+
+    def wait(**_options):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return 0
+
+    relay = MagicMock()
+    relay.wait.side_effect = wait
+    manager._qemu_console_relays["review-vm"] = relay
+    info = manager.state.get_vm("review-vm")
+    disk = tmp_path / "snapshot.qcow2"
+    disk.touch()
+    snapshot = SnapshotInfo(
+        snapshot_id="review-snapshot",
+        vm_id=info.vm_id,
+        backend="qemu",
+        vm_config=info.config,
+        network_config=info.network,
+        artifacts=SnapshotArtifacts(disk_path=disk),
+        created_at=datetime.now(UTC),
+    )
+    monkeypatch.setattr(manager, "get_snapshot", lambda _id: snapshot)
+    adapter = MagicMock(async_stop=AsyncMock())
+    monkeypatch.setattr(manager, "_runtime_adapter_for_backend", lambda _backend: adapter)
+    restore_adapter = MagicMock(side_effect=AssertionError("unguarded restore reached runtime"))
+    monkeypatch.setattr(manager, "_runtime_adapter_for_snapshot", restore_adapter)
+    task = asyncio.create_task(manager.async_stop("review-vm"))
+    ready = asyncio.create_task(entered.wait())
+    try:
+        done, _ = await asyncio.wait({ready}, timeout=3)
+        assert ready in done
+        with pytest.raises(CelestoError, match="busy"):
+            manager.restore_snapshot(snapshot.snapshot_id)
+        restore_adapter.assert_not_called()
+    finally:
+        release.set()
+        ready.cancel()
+        done, _ = await asyncio.wait({task, ready}, timeout=5)
+        assert task in done and ready in done
+        with suppress(asyncio.CancelledError):
+            ready.result()
+        task.result()
 
 
 @pytest.mark.parametrize("name", ["nested/name", "../other", "/absolute", "two words"])
@@ -251,7 +398,8 @@ if mode == 'tap':
     import fcntl
     original_open = os.open
     tap.socket.if_nametoindex = lambda name: 42
-    fcntl.ioctl = lambda fd, op, request: struct.pack('16sH22x', b'tap42', 0)
+    fcntl.ioctl = lambda fd, op, request: (
+        struct.pack('I', 0) if op == 0x800454CF else struct.pack('16sH22x', b'tap42', 0))
     os.open = lambda path, flags: original_open('/dev/null', flags)
     fd = tap.open_qemu_tap('tap42')
     receipt = {'fd': fd, 'cloexec': not os.get_inheritable(fd)}

@@ -27,6 +27,7 @@ children, relay = [], None
 original_popen = subprocess.Popen
 worker = r'''
 import os, signal, sys, time
+signal.alarm(30)  # Bound the detached fixture beyond its 15-second parent probe.
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 remaining = 2 * 1024**2
 while remaining:
@@ -83,7 +84,8 @@ try:
                     thread.join(timeout=5)
                     assert not thread.is_alive()
         receipt['console'] = (root / 'console.log').read_text()
-        receipt['children_reaped_on_return'] = all(child.poll() is not None for child in children)
+        receipt['children_reaped_on_return'] = all(
+            child.returncode is not None for child in children)
         receipt['stdin_closed_on_return'] = all(
             child.stdin is None or child.stdin.closed for child in children)
         receipt['stderr_closed_on_return'] = all(

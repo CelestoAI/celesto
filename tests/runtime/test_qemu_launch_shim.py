@@ -35,7 +35,8 @@ def join(command, **options):
     assert command[:4] == ['/usr/bin/sudo', '-n', '/usr/local/sbin/celesto-pool-vm-helper', 'join']
     assert command[4] == pathlib.Path(group).name
     assert command[5] == str(os.getpid())
-    assert command[6].isdigit()
+    stat_text = pathlib.Path('/proc/self/stat').read_text()
+    assert command[6] == stat_text[stat_text.rfind(')') + 2:].split()[19]
     assert options['close_fds'] is True
     assert options['env'] == {'PATH': os.defpath, 'LANG': 'C.UTF-8'}
     pathlib.Path(group, 'cgroup.procs').write_text(str(os.getpid()))
