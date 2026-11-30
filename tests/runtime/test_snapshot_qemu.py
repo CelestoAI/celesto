@@ -778,14 +778,18 @@ def test_restore_qemu_snapshot_rolls_back_new_vm_resources_on_failure(
     assert not (qemu_smol_vm.data_dir / "disks" / "vm001.qcow2").exists()
 
 
+@pytest.mark.parametrize("console_timeout", [False, True])
 def test_restore_qemu_snapshot_restores_backup_when_status_update_fails(
     qemu_smol_vm: CelestoManager,
     qemu_config: VMConfig,
+    console_timeout: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Rollback should restore the original disk even if state status update fails."""
+    """Disk/owner rollback must survive both persistence and console failures."""
     _create_qemu_vm(qemu_smol_vm, qemu_config)
     managed_disk = qemu_smol_vm.data_dir / "disks" / "vm001.qcow2"
     managed_disk.write_text("original-managed-qcow2")
+    previous_owner = qemu_smol_vm._read_disk_owner_bytes(managed_disk)
     vm_info = qemu_smol_vm.get("vm001")
     assert vm_info.network is not None
 
@@ -803,6 +807,10 @@ def test_restore_qemu_snapshot_restores_backup_when_status_update_fails(
     snapshot.artifacts.disk_path.write_text("snapshotted-qcow2")
     qemu_smol_vm.state.create_snapshot(snapshot)
 
+    relay = MagicMock()
+    if console_timeout:
+        relay.wait.side_effect = subprocess.TimeoutExpired("console", 5)
+        qemu_smol_vm._qemu_console_relays["vm001"] = relay
     with (
         patch.object(qemu_smol_vm.state, "update_vm", side_effect=CelestoError("state failed")),
         pytest.raises(CelestoError, match="state failed"),
@@ -810,6 +818,11 @@ def test_restore_qemu_snapshot_restores_backup_when_status_update_fails(
         qemu_smol_vm.restore_snapshot("snap-001")
 
     assert managed_disk.read_text() == "original-managed-qcow2"
+    assert qemu_smol_vm._read_disk_owner_bytes(managed_disk) == previous_owner
+    if console_timeout:
+        assert qemu_smol_vm._qemu_console_relays["vm001"] is relay
+        assert "Console cleanup is still pending" in caplog.text
+        qemu_smol_vm._qemu_console_relays.clear()
 
 
 def test_restore_qemu_snapshot_preserves_existing_managed_disk_on_failure(

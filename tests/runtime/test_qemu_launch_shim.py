@@ -70,7 +70,12 @@ runpy.run_path(shim, run_name='__main__')
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    _, stderr = process.communicate(timeout=5)
+    try:
+        _, stderr = process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise
     assert process.returncode == 0, stderr.decode()
     assert json.loads(receipt.read_text()) == {"pid": process.pid, "joined": process.pid}
 
@@ -88,11 +93,25 @@ def test_unsafe_prepared_launch_never_executes_target(tmp_path: Path, failure: s
         group = alias
     receipt = tmp_path / "must-not-exist"
     deadline = time.time() - 1 if failure == "expired" else time.time() + 60
+    helper_receipt = tmp_path / "helper-must-not-run"
+    driver = r"""
+import pathlib, runpy, subprocess, sys
+shim, receipt = sys.argv[1:3]
+def join(*args, **kwargs):
+    pathlib.Path(receipt).touch()
+    raise AssertionError('guard reached privileged helper')
+subprocess.run = join
+sys.argv = [shim, *sys.argv[3:]]
+runpy.run_path(shim, run_name='__main__')
+"""
     result = subprocess.run(
         [
             sys.executable,
             "-I",
+            "-c",
+            driver,
             str(SHIM),
+            str(helper_receipt),
             str(group),
             str(deadline),
             "--",
@@ -107,4 +126,11 @@ def test_unsafe_prepared_launch_never_executes_target(tmp_path: Path, failure: s
     )
     assert result.returncode != 0
     assert b"QEMU launch refused:" in result.stderr
+    expected = {
+        "expired": b"maximum runner lifetime expired",
+        "missing": b"No such file or directory: 'cgroup.procs'",
+        "symlink": b"Not a directory:",
+    }
+    assert expected[failure] in result.stderr
+    assert not helper_receipt.exists()
     assert not receipt.exists()

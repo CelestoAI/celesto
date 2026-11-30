@@ -477,18 +477,44 @@ def _open_runtime_log(
         raise
 
 
+def _watch_console_errors(
+    relay: subprocess.Popen[bytes], log_name: str, error_tail: bytearray
+) -> None:
+    """Drain bounded diagnostics without retaining a manager or its log handle."""
+    assert relay.stderr is not None
+    with relay.stderr:
+        while chunk := relay.stderr.read(4096):
+            error_tail.extend(chunk)
+            del error_tail[:-4096]
+    status = relay.wait()
+    if status:
+        detail = " ".join(error_tail.decode("utf-8", errors="replace").split())
+        logger.warning(
+            "Console writer for '%s' stopped unexpectedly (exit %s). %s",
+            log_name,
+            status,
+            detail,
+        )
+
+
 def _start_bounded_console(
     log_file: TextIO,
     limit: int,
     *,
     group: Path | None = None,
     deadline_epoch: float | None = None,
+    log_path: Path | None = None,
 ) -> subprocess.Popen[bytes]:
     """Join the VM budget, then await the detached writer on a high-FD-safe pipe."""
     if type(limit) is not int or limit < MIN_CONSOLE_LIMIT_BYTES:
         raise CelestoError("QEMU console retention must be at least 8 MiB.")
+    import fcntl
+
+    log_fd = log_file.fileno()
     ready_read, ready_write = os.pipe()
     relay = None
+    duplicate_log_fd = None
+    diagnostics_started = False
     error_tail = bytearray()
 
     def drain_errors() -> bool:
@@ -508,12 +534,21 @@ def _start_bounded_console(
         return False
 
     try:
+        # Popen redirects standard I/O in the child; inherited private handles
+        # must not occupy those numbers, even if the caller closed stdio.
+        if log_fd < 3:
+            duplicate_log_fd = fcntl.fcntl(log_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            log_fd = duplicate_log_fd
+        if ready_write < 3:
+            duplicate = fcntl.fcntl(ready_write, fcntl.F_DUPFD_CLOEXEC, 3)
+            os.close(ready_write)
+            ready_write = duplicate
         runtime = Path(__file__).resolve().parent / "runtime"
         command = [
             sys.executable,
             "-I",
             str(runtime / "_qemu_console.py"),
-            str(log_file.fileno()),
+            str(log_fd),
             str(limit),
             str(ready_write),
         ]
@@ -534,7 +569,7 @@ def _start_bounded_console(
             stderr=subprocess.PIPE,
             start_new_session=True,
             close_fds=True,
-            pass_fds=(log_file.fileno(), ready_write),
+            pass_fds=(log_fd, ready_write),
             env={"PATH": os.defpath, "LANG": "C.UTF-8"},
         )
         os.close(ready_write)
@@ -553,6 +588,14 @@ def _start_bounded_console(
                     if key.fd == ready_read:
                         if os.read(ready_read, 1) != b"1":
                             raise CelestoError("The bounded QEMU console could not start.")
+                        os.set_blocking(relay.stderr.fileno(), True)
+                        threading.Thread(
+                            target=_watch_console_errors,
+                            args=(relay, str(log_path or log_file.name), error_tail),
+                            name=f"celesto-console-errors-{relay.pid}",
+                            daemon=True,
+                        ).start()
+                        diagnostics_started = True
                         return relay
                     # EOF remains readable; unregister it rather than spin
                     # while the child still holds the readiness writer.
@@ -575,11 +618,13 @@ def _start_bounded_console(
             raise CelestoError(f"The bounded QEMU console could not start. {detail}") from exc
         raise
     finally:
-        if relay is not None and relay.stderr is not None:
+        if not diagnostics_started and relay is not None and relay.stderr is not None:
             relay.stderr.close()
         os.close(ready_read)
         if ready_write >= 0:
             os.close(ready_write)
+        if duplicate_log_fd is not None:
+            os.close(duplicate_log_fd)
 
 
 def _candidate_data_dirs() -> list[Path]:
@@ -855,16 +900,9 @@ class CelestoManager:
                 f"Celesto could not finish closing; run {recovery}.",
                 [error for _vm_id, error in failures],
             )
-        for vm_id, relay in list(self._qemu_console_relays.items()):
-            if relay.poll() is None:
-                # Detached VMs keep writing after manager close. Transfer only
-                # the wait/reap responsibility; retain neither manager nor log.
-                threading.Thread(
-                    target=relay.wait,
-                    name=f"celesto-console-{vm_id}",
-                    daemon=True,
-                ).start()
-            self._qemu_console_relays.pop(vm_id, None)
+        # Diagnostic readers also reap detached writers on EOF; they retain
+        # neither this manager nor its log handles, and never stop the writer.
+        self._qemu_console_relays.clear()
         for fh in self._log_files.values():
             with suppress(Exception):
                 fh.close()
@@ -2903,6 +2941,9 @@ class CelestoManager:
         self._check_workspace_mounts(vm_info)
 
         backend = self._backend_for_vm(vm_info)
+        if backend == BACKEND_QEMU and vm_id in self._qemu_console_relays:
+            # This is preflight, not a failed launch: preserve the stopped state.
+            self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
         self._validate_network_policy(vm_info.config, backend)
         if (
             vm_info.config.internet_settings is not None
@@ -2997,6 +3038,10 @@ class CelestoManager:
         vm_info = self._unrecorded_public_launches.get(vm_id) or self.state.get_vm(vm_id)
 
         if vm_info.status not in (VMState.RUNNING, VMState.PAUSED):
+            if vm_info.status == VMState.STOPPED:
+                self._close_runtime_log(
+                    vm_id, self._backend_for_vm(vm_info), vm_info.control_socket_path
+                )
             logger.warning("VM %s is not running (status: %s)", vm_id, vm_info.status)
             return vm_info
 
@@ -3004,7 +3049,7 @@ class CelestoManager:
         self._runtime_adapter_for_backend(backend).stop(vm_info, timeout=timeout)
         self._unrecorded_public_launches.pop(vm_id, None)
         self._stop_public_egress(vm_id)
-        self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+        control_socket_path = vm_info.control_socket_path
         vm_info = self.state.update_vm(
             vm_id,
             status=VMState.STOPPED,
@@ -3012,6 +3057,7 @@ class CelestoManager:
             clear_socket_path=True,
             clear_display=True,
         )
+        self._close_runtime_log(vm_id, backend, control_socket_path)
         logger.info("VM stopped: %s (backend=%s)", vm_id, backend)
         return vm_info
 
@@ -3680,7 +3726,7 @@ class CelestoManager:
                 with suppress(Exception):
                     sidecar.unlink()
             return vm_info
-        except Exception:
+        except Exception as restore_error:
             if launch is not None:
                 with suppress(Exception):
                     adapter.stop(
@@ -3708,11 +3754,15 @@ class CelestoManager:
                         clear_pid=True,
                         clear_socket_path=True,
                     )
-                self._close_runtime_log(
-                    restore_vm_id,
-                    effective_snapshot.backend,
-                    existing_vm.control_socket_path if existing_vm else None,
-                )
+                try:
+                    self._close_runtime_log(
+                        restore_vm_id,
+                        effective_snapshot.backend,
+                        existing_vm.control_socket_path,
+                    )
+                except CelestoError as cleanup_error:
+                    restore_error.add_note(str(cleanup_error))
+                    logger.warning("%s", cleanup_error)
             if restore_disk_path != managed_disk_path and restore_disk_path.exists():
                 with suppress(Exception):
                     restore_disk_path.unlink()
@@ -4017,15 +4067,22 @@ class CelestoManager:
         )
 
         tap_fd = None
+        if (
+            self._qemu_per_vm_confinement or self._qemu_cgroup_root is not None
+        ) and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", vm_info.vm_id):
+            raise CelestoError("Invalid QEMU computer identity.")
+        if vm_info.vm_id in self._qemu_console_relays:
+            self._close_runtime_log(vm_info.vm_id, BACKEND_QEMU)
         if self._qemu_per_vm_confinement:
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", vm_info.vm_id):
-                raise CelestoError("Invalid QEMU computer identity.")
             if not profile or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", profile):
                 raise CelestoError("Invalid QEMU confinement profile identity.")
             if vm_info.network is None or not (
                 vm_info.config.qemu_network == "tap" or vm_info.network.mode == "bridge"
             ):
-                raise CelestoError("Per-computer QEMU confinement requires an owned TAP interface.")
+                raise CelestoError(
+                    f"Computer '{vm_info.vm_id}' needs a prepared network interface for QEMU "
+                    "confinement; recreate it with qemu_network='tap' in its VMConfig."
+                )
             profile = f"{profile}-{vm_info.vm_id}"
             tap_fd = open_qemu_tap(vm_info.network.tap_device)
 
@@ -4095,6 +4152,7 @@ class CelestoManager:
                         self._qemu_log_limit_bytes,
                         group=group,
                         deadline_epoch=self._qemu_deadline_epoch,
+                        log_path=log_path,
                     )
                 process = subprocess.Popen(
                     cmd,
@@ -4420,7 +4478,10 @@ class CelestoManager:
                 try:
                     relay.wait(timeout=5)
                 except subprocess.TimeoutExpired as exc:
-                    raise CelestoError(f"Console cleanup is still pending for '{vm_id}'.") from exc
+                    raise CelestoError(
+                        f"Console cleanup is still pending for '{vm_id}'; "
+                        f"retry 'celesto computer stop {vm_id}'."
+                    ) from exc
                 self._qemu_console_relays.pop(vm_id, None)
 
         for key in keys:
@@ -4428,6 +4489,31 @@ class CelestoManager:
             if fh is not None:
                 with suppress(Exception):
                     fh.close()
+
+    async def _async_close_runtime_log(
+        self,
+        vm_id: str,
+        backend: str,
+        control_socket_path: Path | None = None,
+    ) -> None:
+        """Retain the lifecycle claim until the blocking cleanup has finished."""
+        if backend != BACKEND_QEMU or vm_id not in self._qemu_console_relays:
+            self._close_runtime_log(vm_id, backend, control_socket_path)
+            return
+        cleanup = asyncio.create_task(
+            asyncio.to_thread(self._close_runtime_log, vm_id, backend, control_socket_path)
+        )
+        cancelled = False
+        while True:
+            try:
+                await asyncio.shield(cleanup)
+                break
+            except asyncio.CancelledError:
+                if cleanup.cancelled():
+                    raise
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
 
     def _resolve_boot_args(self, vm_info: VMInfo) -> str:
         """Resolve final boot args, injecting static IP config and SSH key when absent."""
@@ -4514,9 +4600,9 @@ class CelestoManager:
             )
         except Exception as e:
             logger.warning("Error during cleanup for %s: %s", vm_id, e)
-            if require_bridge_cleanup:
+            if require_bridge_cleanup or vm_id in self._qemu_console_relays:
                 # The VM row and its disk must survive so a later delete can
-                # retry the ownership-checked bridge teardown.
+                # retry bridge teardown or pending console cleanup.
                 raise
         self._cleanup_vm_artifacts(
             vm_id,
@@ -5383,6 +5469,8 @@ class CelestoManager:
         self._check_workspace_mounts(vm_info)
 
         backend = self._backend_for_vm(vm_info)
+        if backend == BACKEND_QEMU and vm_id in self._qemu_console_relays:
+            await self._async_close_runtime_log(vm_id, backend, vm_info.control_socket_path)
         self._validate_network_policy(vm_info.config, backend)
         if (
             vm_info.config.internet_settings is not None
@@ -5453,7 +5541,7 @@ class CelestoManager:
                 clear_socket_path=True,
                 clear_display=True,
             )
-            self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+            await self._async_close_runtime_log(vm_id, backend, vm_info.control_socket_path)
             raise
 
         if cancelled:
@@ -5490,6 +5578,10 @@ class CelestoManager:
         vm_info = self._unrecorded_public_launches.get(vm_id) or self.state.get_vm(vm_id)
 
         if vm_info.status not in (VMState.RUNNING, VMState.PAUSED):
+            if vm_info.status == VMState.STOPPED:
+                await self._async_close_runtime_log(
+                    vm_id, self._backend_for_vm(vm_info), vm_info.control_socket_path
+                )
             logger.warning("VM %s is not running (status: %s)", vm_id, vm_info.status)
             return vm_info
 
@@ -5497,7 +5589,7 @@ class CelestoManager:
         await self._runtime_adapter_for_backend(backend).async_stop(vm_info, timeout=timeout)
         self._unrecorded_public_launches.pop(vm_id, None)
         self._stop_public_egress(vm_id)
-        self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+        control_socket_path = vm_info.control_socket_path
         vm_info = self.state.update_vm(
             vm_id,
             status=VMState.STOPPED,
@@ -5505,6 +5597,7 @@ class CelestoManager:
             clear_socket_path=True,
             clear_display=True,
         )
+        await self._async_close_runtime_log(vm_id, backend, control_socket_path)
         logger.info("VM stopped (async): %s (backend=%s)", vm_id, backend)
         return vm_info
 
@@ -5704,9 +5797,9 @@ class CelestoManager:
             )
         except Exception as e:
             logger.warning("Error during async cleanup for %s: %s", vm_id, e)
-            if require_bridge_cleanup:
+            if require_bridge_cleanup or vm_id in self._qemu_console_relays:
                 # See :meth:`_cleanup_resources`: the row and disk must
-                # survive so a later delete can retry bridge teardown.
+                # survive so a later delete can retry pending cleanup.
                 raise
         await asyncio.to_thread(
             self._cleanup_vm_artifacts,
@@ -5819,6 +5912,6 @@ class CelestoManager:
                     await self._async_unlink_socket(socket_path)
 
         self._close_runtime_log(vm_id, BACKEND_FIRECRACKER)
-        self._close_runtime_log(vm_id, BACKEND_QEMU)
+        await self._async_close_runtime_log(vm_id, BACKEND_QEMU)
         self._close_runtime_log(vm_id, BACKEND_LIBKRUN)
         self._close_runtime_log(vm_id, BACKEND_VZ)

@@ -19,13 +19,15 @@ The extra options are an internal integration contract for a prepared Linux pool
 
 The SDK does not install the helper, grant sudo access, create policies or resource groups, or activate host-wide isolation. Missing preparation causes an opted-in launch to fail. Installed helper behavior, AppArmor enforcement, resource limits, network policy, and deadline enforcement require separate integration qualification.
 
-The launcher keeps the tracked process ID across execution. It closes unrelated descriptors and uses the existing clean environment when an AppArmor policy is selected. The trusted helper receives only the computer identity, launcher PID, and process start time; the SDK does not request permission to write shared resource-group ancestors.
+The launcher keeps the tracked process ID across execution. It closes unrelated descriptors and uses the existing clean environment when an AppArmor policy is selected. Both confinement and resource-group-only launches validate the computer identity before using it in a path. The trusted helper receives only the computer identity, launcher PID, and process start time; the SDK does not request permission to write shared resource-group ancestors.
 
 ## Console ownership and cleanup
 
 Each bounded-console boot publishes a fresh private log inode, so output from an older detached writer cannot overwrite a later boot. Root preserves the validated owner's user and group IDs before publishing the file. A failed ownership transfer keeps the original file and its contents. An ordinary owner retains the normal group of the fresh file, including when the old file's group is no longer assignable.
 
-For computers that remain running under the existing manager-close contract, the console writer also stays alive. Exited writers are reaped, and live writers transfer their wait responsibility without retaining the manager. Stopping a computer waits for its writer before releasing the log. These changes do not alter the existing asynchronous-start cancellation ownership contract.
+Each bounded console uses one background diagnostic reader in the SDK process. It retains at most 4 KiB of error output and logs an unexpected writer exit with the affected log path. It also reaps the writer, without retaining the manager or its log handle. Closing the manager leaves detached computers and their writers running.
+
+Stopping a computer records it as stopped before waiting for its console writer. If cleanup times out, the writer remains tracked; repeating stop retries cleanup without stopping the computer again. A new launch must finish that cleanup before replacing the tracked writer; a cleanup timeout leaves the computer stopped so it can be retried. Async cleanup waits in a worker and retains its lifecycle claim through cancellation. Failed snapshot restores still restore the original disk and ownership record if console cleanup is pending, and report that pending cleanup separately from the original restore error.
 
 ## Verification and limits
 

@@ -87,8 +87,11 @@ def test_connect_tunnels_to_the_pinned_address() -> None:
         socket.create_connection((proxy.endpoint.host, proxy.endpoint.port)) as client,
     ):
         client.sendall(b"CONNECT public.test:443 HTTP/1.1\r\nHost: public.test:443\r\n\r\nhello")
-        # TCP can coalesce the CONNECT response and the first tunneled bytes.
-        response = _recv_until(client, b"\r\n\r\nworld")
+        # Read the entire stream so separately delivered trailing bytes fail too.
+        client.settimeout(2)
+        response = bytearray()
+        while chunk := client.recv(65536):
+            response.extend(chunk)
         assert response.startswith(b"HTTP/1.1 200")
         assert response.partition(b"\r\n\r\n")[2] == b"world"
 

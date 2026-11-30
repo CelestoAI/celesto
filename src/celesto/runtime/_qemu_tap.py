@@ -24,6 +24,10 @@ def open_qemu_tap(name: str) -> int:
     original_index = socket.if_nametoindex(name)
     fd = os.open("/dev/net/tun", os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
+        if fd < 3:
+            duplicate = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            os.close(fd)
+            fd = duplicate
         # Linux TUNSETIFF, IFF_TAP | IFF_NO_PI. A nonprivileged pool user can
         # attach only to a persistent TAP whose existing owner permits it.
         request = struct.pack("16sH22x", name.encode("ascii"), 0x0002 | 0x1000)

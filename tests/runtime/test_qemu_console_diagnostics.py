@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 PROBE = r"""
-import json, os, pathlib, subprocess, sys, time
+import json, os, pathlib, subprocess, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 import celesto.vm as runtime
 
@@ -78,6 +78,10 @@ try:
             relay.stdin.write(b'healthy console after diagnostics repair\n')
             relay.stdin.close()
             relay.wait(timeout=5)
+            for thread in threading.enumerate():
+                if thread.name == f'celesto-console-errors-{relay.pid}':
+                    thread.join(timeout=5)
+                    assert not thread.is_alive()
         receipt['console'] = (root / 'console.log').read_text()
         receipt['children_reaped_on_return'] = all(child.poll() is not None for child in children)
         receipt['stdin_closed_on_return'] = all(

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 PROBE = r"""
-import json, os, pathlib, resource, signal, subprocess, sys, time
+import json, os, pathlib, resource, signal, subprocess, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 import celesto.vm as runtime
 
@@ -96,6 +96,10 @@ try:
                 relay.stdin.write(b'actual high descriptor relay\n')
                 relay.stdin.close()
                 relay.wait(timeout=5)
+                for thread in threading.enumerate():
+                    if thread.name == f'celesto-console-errors-{relay.pid}':
+                        thread.join(timeout=5)
+                        assert not thread.is_alive()
                 receipt['output'] = (root / 'console.log').read_text()
                 receipt['relay_exit'] = relay.returncode
             receipt['log_bytes'] = (root / 'console.log').stat().st_size

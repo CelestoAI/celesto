@@ -882,6 +882,7 @@ def test_per_vm_launch_only_inherits_owned_tap_and_closes_parent_handle(
         assert console.call_args.kwargs == {
             "group": tmp_path / "cgroups" / info.vm_id,
             "deadline_epoch": 4000000000.0,
+            "log_path": tmp_path / "vm.log",
         }
         argv = popen.call_args.args[0]
         assert argv[argv.index("-p") + 1] == "celesto-pool-qemu-vm-qemu"
