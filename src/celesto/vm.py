@@ -2143,15 +2143,24 @@ class CelestoManager:
             recovery_command=f"celesto computer create --name {config.vm_id} --help",
         )
 
+    def _check_pending_launch(self, vm_id: str) -> None:
+        if vm_id in self._unrecorded_public_launches:
+            raise CelestoError(
+                f"Computer '{vm_id}' is still stopping; "
+                f"run 'celesto computer stop {vm_id}' before retrying."
+            )
+
+    @staticmethod
+    def _runtime_needs_stop(vm_info: VMInfo) -> bool:
+        return vm_info.status in (VMState.RUNNING, VMState.PAUSED) or (
+            vm_info.status == VMState.ERROR and vm_info.pid is not None and vm_info.pid > 0
+        )
+
     def _prepare_public_egress(self, vm_info: VMInfo) -> VMInfo:
         settings = vm_info.config.internet_settings
         if settings is None or settings.mode != "public":
             return vm_info
-        if vm_info.vm_id in self._unrecorded_public_launches:
-            raise CelestoError(
-                f"Computer '{vm_info.vm_id}' is still stopping; "
-                "close its Celesto session and retry."
-            )
+        self._check_pending_launch(vm_info.vm_id)
         self._stop_public_egress(vm_info.vm_id)
         if vm_info.network is None:
             raise CelestoError(f"Computer '{vm_info.vm_id}' has no network; create it again.")
@@ -2931,6 +2940,7 @@ class CelestoManager:
 
         # Get current state
         vm_info = self.state.get_vm(vm_id)
+        self._check_pending_launch(vm_id)
 
         if vm_info.status not in (VMState.CREATED, VMState.STOPPED):
             raise CelestoError(
@@ -3044,9 +3054,11 @@ class CelestoManager:
 
         # A launched process may be newer than its inventory row if persistence
         # and the first rollback both failed. Preserve its proxy until it stops.
-        vm_info = self._unrecorded_public_launches.get(vm_id) or self.state.get_vm(vm_id)
+        pending = self._unrecorded_public_launches.get(vm_id)
+        vm_info = pending or self.state.get_vm(vm_id)
 
-        if vm_info.status not in (VMState.RUNNING, VMState.PAUSED):
+        needs_stop = self._runtime_needs_stop(vm_info)
+        if not needs_stop and pending is None:
             if vm_info.status == VMState.STOPPED or (
                 vm_info.status == VMState.ERROR and vm_id in self._qemu_console_relays
             ):
@@ -3057,14 +3069,21 @@ class CelestoManager:
             return vm_info
 
         backend = self._backend_for_vm(vm_info)
-        self._runtime_adapter_for_backend(backend).stop(vm_info, timeout=timeout)
-        self._unrecorded_public_launches.pop(vm_id, None)
+        stopped_status = VMState.ERROR if vm_info.status == VMState.ERROR else VMState.STOPPED
+        if needs_stop:
+            self._runtime_adapter_for_backend(backend).stop(vm_info, timeout=timeout)
+        if pending is not None:
+            # Keep start blocked until inventory records the recovery state;
+            # a persistence retry must not signal an already exited process.
+            self._unrecorded_public_launches[vm_id] = vm_info.model_copy(
+                update={"status": stopped_status, "pid": None, "control_socket_path": None}
+            )
         self._stop_public_egress(vm_id)
         control_socket_path = vm_info.control_socket_path
         try:
             vm_info = self.state.update_vm(
                 vm_id,
-                status=VMState.STOPPED,
+                status=stopped_status,
                 clear_pid=True,
                 clear_socket_path=True,
                 clear_display=True,
@@ -3075,6 +3094,7 @@ class CelestoManager:
             except Exception as cleanup_error:
                 _note_cleanup_failure(persistence_error, cleanup_error)
             raise
+        self._unrecorded_public_launches.pop(vm_id, None)
         self._close_runtime_log(vm_id, backend, control_socket_path)
         logger.info("VM stopped: %s (backend=%s)", vm_id, backend)
         return vm_info
@@ -3607,7 +3627,9 @@ class CelestoManager:
                     {"snapshot_id": snapshot_id, label: str(required_path)},
                 )
 
-        if existing_vm is not None and existing_vm.status in (VMState.RUNNING, VMState.PAUSED):
+        if restore_vm_id in self._unrecorded_public_launches or (
+            existing_vm is not None and self._runtime_needs_stop(existing_vm)
+        ):
             self._stop_claimed(restore_vm_id, 10.0)
             existing_vm = self.state.get_vm(restore_vm_id)
 
@@ -3759,22 +3781,39 @@ class CelestoManager:
             for sidecar in existing_disk_sidecars:
                 with suppress(Exception):
                     sidecar.unlink()
+            self._unrecorded_public_launches.pop(restore_vm_id, None)
             return vm_info
-        except Exception as restore_error:
+        except BaseException as restore_error:
             if launch is not None:
-                with suppress(Exception):
-                    adapter.stop(
-                        VMInfo(
-                            vm_id=restore_vm_id,
-                            status=launch.status,
-                            config=persisted_vm_config,
-                            network=effective_snapshot.network_config,
-                            pid=launch.pid,
-                            control_socket_path=launch.control_socket_path,
-                            vsock_uds_path=launch.vsock_uds_path,
-                        ),
-                        timeout=5.0,
-                    )
+                self._unrecorded_public_launches[restore_vm_id] = VMInfo(
+                    vm_id=restore_vm_id,
+                    status=launch.status,
+                    config=persisted_vm_config,
+                    network=effective_snapshot.network_config,
+                    pid=launch.pid,
+                    control_socket_path=launch.control_socket_path,
+                    vsock_uds_path=launch.vsock_uds_path,
+                )
+            pending = self._unrecorded_public_launches.get(restore_vm_id)
+            if pending is not None:
+                stop_failed = False
+                try:
+                    adapter.stop(pending, timeout=5.0)
+                except Exception as stop_error:
+                    stop_failed = True
+                    _note_cleanup_failure(restore_error, stop_error)
+                    pending = pending.model_copy(update={"status": VMState.ERROR})
+                    self._unrecorded_public_launches[restore_vm_id] = pending
+                    with suppress(Exception):
+                        self.state.update_vm(
+                            restore_vm_id,
+                            status=pending.status,
+                            pid=pending.pid,
+                            control_socket_path=pending.control_socket_path,
+                        )
+                if stop_failed:
+                    raise
+                self._unrecorded_public_launches.pop(restore_vm_id, None)
             if created_vm_record:
                 cleanup_failed = False
                 try:
@@ -3896,7 +3935,7 @@ class CelestoManager:
             self._cleanup_resources(vm_id)
             raise
 
-        if vm_info.status in (VMState.RUNNING, VMState.PAUSED):
+        if self._runtime_needs_stop(vm_info):
             self._stop_claimed(vm_id, 10.0)
 
         self._stop_public_egress(vm_id)
@@ -4071,6 +4110,7 @@ class CelestoManager:
         firmware_vars_path: Path | None = None,
         swtpm_socket: Path | None = None,
         ssh_host_key: str | None = None,
+        _track_pending_restore: bool = False,
     ) -> subprocess.Popen[bytes]:
         """Start a QEMU process for the qemu backend.
 
@@ -4236,12 +4276,12 @@ class CelestoManager:
             self._qemu_console_relays[vm_info.vm_id] = console_relay
         self._log_files[key] = log_file
         self._process_handles[process.pid] = process
-        if vm_info.vm_id in self._public_egress:
+        if vm_info.vm_id in self._public_egress or _track_pending_restore:
             # Readiness can be interrupted before the adapter returns. Retain
             # the child now so failed termination cannot release its listener.
             self._unrecorded_public_launches[vm_info.vm_id] = vm_info.model_copy(
                 update={
-                    "status": VMState.RUNNING,
+                    "status": VMState.PAUSED if start_paused else VMState.RUNNING,
                     "pid": process.pid,
                     "control_socket_path": control_socket_path,
                 }
@@ -5507,6 +5547,7 @@ class CelestoManager:
         logger.info("Starting VM (async): %s", vm_id)
 
         vm_info = self.state.get_vm(vm_id)
+        self._check_pending_launch(vm_id)
 
         if vm_info.status not in (VMState.CREATED, VMState.STOPPED):
             raise CelestoError(
@@ -5629,9 +5670,11 @@ class CelestoManager:
     async def _async_stop_claimed(self, vm_id: str, timeout: float) -> VMInfo:
         logger.info("Stopping VM (async): %s", vm_id)
 
-        vm_info = self._unrecorded_public_launches.get(vm_id) or self.state.get_vm(vm_id)
+        pending = self._unrecorded_public_launches.get(vm_id)
+        vm_info = pending or self.state.get_vm(vm_id)
 
-        if vm_info.status not in (VMState.RUNNING, VMState.PAUSED):
+        needs_stop = self._runtime_needs_stop(vm_info)
+        if not needs_stop and pending is None:
             if vm_info.status == VMState.STOPPED or (
                 vm_info.status == VMState.ERROR and vm_id in self._qemu_console_relays
             ):
@@ -5642,14 +5685,19 @@ class CelestoManager:
             return vm_info
 
         backend = self._backend_for_vm(vm_info)
-        await self._runtime_adapter_for_backend(backend).async_stop(vm_info, timeout=timeout)
-        self._unrecorded_public_launches.pop(vm_id, None)
+        stopped_status = VMState.ERROR if vm_info.status == VMState.ERROR else VMState.STOPPED
+        if needs_stop:
+            await self._runtime_adapter_for_backend(backend).async_stop(vm_info, timeout=timeout)
+        if pending is not None:
+            self._unrecorded_public_launches[vm_id] = vm_info.model_copy(
+                update={"status": stopped_status, "pid": None, "control_socket_path": None}
+            )
         self._stop_public_egress(vm_id)
         control_socket_path = vm_info.control_socket_path
         try:
             vm_info = self.state.update_vm(
                 vm_id,
-                status=VMState.STOPPED,
+                status=stopped_status,
                 clear_pid=True,
                 clear_socket_path=True,
                 clear_display=True,
@@ -5660,6 +5708,7 @@ class CelestoManager:
             except Exception as cleanup_error:
                 _note_cleanup_failure(persistence_error, cleanup_error)
             raise
+        self._unrecorded_public_launches.pop(vm_id, None)
         await self._async_close_runtime_log(vm_id, backend, control_socket_path)
         logger.info("VM stopped (async): %s (backend=%s)", vm_id, backend)
         return vm_info
@@ -5682,7 +5731,7 @@ class CelestoManager:
             await self._async_cleanup_resources(vm_id)
             raise
 
-        if vm_info.status in (VMState.RUNNING, VMState.PAUSED):
+        if self._runtime_needs_stop(vm_info):
             await self._async_stop_claimed(vm_id, 10.0)
 
         self._stop_public_egress(vm_id)

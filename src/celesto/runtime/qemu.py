@@ -1679,6 +1679,7 @@ class QemuRuntimeAdapter(RuntimeAdapter):
                 start_paused=True,
                 root_node_name=QEMU_ROOT_NODE_NAME,
                 ssh_host_key=request.ssh_host_key if not disk_only else None,
+                _track_pending_restore=True,
             )
             self._wait_for_runtime(process, control_socket_path, request.boot_timeout)
 
@@ -1707,11 +1708,22 @@ class QemuRuntimeAdapter(RuntimeAdapter):
                 control_socket_path=control_socket_path,
                 status=VMState.RUNNING if request.resume_vm else VMState.PAUSED,
             )
-        except Exception:
+        except BaseException as restore_error:
             if process is not None:
-                with suppress(Exception):
-                    self._context.kill_process(process.pid)
-            if control_socket_path.exists():
+                try:
+                    self.stop(
+                        vm_info.model_copy(
+                            update={
+                                "pid": process.pid,
+                                "status": VMState.PAUSED,
+                                "control_socket_path": control_socket_path,
+                            }
+                        ),
+                        timeout=5.0,
+                    )
+                except Exception as cleanup_error:
+                    restore_error.add_note(str(cleanup_error))
+            elif control_socket_path.exists():
                 with suppress(Exception):
                     self._context.unlink_socket(control_socket_path)
             raise
