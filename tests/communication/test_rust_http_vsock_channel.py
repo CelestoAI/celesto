@@ -16,15 +16,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
+import http.client
 import io
 import json
 import os
 import queue
 import socket
+import sys
 import tarfile
 import tempfile
 import threading
+import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -89,42 +95,42 @@ class FakeRustChannel(RustHttpVsockChannel):
 
         def _serve() -> None:
             with guest:
-                data = _read_http_request(guest)
-                method, path, body = data
-                self.requests.append(data)
-                result = handler(method, path, body)
-                status = 200
-                headers: dict[str, str] = {}
-                if isinstance(result, tuple):
-                    if len(result) == 3:
-                        status, result, headers = result
-                    else:
-                        status, result = result
-                if isinstance(result, bytes):
-                    payload = result
-                    headers.setdefault("Content-Type", "application/octet-stream")
-                else:
-                    payload = (
-                        result.encode() if isinstance(result, str) else json.dumps(result).encode()
-                    )
-                    headers.setdefault("Content-Type", "application/json")
-                status_text = "OK" if status < 400 else "ERROR"
-                header_bytes = b"".join(
-                    f"{name}: {value}\r\n".encode() for name, value in headers.items()
-                )
-                if headers.get("Transfer-Encoding") == "chunked":
-                    payload = f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n\r\n"
-                elif "Content-Length" not in headers:
-                    header_bytes += f"Content-Length: {len(payload)}\r\n".encode()
-                guest.sendall(
-                    f"HTTP/1.1 {status} {status_text}\r\n".encode()
-                    + header_bytes
-                    + b"Connection: close\r\n\r\n"
-                    + payload
-                )
+                _serve_http_request(guest, handler, self.requests)
 
         threading.Thread(target=_serve, daemon=True).start()
         return host
+
+
+def _serve_http_request(guest: socket.socket, handler: Handler, requests: list) -> None:
+    data = _read_http_request(guest)
+    method, path, body = data
+    requests.append(data)
+    result = handler(method, path, body)
+    status = 200
+    headers: dict[str, str] = {}
+    if isinstance(result, tuple):
+        if len(result) == 3:
+            status, result, headers = result
+        else:
+            status, result = result
+    if isinstance(result, bytes):
+        payload = result
+        headers.setdefault("Content-Type", "application/octet-stream")
+    else:
+        payload = result.encode() if isinstance(result, str) else json.dumps(result).encode()
+        headers.setdefault("Content-Type", "application/json")
+    status_text = "OK" if status < 400 else "ERROR"
+    header_bytes = b"".join(f"{name}: {value}\r\n".encode() for name, value in headers.items())
+    if headers.get("Transfer-Encoding") == "chunked":
+        payload = f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n\r\n"
+    elif "Content-Length" not in headers:
+        header_bytes += f"Content-Length: {len(payload)}\r\n".encode()
+    guest.sendall(
+        f"HTTP/1.1 {status} {status_text}\r\n".encode()
+        + header_bytes
+        + b"Connection: close\r\n\r\n"
+        + payload
+    )
 
 
 class FakeTerminalChannel(FakeRustChannel):
@@ -206,6 +212,14 @@ def _read_http_request(sock: socket.socket) -> tuple[str, str, bytes]:
         if not chunk:
             raise AssertionError("HTTP request closed before full body")
         body += chunk
+    if (method, path) == ("POST", "/exec"):
+        headers = dict(line.split(": ", 1) for line in lines[1:])
+        headers = {name.lower(): value for name, value in headers.items()}
+        assert headers["host"] == "celesto-guest-agent"
+        assert headers["connection"] == "close"
+        assert headers["content-type"] == "application/json"
+        assert headers["accept"] == "application/json"
+        assert int(headers["content-length"]) == len(body)
     return method, path, body
 
 
@@ -304,7 +318,7 @@ def test_wait_ready_polls_quickly_during_early_boot(monkeypatch: pytest.MonkeyPa
     assert sleeps == [0.02, 0.02]
 
 
-def test_from_uds_closes_socket_when_connect_rejected() -> None:
+def test_from_uds_closes_socket_when_connect_rejected(exec_route) -> None:
     sock_dir = tempfile.TemporaryDirectory(prefix="svsock-", dir="/tmp")
     uds = str(Path(sock_dir.name) / "vsock.sock")
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -331,7 +345,7 @@ def test_from_uds_closes_socket_when_connect_rejected() -> None:
     try:
         channel = RustHttpVsockChannel.from_uds(uds)
         with pytest.raises(CelestoError, match="CONNECT handshake failed"):
-            channel._open_uds()
+            channel.run("must not run")
         assert closed.get(timeout=2) == b""
     finally:
         server.close()
@@ -912,3 +926,443 @@ def _capabilities(features: dict[str, bool], *, limits: dict[str, Any] | None = 
         return {"protocol_version": 2, "features": features, "limits": limits or {}}
 
     return _handler
+
+
+@contextmanager
+def _unix_guest(handlers, *, raw=False):
+    """Real CONNECT listener, sharing the existing HTTP handler/writer."""
+    with tempfile.TemporaryDirectory(prefix="exec-", dir="/tmp") as directory:
+        path = str(Path(directory) / "vsock.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(path)
+            server.listen(len(handlers))
+            server.settimeout(4)
+            errors = queue.Queue()
+            requests = []
+            workers = []
+
+            def serve(conn, handler):
+                try:
+                    with conn:
+                        conn.settimeout(4)
+                        line = bytearray()
+                        while not line.endswith(b"\n"):
+                            byte = conn.recv(1)
+                            assert byte, "closed before CONNECT"
+                            line.extend(byte)
+                        assert bytes(line) == b"CONNECT 1024\n"
+                        conn.sendall(b"OK 1024\n")
+                        if raw:
+                            handler(conn, requests)
+                        elif callable(handler):
+                            _serve_http_request(conn, handler, requests)
+                        else:
+                            requests.append(_read_http_request(conn))
+                            conn.sendall(handler)
+                        conn.shutdown(socket.SHUT_WR)
+                        assert conn.recv(1) == b"", "client retained its connection"
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # Expected when a bounded reader rejects a reply early.
+                except BaseException as exc:
+                    errors.put(exc)
+
+            def accept():
+                try:
+                    for handler in handlers:
+                        conn, _ = server.accept()
+                        worker = threading.Thread(target=serve, args=(conn, handler))
+                        workers.append(worker)
+                        worker.start()
+                except BaseException as exc:
+                    errors.put(exc)
+
+            thread = threading.Thread(target=accept)
+            thread.start()
+            try:
+                yield path, requests
+            finally:
+                thread.join(6)
+                for worker in workers:
+                    worker.join(6)
+                    assert not worker.is_alive()
+                assert not thread.is_alive()
+                if not errors.empty():
+                    raise errors.get()
+
+
+@pytest.fixture(params=[False, True], ids=["python", "native"])
+def exec_route(request, monkeypatch):
+    from celesto_core import guest_exec
+
+    if request.param and sys.platform != "linux":
+        pytest.skip("native SDK selection is limited to Linux Unix bridges")
+    assert guest_exec.available(), "native boundary tests require the candidate core"
+    monkeypatch.setattr(vsock_channel, "_NATIVE_EXEC_ENABLED", request.param)
+    if request.param:
+
+        def no_python_socket(self):
+            pytest.fail("forced native execution used Python I/O")
+
+        monkeypatch.setattr(RustHttpVsockChannel, "_open", no_python_socket)
+    return request.param
+
+
+@pytest.mark.parametrize("timeout,rounded", [(10.0, 10), (10.1, 11)])
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_exec_unix_request_and_result(exec_route, timeout, rounded, exit_code):
+    def handler(method, path, body):
+        assert (method, path) == ("POST", "/exec")
+        assert (
+            body
+            == json.dumps(
+                {"command": "echo ☃", "shell": "raw", "timeout_seconds": rounded}
+            ).encode()
+        )
+        return {"ok": True, "exit_code": exit_code, "stdout": "☃", "stderr": "err"}
+
+    with _unix_guest([handler]) as (path, requests):
+        result = RustHttpVsockChannel.from_uds(path).run("echo ☃", timeout=timeout, shell="raw")
+    assert (result.exit_code, result.stdout, result.stderr) == (exit_code, "☃", "err")
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "utf8", "escaped"])
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+@pytest.mark.parametrize("framing", ["declared", "chunked", "eof"])
+def test_exec_wire_limit(exec_route, encoding, delta, framing):
+    # Always exercise the production 8MiB cap, independently of decoded output.
+    limit = vsock_channel._MAX_EXEC_JSON_RESPONSE_BYTES
+    text = {"ascii": "a", "utf8": "☃", "escaped": "\x00"}[encoding]
+    ensure_ascii = encoding != "utf8"
+    overhead = len(json.dumps({"ok": True, "stdout": ""}).encode())
+    unit = len(json.dumps(text, ensure_ascii=ensure_ascii).encode()) - 2
+    text *= (limit + delta - overhead) // unit
+    encoded = json.dumps({"ok": True, "stdout": text}, ensure_ascii=ensure_ascii).encode()
+    payload = encoded + b" " * (limit + delta - len(encoded))
+    if framing == "eof":
+        response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + payload
+    else:
+        headers = {"Transfer-Encoding": "chunked"} if framing == "chunked" else {}
+
+        def response(*_):
+            return 200, payload, headers
+
+    from celesto.exceptions import GuestResponseTooLargeError
+
+    with _unix_guest([response]) as (path, _):
+        channel = RustHttpVsockChannel.from_uds(path)
+        if delta > 0:
+            with pytest.raises(GuestResponseTooLargeError) as caught:
+                channel.run("true")
+            assert caught.value.limit_bytes == limit
+        else:
+            assert channel.run("true").stdout == text
+
+
+@pytest.mark.parametrize(
+    "response,exception,message",
+    [
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n{}",
+            http.client.IncompleteRead,
+            "2 bytes read, 6 more expected",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc",
+            http.client.IncompleteRead,
+            None,
+        ),
+        (b"", http.client.RemoteDisconnected, "Remote end closed connection without response"),
+        (
+            b"HTTP/1.1 500 ERROR\r\nContent-Length: 3\r\n\r\nbad",
+            CelestoError,
+            "guest agent HTTP 500 for POST /exec: bad",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nx-celesto-file-size: -1\r\n\r\n{}",
+            CelestoError,
+            "negative x-celesto-file-size",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nx-celesto-file-size: nope\r\n\r\n{}",
+            CelestoError,
+            "invalid x-celesto-file-size",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]",
+            CelestoError,
+            "non-object JSON response",
+        ),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}x", json.JSONDecodeError, "Extra data"),
+    ],
+)
+def test_exec_errors_never_replay(exec_route, response, exception, message):
+    with _unix_guest([response]) as (path, requests), pytest.raises(exception, match=message):
+        RustHttpVsockChannel.from_uds(path).run("mutating command")
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("status,limit", [(200, 8 * 1024 * 1024), (500, 1024 * 1024)])
+@pytest.mark.parametrize("header", ["Content-Length", "x-celesto-file-size"])
+def test_exec_declared_size_precedes_http_error(exec_route, status, limit, header):
+    from celesto.exceptions import GuestResponseTooLargeError
+
+    response = f"HTTP/1.1 {status} reply\r\n{header}: {limit + 1}\r\n\r\n".encode()
+    with _unix_guest([response]) as (path, _):
+        with pytest.raises(GuestResponseTooLargeError) as caught:
+            RustHttpVsockChannel.from_uds(path).run("true")
+        assert caught.value.limit_bytes == limit
+
+
+@pytest.mark.parametrize(
+    "reply,exception,message",
+    [
+        (
+            {"timed_out": True},
+            OperationTimeoutError,
+            "Operation 'vsock run: sleep' timed out after 2s",
+        ),
+        ({"ok": False, "error": "denied"}, CelestoError, "guest agent error during run: denied"),
+    ],
+)
+def test_exec_domain_errors(exec_route, reply, exception, message):
+    with _unix_guest([lambda *_: reply]) as (path, _), pytest.raises(exception, match=message):
+        RustHttpVsockChannel.from_uds(path).run("sleep", timeout=1.1)
+
+
+def test_exec_concurrent_calls_release_gil_and_cleanup(exec_route):
+    from concurrent.futures import ThreadPoolExecutor
+
+    count = 8
+    barrier = threading.Barrier(count)
+
+    def handler(*_):
+        barrier.wait(3)  # Requires Python to run while every native caller waits.
+        return {"ok": True, "stdout": "done"}
+
+    before = len(os.listdir("/proc/self/fd")) if Path("/proc/self/fd").exists() else None
+    with _unix_guest([handler] * count) as (path, requests):
+        channel = RustHttpVsockChannel.from_uds(path)
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            assert all(r.stdout == "done" for r in pool.map(channel.run, ["true"] * count))
+    assert len(requests) == count
+    if before is not None:
+        assert len(os.listdir("/proc/self/fd")) == before
+
+
+def test_exec_async_cancellation_keeps_guest_outcome(exec_route):
+    from unittest.mock import MagicMock
+
+    from celesto import Celesto
+    from celesto.types import VMState
+
+    submitted, release, completed = threading.Event(), threading.Event(), threading.Event()
+
+    def handler(*_):
+        submitted.set()
+        assert release.wait(3)
+        completed.set()  # Observable guest outcome survives waiter cancellation.
+        return {"ok": True, "stdout": "completed"}
+
+    with _unix_guest([handler]) as (path, requests):
+        channel = RustHttpVsockChannel.from_uds(path)
+        vm = Celesto.__new__(Celesto)
+        vm._refresh_info = MagicMock()
+        vm._info = MagicMock(status=VMState.RUNNING)
+        vm.can_run_commands = MagicMock(return_value=True)
+        vm._ensure_control_for_operation = MagicMock(return_value=channel)
+
+        async def scenario():
+            task = asyncio.create_task(vm.async_run("write sentinel"))
+            assert await asyncio.to_thread(submitted.wait, 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+
+        asyncio.run(scenario())  # to_thread worker finishes before executor shutdown.
+    assert completed.is_set() and len(requests) == 1
+
+
+def test_exec_selection_old_core_and_rollback(monkeypatch):
+    from celesto_core import guest_exec
+
+    monkeypatch.setattr(vsock_channel, "_NATIVE_EXEC_ENABLED", True)
+    monkeypatch.setattr(guest_exec, "available", lambda: False)
+    # A real Unix route must select Python before I/O when the core is older.
+    with _unix_guest([lambda *_: {"ok": True}]) as (path, _):
+        assert RustHttpVsockChannel.from_uds(path).run("true").exit_code == -1
+    monkeypatch.setattr(guest_exec, "available", lambda: True)
+    monkeypatch.setattr(vsock_channel, "_NATIVE_EXEC_ENABLED", False)
+    with _unix_guest([lambda *_: {"ok": True}]) as (path, _):
+        assert RustHttpVsockChannel.from_uds(path).run("true").exit_code == -1
+
+
+@pytest.mark.parametrize("phase", ["handshake", "http"])
+def test_native_exec_timeout_phases_and_cleanup(tmp_path, phase):
+    from celesto_core import guest_exec
+
+    assert guest_exec.available()
+    # Test core with short durations without changing the public SDK timeout floor.
+    with tempfile.TemporaryDirectory(prefix="phase-", dir="/tmp") as directory:
+        path = str(Path(directory) / "sock")
+        closed = queue.Queue()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen(1)
+
+            def serve():
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(2)
+                    assert conn.recv(1024) == b"CONNECT 1024\n"
+                    if phase == "http":
+                        conn.sendall(b"OK 1024\n")
+                        _read_http_request(conn)
+                    closed.put(conn.recv(1))
+
+            thread = threading.Thread(target=serve)
+            thread.start()
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                guest_exec.request(path, 1024, b"{}", 0.15, 0.4, 1024)
+            elapsed = time.monotonic() - started
+            assert elapsed >= (0.15 if phase == "handshake" else 0.4)
+            assert elapsed < 1.5
+            assert closed.get(timeout=2) == b""
+            thread.join(2)
+
+
+def test_native_exec_missing_socket_preserves_errno(tmp_path):
+    from celesto_core import guest_exec
+
+    with pytest.raises(FileNotFoundError) as caught:
+        guest_exec.request(str(tmp_path / "missing"), 1024, b"{}", 1.0, 2.0, 1024)
+    assert caught.value.errno == errno.ENOENT
+    assert str(caught.value) == str(FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT)))
+
+
+def test_exec_ignores_bytes_after_declared_body(exec_route):
+    payload = b'{"ok": true}'
+    response = f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
+    with _unix_guest([response + payload + b"extra bytes"]) as (path, _):
+        assert RustHttpVsockChannel.from_uds(path).run("true").exit_code == -1
+
+
+@pytest.mark.parametrize(
+    "response,exception,message",
+    [
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: bad\r\n\r\n{}",
+            CelestoError,
+            "guest agent returned invalid Content-Length for POST /exec: 'bad'",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n{}",
+            CelestoError,
+            "guest agent returned negative Content-Length for POST /exec",
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc",
+            http.client.IncompleteRead,
+            "IncompleteRead(0 bytes read)",
+        ),
+    ],
+)
+def test_exec_malformed_response_exact_errors(exec_route, request, response, exception, message):
+    if exec_route:
+        request.node.add_marker(
+            pytest.mark.xfail(
+                strict=True,
+                reason="Exact malformed-response error parity is required before native activation",
+            )
+        )
+    with _unix_guest([response]) as (path, _):
+        with pytest.raises(exception) as caught:
+            RustHttpVsockChannel.from_uds(path).run("true")
+        assert str(caught.value) == message
+
+
+@pytest.mark.parametrize("phase", ["total_write", "response_read"])
+def test_exec_large_submission_preserves_timeout_phases(exec_route, phase):
+    from celesto_core import guest_exec
+
+    body = json.dumps({"command": "x" * (1024 * 1024)}).encode()
+    observed = {}
+    write_timeout = phase == "total_write"
+
+    def slow_guest(conn, requests):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            assert chunk, "client closed before request headers"
+            data += chunk
+        headers, first = data.split(b"\r\n\r\n", 1)
+        method, path, _ = headers.split(b"\r\n", 1)[0].decode().split()
+        size = int(
+            next(
+                line.split(b":", 1)[1]
+                for line in headers.split(b"\r\n")
+                if line.lower().startswith(b"content-length:")
+            )
+        )
+        requests.append((method, path, b""))
+        received = len(first)
+        try:
+            while received < size:
+                chunk = conn.recv(min(16384, size - received))
+                if not chunk:
+                    break
+                received += len(chunk)
+                if write_timeout:
+                    conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+                # gstack-timing-ok: controlled peer backpressure is the timeout condition.
+                time.sleep(0.01 if write_timeout else 0.005)
+            if received == size:
+                if not write_timeout:
+                    # gstack-timing-ok: this is guest response latency, after its upload phase.
+                    time.sleep(0.3)
+                conn.sendall(
+                    b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{"ok":true}'
+                )
+        finally:
+            observed["received"] = received
+
+    timeout = 0.2 if write_timeout else 0.5
+    with _unix_guest([slow_guest], raw=True) as (path, requests):
+
+        def submit():
+            if exec_route:
+                return guest_exec.request(path, 1024, body, 1.0, timeout, 1024)[1]
+            return RustHttpVsockChannel.from_uds(path)._request_bytes(
+                "POST",
+                "/exec",
+                body,
+                content_type="application/json",
+                timeout=timeout,
+                max_bytes=1024,
+            )[1]
+
+        if write_timeout:
+            with pytest.raises((TimeoutError, OperationTimeoutError)):
+                submit()
+        else:
+            assert submit() == b'{"ok":true}'
+    assert len(requests) == 1
+    assert observed["received"] < len(body) if write_timeout else observed["received"] == len(body)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Unix backlog returns immediate EAGAIN")
+def test_native_exec_preserves_backlog_error():
+    from celesto_core import guest_exec
+
+    with tempfile.TemporaryDirectory(prefix="backlog-", dir="/tmp") as directory:
+        path = str(Path(directory) / "sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(path)
+            listener.listen(0)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as blocker:
+                blocker.connect(path)
+                with pytest.raises(BlockingIOError) as caught:
+                    guest_exec.request(path, 1024, b"{}", 0.2, 0.5, 1024)
+                assert caught.value.errno == errno.EAGAIN

@@ -257,6 +257,78 @@ fn firecracker_wait_for_socket(_py: Python<'_>, _socket_path: &str, _timeout: f6
     ))
 }
 
+// Private wire errors carry structured details; the public wrapper restores
+// standard Python transport exceptions without putting Python types in Rust I/O.
+pyo3::create_exception!(_ffi, GuestExecError, pyo3::exceptions::PyException);
+
+#[pyfunction]
+fn has_native_guest_exec() -> bool {
+    cfg!(unix)
+}
+
+#[cfg(unix)]
+#[pyfunction]
+fn guest_exec_request(
+    py: Python<'_>,
+    socket_path: &str,
+    port: u32,
+    body: &[u8],
+    connect_timeout: f64,
+    request_timeout: f64,
+    max_bytes: usize,
+) -> PyResult<(u16, pyo3::Py<pyo3::types::PyBytes>)> {
+    use crate::guest_exec::Error;
+    let (status, data) = py
+        .detach(|| {
+            crate::guest_exec::request(
+                socket_path,
+                port,
+                body,
+                connect_timeout,
+                request_timeout,
+                max_bytes,
+            )
+        })
+        .map_err(|error| match error {
+            Error::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                pyo3::exceptions::PyTimeoutError::new_err("timed out")
+            }
+            Error::Io(error) => match error.raw_os_error() {
+                Some(errno) => GuestExecError::new_err(("os", errno)),
+                None => error.into(),
+            },
+            Error::TooLarge { status, limit } => GuestExecError::new_err(("size", status, limit)),
+            Error::Handshake(line) => GuestExecError::new_err(("handshake", line)),
+            Error::InvalidSize { name, value } => GuestExecError::new_err(("header", name, value)),
+            Error::Incomplete { partial, expected } => GuestExecError::new_err((
+                "incomplete",
+                pyo3::types::PyBytes::new(py, &partial).unbind(),
+                expected,
+            )),
+            Error::Http(error) if error.is_incomplete_message() => {
+                GuestExecError::new_err(("disconnected",))
+            }
+            Error::Http(error) => GuestExecError::new_err(("http", error.to_string())),
+            Error::InvalidTimeout => pyo3::exceptions::PyValueError::new_err(error.to_string()),
+        })?;
+    Ok((status, pyo3::types::PyBytes::new(py, &data).unbind()))
+}
+
+#[cfg(not(unix))]
+#[pyfunction]
+fn guest_exec_request(
+    _socket_path: &str,
+    _port: u32,
+    _body: &[u8],
+    _connect_timeout: f64,
+    _request_timeout: f64,
+    _max_bytes: usize,
+) -> PyResult<(u16, Vec<u8>)> {
+    Err(pyo3::exceptions::PyOSError::new_err(
+        "Not available on this platform",
+    ))
+}
+
 /// Private Python extension module. Public Python code lives in wrapper modules.
 #[pymodule]
 fn _ffi(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -264,7 +336,10 @@ fn _ffi(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "ImageSizeLimitError",
         m.py().get_type::<ImageSizeLimitError>(),
     )?;
+    m.add("GuestExecError", m.py().get_type::<GuestExecError>())?;
     pyo3_log::init();
+    m.add_function(wrap_pyfunction!(has_native_guest_exec, m)?)?;
+    m.add_function(wrap_pyfunction!(guest_exec_request, m)?)?;
 
     m.add_function(wrap_pyfunction!(has_native_networking, m)?)?;
     m.add_function(wrap_pyfunction!(has_native_qmp, m)?)?;

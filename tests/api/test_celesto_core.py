@@ -219,3 +219,18 @@ def test_write_sysctl_reports_unsupported_platform_on_macos() -> None:
     """macOS should get the same unsupported-platform error as TAP helpers."""
     with pytest.raises(OSError, match="Not available on this platform"):
         celesto_core.network.write_sysctl("net.ipv4.ip_forward", "1")
+
+
+def test_guest_exec_public_wrapper_preserves_top_level_exports() -> None:
+    from celesto_core import guest_exec
+
+    assert guest_exec.available()
+    assert "guest_exec" not in celesto_core.__all__
+    assert list(inspect.signature(guest_exec.request).parameters) == [
+        "socket_path",
+        "port",
+        "body",
+        "connect_timeout",
+        "request_timeout",
+        "max_bytes",
+    ]
