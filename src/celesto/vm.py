@@ -3611,6 +3611,9 @@ class CelestoManager:
             self._stop_claimed(restore_vm_id, 10.0)
             existing_vm = self.state.get_vm(restore_vm_id)
 
+        if restore_vm_id in self._qemu_console_relays:
+            self._close_runtime_log(restore_vm_id, BACKEND_QEMU)
+
         managed_disk_path = self._instance_disk_path(
             restore_vm_id,
             snapshot.backend,
@@ -3773,8 +3776,21 @@ class CelestoManager:
                         timeout=5.0,
                     )
             if created_vm_record:
-                with suppress(Exception):
+                cleanup_failed = False
+                try:
                     self._cleanup_resources(restore_vm_id)
+                except Exception as cleanup_error:
+                    cleanup_failed = True
+                    _note_cleanup_failure(restore_error, cleanup_error)
+                    with suppress(Exception):
+                        self.state.update_vm(
+                            restore_vm_id,
+                            status=VMState.ERROR,
+                            clear_pid=True,
+                            clear_socket_path=True,
+                        )
+                if cleanup_failed:
+                    raise
                 with suppress(Exception):
                     self.state.delete_vm(restore_vm_id)
             elif existing_vm is not None:

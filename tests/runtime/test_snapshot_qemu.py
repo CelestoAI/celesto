@@ -35,7 +35,7 @@ from celesto.exceptions import (
     VMNotFoundError,
 )
 from celesto.qmp import QMPDirtyBitmap, QMPJobFailedError, QMPJobTimeoutError
-from celesto.runtime.base import QemuDirtyBitmapBackup
+from celesto.runtime.base import QemuDirtyBitmapBackup, RuntimeLaunch
 from celesto.runtime.qemu import (
     _QEMU_BLOCK_NODE_NAME_MAX,
     QemuRuntimeAdapter,
@@ -779,6 +779,129 @@ def test_restore_qemu_snapshot_rolls_back_new_vm_resources_on_failure(
 
 
 @pytest.mark.parametrize("console_timeout", [False, True])
+@pytest.mark.parametrize("failure_stage", ["launch", "publish"])
+def test_failed_restore_retains_new_row_until_console_cleanup_finishes(
+    qemu_smol_vm: CelestoManager,
+    qemu_config: VMConfig,
+    tmp_path: Path,
+    console_timeout: bool,
+    failure_stage: str,
+) -> None:
+    """A pending writer must leave a reachable row and retryable artifacts."""
+    _create_qemu_vm(qemu_smol_vm, qemu_config)
+    original = qemu_smol_vm.get("vm001")
+    assert original.network is not None
+    snapshot_disk = tmp_path / "saved.qcow2"
+    snapshot_disk.write_text("snapshot")
+    snapshot = SnapshotInfo(
+        snapshot_id="pending-restore",
+        vm_id=original.vm_id,
+        backend="qemu",
+        vm_config=original.config,
+        network_config=original.network,
+        artifacts=SnapshotArtifacts(disk_path=snapshot_disk),
+        created_at=datetime.now(UTC),
+    )
+    qemu_smol_vm.state.create_snapshot(snapshot)
+    qemu_smol_vm.delete(original.vm_id)
+    failure = CelestoError("restore fixture failed")
+    relay = MagicMock()
+    if console_timeout:
+        relay.wait.side_effect = subprocess.TimeoutExpired("console", 5)
+    adapter = MagicMock()
+    artifacts: list[Path] = []
+
+    def restore(request):
+        disk = request.managed_disk_path
+        backing = disk.with_name(f"{disk.name}.backing-0.qcow2")
+        disk.write_text("restored disk")
+        backing.write_text("backing disk")
+        artifacts.extend([disk, backing])
+        qemu_smol_vm._qemu_console_relays[original.vm_id] = relay
+        if failure_stage == "launch":
+            raise failure
+        return RuntimeLaunch(pid=98765, control_socket_path=None, status=VMState.RUNNING)
+
+    adapter.restore_snapshot.side_effect = restore
+    managed = qemu_smol_vm.data_dir / "disks" / "vm001.qcow2"
+    try:
+        with (
+            patch.object(qemu_smol_vm, "_runtime_adapter_for_snapshot", return_value=adapter),
+            patch.object(qemu_smol_vm.state, "mark_snapshot_restored", side_effect=failure),
+            pytest.raises(CelestoError, match="restore fixture failed") as caught,
+        ):
+            qemu_smol_vm.restore_snapshot(snapshot.snapshot_id)
+        assert caught.value is failure
+        if console_timeout:
+            failed = qemu_smol_vm.get(original.vm_id)
+            assert failed.status == VMState.ERROR and failed.pid is None
+            assert managed.exists() and artifacts[1].exists()
+            assert "Console cleanup is still pending" in " ".join(failure.__notes__)
+            relay.wait.side_effect = None
+            relay.wait.return_value = 0
+            qemu_smol_vm.stop(original.vm_id)
+            assert original.vm_id not in qemu_smol_vm._qemu_console_relays
+            qemu_smol_vm.delete(original.vm_id)
+        with pytest.raises(VMNotFoundError):
+            qemu_smol_vm.get(original.vm_id)
+        assert not managed.exists()
+        assert not any(path.exists() for path in artifacts)
+        assert snapshot_disk.read_text() == "snapshot"
+    finally:
+        qemu_smol_vm._qemu_console_relays.clear()
+        qemu_smol_vm.close()
+
+
+def test_restore_finishes_pending_console_before_staging_disks(
+    qemu_smol_vm: CelestoManager, qemu_config: VMConfig, tmp_path: Path
+) -> None:
+    _create_qemu_vm(qemu_smol_vm, qemu_config)
+    original = qemu_smol_vm.state.update_vm("vm001", status=VMState.STOPPED)
+    managed = original.config.rootfs_path
+    assert managed is not None and original.network is not None
+    original_bytes = managed.read_bytes()
+    owner = qemu_smol_vm._read_disk_owner_bytes(managed)
+    disk = tmp_path / "saved.qcow2"
+    disk.write_text("snapshot")
+    snapshot = SnapshotInfo(
+        snapshot_id="pending-preflight",
+        vm_id=original.vm_id,
+        backend="qemu",
+        vm_config=original.config,
+        network_config=original.network,
+        artifacts=SnapshotArtifacts(disk_path=disk),
+        created_at=datetime.now(UTC),
+    )
+    qemu_smol_vm.state.create_snapshot(snapshot)
+    relay = MagicMock()
+    relay.wait.side_effect = subprocess.TimeoutExpired("console", 5)
+    qemu_smol_vm._qemu_console_relays[original.vm_id] = relay
+    adapter = MagicMock()
+
+    def restore(request):
+        qemu_smol_vm._close_runtime_log(original.vm_id, "qemu")
+        request.managed_disk_path.write_text("restored disk")
+        return RuntimeLaunch(pid=98765, control_socket_path=None, status=VMState.PAUSED)
+
+    adapter.restore_snapshot.side_effect = restore
+    try:
+        with patch.object(qemu_smol_vm, "_runtime_adapter_for_snapshot", return_value=adapter):
+            with pytest.raises(CelestoError, match="Console cleanup is still pending"):
+                qemu_smol_vm.restore_snapshot(snapshot.snapshot_id)
+            assert qemu_smol_vm.get(original.vm_id).status == VMState.STOPPED
+            assert managed.read_bytes() == original_bytes
+            assert qemu_smol_vm._read_disk_owner_bytes(managed) == owner
+            adapter.restore_snapshot.assert_not_called()
+            relay.wait.side_effect = None
+            relay.wait.return_value = 0
+            assert qemu_smol_vm.restore_snapshot(snapshot.snapshot_id).status == VMState.PAUSED
+            adapter.restore_snapshot.assert_called_once()
+    finally:
+        qemu_smol_vm._qemu_console_relays.clear()
+        qemu_smol_vm.close()
+
+
+@pytest.mark.parametrize("console_timeout", [False, True])
 def test_restore_qemu_snapshot_restores_backup_when_status_update_fails(
     qemu_smol_vm: CelestoManager,
     qemu_config: VMConfig,
@@ -810,9 +933,15 @@ def test_restore_qemu_snapshot_restores_backup_when_status_update_fails(
     relay = MagicMock()
     if console_timeout:
         relay.wait.side_effect = subprocess.TimeoutExpired("console", 5)
-        qemu_smol_vm._qemu_console_relays["vm001"] = relay
+
+    def fail_state_update(*_args, **_kwargs):
+        # This attempt's writer appears after the pending-writer preflight.
+        if console_timeout:
+            qemu_smol_vm._qemu_console_relays["vm001"] = relay
+        raise CelestoError("state failed")
+
     with (
-        patch.object(qemu_smol_vm.state, "update_vm", side_effect=CelestoError("state failed")),
+        patch.object(qemu_smol_vm.state, "update_vm", side_effect=fail_state_update),
         pytest.raises(CelestoError, match="state failed"),
     ):
         qemu_smol_vm.restore_snapshot("snap-001")

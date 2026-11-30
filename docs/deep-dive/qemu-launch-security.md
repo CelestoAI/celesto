@@ -29,7 +29,7 @@ Each bounded console uses one background diagnostic reader in the SDK process. I
 
 Stopping a computer records it as stopped before waiting for its console writer. If cleanup times out, the writer remains tracked; repeating stop retries cleanup without stopping the computer again, including after a failed start or restore leaves an error state. Delete reaps the writer before removing its network interface or releasing its address. A new launch must finish pending cleanup before replacing the tracked writer; a cleanup timeout preserves its existing state so cleanup can be retried.
 
-Async cleanup waits in a worker and retains its lifecycle claim through cancellation. Cancellation is propagated after the worker finishes, with cleanup failures logged separately. Start and restore keep their original error when console cleanup also fails. Stop still attempts console cleanup if saving its stopped state fails. Restore uses the same per-computer lifecycle claim as start, stop and delete, and completes disk/owner rollback when console cleanup is pending.
+Async cleanup waits in a worker and retains its lifecycle claim through cancellation. Cancellation is propagated after the worker finishes, with cleanup failures logged separately. Start and restore keep their original error when console cleanup also fails. Stop still attempts console cleanup if saving its stopped state fails. Restore uses the same per-computer lifecycle claim as start, stop and delete. It completes disk/owner rollback for existing computers; a failed restore that created a new computer retains its row and files until cleanup succeeds.
 
 ## Verification and limits
 
