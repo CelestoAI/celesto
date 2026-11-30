@@ -61,7 +61,7 @@ Current parity-fix source, rebuilt wheel/sdist and installed-artifact evidence i
 in `${CELESTO_WORKSPACE}/outputs/celesto-exec-parity-fix-20261129/`.
 Earlier packaging evidence remains in
 `${CELESTO_WORKSPACE}/outputs/celesto-exec-publication-20261129/`.
-The adversarial review and unchanged Rust-check evidence is in
+Earlier adversarial review and Rust-check evidence remains in
 `${CELESTO_WORKSPACE}/outputs/celesto-exec-review-20261129/`.
 Initial compatibility, published rollback and image-pin evidence remains in
 `${CELESTO_WORKSPACE}/outputs/celesto-native-exec-pr1-20261129/`.
@@ -88,7 +88,13 @@ request/response handlers. Socket fixtures do not establish hardware behavior.
 The four image-directory failures use the host's existing `~/.smolvm/images`
 instead of the expected `~/.celesto/images`. The unchanged-main reproduction is
 in `${CELESTO_WORKSPACE}/outputs/celesto-pr733-refresh-20261129/main-control.log`.
-Fresh CI must still validate the updated head with a clean home and on macOS.
+CI on transport commit `10afcd3b385faec1fb9505296d1ca7fdbe900a0f` passed
+Linux Python 3.13/3.14, macOS Python 3.14, Rust checks, package smoke, Linux/macOS
+package jobs, lint and security analysis. The [pytest run](https://github.com/CelestoAI/celesto/actions/runs/46302194537)
+passed with a clean home, including the repaired macOS fixtures. This is source
+and package CI evidence; it does not qualify the published-agent, live rollback
+or performance requirements below. Marking the PR ready starts the full existing
+Firecracker/QEMU E2E workflows; their results must be checked on the final head.
 
 The publication candidate includes the package's Apache license and the locked
 HTTP/Tokio dependency subtree's license material under `celesto_core/licenses/`.
