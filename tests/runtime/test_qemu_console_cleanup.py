@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from celesto.vm import CelestoManager, _open_runtime_log, _start_bounded_console
+from celesto.vm import __file__ as celesto_vm_file
 
 
 def wait_until(predicate, message: str) -> None:
@@ -178,8 +179,6 @@ def test_bounded_log_preserves_validated_sudo_owner_before_replace(
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="two-user permissions require isolated root")
 def test_nonroot_owner_can_replace_log_with_group_outside_current_groups(tmp_path: Path) -> None:
-    import celesto.vm as runtime
-
     owner = pwd.getpwnam("nobody")
     with tempfile.TemporaryDirectory(prefix="ordinary-console-owner-") as temporary:
         directory = Path(temporary)
@@ -204,7 +203,7 @@ def test_nonroot_owner_can_replace_log_with_group_outside_current_groups(tmp_pat
                 "-I",
                 "-c",
                 reader,
-                str(Path(runtime.__file__).parents[1]),
+                str(Path(celesto_vm_file).parents[1]),
                 str(owner.pw_uid),
                 str(owner.pw_gid),
                 str(path),

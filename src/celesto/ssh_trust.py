@@ -83,6 +83,7 @@ def _parse_key(line: str) -> str | None:
         if entry is not None and entry.key is not None:
             return f"{entry.key.get_name()} {entry.key.get_base64()}"
     except (ValueError, paramiko.SSHException, paramiko.hostkeys.InvalidHostKey):
+        # Malformed key lines do not provide a trusted identity.
         pass
     return None
 
