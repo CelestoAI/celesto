@@ -322,7 +322,11 @@ class QemuRuntimeAdapter(RuntimeAdapter):
         """Stop a QEMU VM process and any swtpm sidecar it owns."""
         if vm_info.pid:
             pid = vm_info.pid
-            process = self._context.process_handles.get(pid)
+            # A reaped pending child's PID can already belong to another VM.
+            # Its original Popen remains authoritative until recovery finishes.
+            process = self._context.pending_process_handles.get(vm_info.vm_id)
+            if process is None:
+                process = self._context.process_handles.get(pid)
             exited = False
 
             def running() -> bool:
@@ -392,6 +396,8 @@ class QemuRuntimeAdapter(RuntimeAdapter):
             # Keep socket/log/disk ownership for interrupted cleanup, without
             # retrying a numeric PID whose child has exited.
             self._context.pending_launches[vm_id] = pending.model_copy(update={"pid": None})
+        if process is not None and self._context.pending_process_handles.get(vm_id) is process:
+            self._context.pending_process_handles.pop(vm_id)
         if process is not None and self._context.process_handles.get(pid) is process:
             self._context.process_handles.pop(pid)
 
