@@ -3305,14 +3305,18 @@ class CelestoManager:
                 "Public browsing cannot restore an old connection; create a new computer instead."
             )
         if snapshot.restored and not force:
-            raise CelestoError("Snapshot already restored", {"snapshot_id": snapshot_id})
+            raise CelestoError(
+                f"Snapshot '{snapshot_id}' was already restored. Run "
+                f"'celesto computer snapshot restore {snapshot_id} --force' to restore it again.",
+                {"snapshot_id": snapshot_id},
+            )
 
         restore_vm_id = snapshot.vm_id
         existing_vm: VMInfo | None = None
         with suppress(VMNotFoundError):
             existing_vm = self.state.get_vm(restore_vm_id)
 
-        if snapshot.restored and snapshot.restored_vm_id:
+        if snapshot.restored and snapshot.restored_vm_id and not force:
             with suppress(VMNotFoundError):
                 restored_vm = self.state.get_vm(snapshot.restored_vm_id)
                 if restored_vm.status in (VMState.RUNNING, VMState.PAUSED):

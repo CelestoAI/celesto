@@ -1587,8 +1587,12 @@ def snapshot_create(
 
 @snapshot.command("restore")
 @click.argument("snapshot_id", metavar="snapshot")
-@click.option("--resume", is_flag=True)
-@click.option("--force", is_flag=True)
+@click.option("--resume", is_flag=True, help="Start the computer after restoring it.")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Restore again even if this snapshot was already restored.",
+)
 @json_option
 def snapshot_restore(snapshot_id: str, resume: bool, force: bool, json_output: bool) -> Any:
     """Restore a computer from a snapshot."""
