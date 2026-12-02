@@ -208,3 +208,24 @@ def test_no_callbacks_is_noop() -> None:
     result = vm.run("echo hi")
     assert result.stdout == "ok"
     vm._ssh.run.assert_called_once()
+
+
+def test_pre_run_veto_prevents_native_exec_io(monkeypatch, tmp_path) -> None:
+    from celesto_core import guest_exec
+
+    from celesto.comm import rust_http_vsock_channel as transport
+
+    class Guard(Callback):
+        def on_pre_run(self, ctx: RunContext) -> None:
+            raise CommandBlockedError("blocked", vm_id=ctx.vm_id, command=ctx.command)
+
+    monkeypatch.setattr(transport, "_NATIVE_EXEC_ENABLED", True)
+    native_request = MagicMock(side_effect=AssertionError("vetoed work reached native I/O"))
+    monkeypatch.setattr(guest_exec, "request", native_request)
+    vm = _make_vm(callbacks=[Guard()])
+    vm._control_channel = transport.RustHttpVsockChannel.from_uds(tmp_path / "unused")
+    vm._control_ready = True
+    vm._resolve_channel = MagicMock(return_value=MagicMock(kind="vsock"))
+    with pytest.raises(CommandBlockedError):
+        vm.run("blocked")
+    native_request.assert_not_called()
