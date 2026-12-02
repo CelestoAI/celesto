@@ -10,17 +10,17 @@ launch contract is merged; the current draft is not ready to merge or activate.
 
 - Local paths below use `${CELESTO_WORKSPACE}` for the parent workspace directory.
 - Branch: `codex/native-process-pr2`; main/base
-  `7788c66ddf557a999c5f95c80c60123af44b28ba`.
-- #733 remains open at `95b09206d12c590f1de233c9c14462eb1576e3ef`; there is no
+  `b861f8ddaca28970da1a70aedab801f36137e7e5` (includes merged PR 1/#758).
+- #733 remains open at `7d3a75a7bbb719c0b1d949c1fe54f78de9aac0da`; there is no
   final merge SHA. Its secured launch/console/TAP proposal was read, not imported.
-- PR 1/#758 is open and advanced to
-  `f38520563ff613c606710f3330e369e0cca56842` in the latest dependency snapshot.
-  Its reported former malformed-response failures are repaired and its execution
-  guard remains off. Its implementation, dependencies and evidence are not
-  included or treated as this PR's validation.
+- PR 1/#758 merged into main as
+  `b861f8ddaca28970da1a70aedab801f36137e7e5`. This refresh includes its core
+  registration, dependencies, packaging and CI changes. Both native guards remain
+  off. Its evidence does not validate the combined PR 2 candidate or qualify QEMU
+  process routing.
 - #737 merged as `7a9105f29c4cc3a3cad618cfcfc7619ca839754d`; its cancellation
   ownership tests remain part of validation. No new lifecycle/locking protocol.
-- Dependency receipts: `dependencies.json` in the pidfd evidence directory below.
+- Historical dependency receipts: `dependencies.json` in the pidfd evidence directory below.
 
 The Rust module is independent of Python types and async runtimes. Its public
 Python wrapper supplies PID/cached return code, poll, timed wait, terminate and
@@ -109,15 +109,21 @@ keeps every assertion and always cleans up the disposable child. Earlier prototy
 runs also exposed lost OSError.errno and delayed Ctrl-C; the explicit errno binding
 and bounded signal-check intervals remain covered in the pidfd revision.
 
-## Fresh evidence
+## Recorded evidence
 
-Current evidence directory:
+The results below were recorded for the original process candidate
+`2980d028f57c3bcef541e9dc25e16f3602f230bb`, before this main refresh. The
+process implementation, wrapper and disabled selector are unchanged; shared core
+composition now includes #758 and requires fresh combined validation. No new
+hardware, installed-artifact or performance result is claimed by this refresh.
+
+Recorded evidence directory:
 `${CELESTO_WORKSPACE}/outputs/celesto-native-process-pidfd-20261130/`.
 Earlier numeric-PID prototype evidence remains under
 `${CELESTO_WORKSPACE}/outputs/celesto-native-process-pr2-20261130/`; it is historical,
 not validation for the revised owner or a process/security rollback tuple.
 
-Current test and artifact results are recorded after final validation below.
+Historical test and artifact results are recorded after final validation below.
 No KVM, vhost-vsock, prepared AppArmor/cgroup/helper host, actual Mac machine,
 released-artifact/live-VM downgrade or performance evidence is claimed here.
 Local builds retain source versions solely for review; their hashes distinguish
@@ -142,9 +148,9 @@ The exact diagnostic and result are saved as `adversarial-failed-exec.py` and
 `adversarial-failed-exec.txt` in the current evidence directory. Production is
 unaffected because its guard is False and no QEMU launch caller is switched.
 
-1. Reconcile final merged #733 and converged PR 1 changes in lib.rs/python.rs,
-   manifests/lockfile, wrapper tests, packaging/license material and CI. Do not
-   import their WIP or include their implementations in this review diff.
+1. Reconcile the final merged #733 contract and validate the combined PR 1/PR 2
+   core registration, manifests/lockfile, wrappers, packaging/license material and
+   CI. PR 1 is now inherited from main; its merge does not complete these gates.
 2. Wire exactly a prepared Linux-image QEMU cold boot with userspace networking.
    Exclude TAP/bridge/public egress, firmware/TPM/unqualified sidecars, other backends/guests,
    snapshot/restore and unknown modes. Qualify each start_qemu caller explicitly;
