@@ -38,6 +38,7 @@ from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from types import ModuleType
 from typing import Any
 
 from celesto._streaming import iter_bounded_lines, iter_sse_data, parse_command_event
@@ -59,6 +60,9 @@ _READY_FAST_POLL_INTERVAL = 0.02
 _DEFAULT_MAX_AGENT_RESPONSE_BYTES = 1024 * 1024
 # A 1 MiB Cloud command result can expand up to sixfold when JSON-escaped.
 _MAX_EXEC_JSON_RESPONSE_BYTES = 8 * 1024 * 1024
+# Activation requires published-agent Firecracker, wheel and performance evidence.
+# Rollback changes selection for new requests only; in-flight calls keep ownership.
+_NATIVE_EXEC_ENABLED = False
 _DEFAULT_MAX_STREAM_SIZE_BYTES = 256 * 1024 * 1024
 _DEFAULT_MAX_TAR_SIZE_BYTES = 512 * 1024 * 1024
 _DEFAULT_MAX_TERMINAL_FRAME_BYTES = 1024 * 1024
@@ -731,6 +735,16 @@ class RustHttpVsockChannel:
             return default
         return min(limit, default) if limit > 0 else default
 
+    def _native_exec(self) -> ModuleType | None:
+        """Select once before I/O; older supported core wheels retain Python."""
+        if not _NATIVE_EXEC_ENABLED or self.uds_path is None or sys.platform != "linux":
+            return None
+        try:
+            from celesto_core import guest_exec
+        except ImportError:
+            return None
+        return guest_exec if guest_exec.available() else None
+
     def run(
         self,
         command: str,
@@ -742,13 +756,43 @@ class RustHttpVsockChannel:
         if timeout < 1:
             raise ValueError("timeout must be >= 1")
         timeout_seconds = math.ceil(timeout)
-        resp = self._request_json(
-            "POST",
-            "/exec",
-            {"command": command, "shell": shell, "timeout_seconds": timeout_seconds},
-            timeout=float(timeout_seconds + self.connect_timeout),
-            max_bytes=_MAX_EXEC_JSON_RESPONSE_BYTES,
-        )
+        payload = {"command": command, "shell": shell, "timeout_seconds": timeout_seconds}
+        request_timeout = float(timeout_seconds + self.connect_timeout)
+        native = self._native_exec()
+        if native is None:
+            resp = self._request_json(
+                "POST",
+                "/exec",
+                payload,
+                timeout=request_timeout,
+                max_bytes=_MAX_EXEC_JSON_RESPONSE_BYTES,
+            )
+        else:
+            # Selection precedes I/O. A submitted/ambiguous request is never retried.
+            assert self.uds_path is not None
+            try:
+                status, data = native.request(
+                    self.uds_path,
+                    self.agent_port,
+                    json.dumps(payload).encode("utf-8"),
+                    float(self.connect_timeout),
+                    request_timeout,
+                    _MAX_EXEC_JSON_RESPONSE_BYTES,
+                )
+            except native.ResponseTooLargeError as exc:
+                raise GuestResponseTooLargeError("POST", "/exec", exc.status, exc.limit) from exc
+            except native.ProtocolError as exc:
+                raise CelestoError(str(exc)) from exc
+            except TimeoutError as exc:
+                raise OperationTimeoutError(
+                    "guest agent request: POST /exec", request_timeout
+                ) from exc
+            if status >= 400:
+                detail = data.decode("utf-8", errors="replace")
+                raise CelestoError(f"guest agent HTTP {status} for POST /exec: {detail}")
+            resp = json.loads(data.decode("utf-8"))
+            if not isinstance(resp, dict):
+                raise CelestoError("guest agent returned a non-object JSON response")
         if resp.get("timed_out"):
             raise OperationTimeoutError(f"vsock run: {command}", timeout_seconds)
         if not resp.get("ok"):

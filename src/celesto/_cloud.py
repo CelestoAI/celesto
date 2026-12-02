@@ -437,8 +437,8 @@ class _CloudComputer:
                     )
                 elif code == "trial_micro_only":
                     recovery = (
-                        "The free trial allows Micro computers only; choose Micro in the "
-                        "dashboard or add prepaid credit."
+                        "The free trial covers machines up to Standard (2 vCPUs, 4 GB RAM). "
+                        "Choose an eligible size in the dashboard or add prepaid credit."
                     )
                 elif code == "promotional_size_not_allowed":
                     recovery = (
