@@ -1,7 +1,7 @@
 # Celesto microvm Kernel
 
 Celesto builds separate guest kernels for ordinary sandboxes and GitHub CI.
-All profiles use the same pinned Linux source, common configuration, and architecture
+Both use the same pinned Linux source, common configuration, and architecture
 configuration. GitHub CI adds an XFS overlay for filesystem-intensive workloads. Builds need
 Python 3 in addition to the compiler and kernel build dependencies; arm64 uses
 it to generate DRM register headers.
@@ -17,6 +17,39 @@ linux.version + linux.sha256
 
 The sandbox profile keeps XFS disabled. The CI overlay enables it as a built-in
 driver; neither profile requires kernel modules or an initrd in production.
+Each build produces an ELF for Firecracker and an Image/bzImage for QEMU.
+
+Build a specific profile and architecture on Linux:
+
+```sh
+CELESTO_KERNEL_PROFILE=github-ci CELESTO_ARCH_OVERRIDE=amd64 \
+  OUT_DIR=/tmp/kernel-out bash kernel/microvm/build.sh
+```
+
+Cross builds also set `CROSS_COMPILE` to the matching toolchain prefix.
+`JOBS` limits compile parallelism. Work directories include both profile and
+architecture so one build cannot reuse another profile's configuration.
+Fragment validation checks the final requested value after child overrides,
+then rejects any value that Kconfig changes while resolving dependencies.
+
+Kernel releases use `KERNELS_RELEASE_TAG`, independently of rootfs releases at
+`IMAGES_RELEASE_TAG`. Candidate AMD64 kernel URLs can be selected with
+`CELESTO_KERNELS_RELEASE_TAG` before importing the SDK. ARM sandbox kernels
+retain their existing `ARM_KERNELS_RELEASE_TAG`. Pin the actual SHA-256
+for every profile, architecture, and format after building and qualification;
+changing a release tag does not waive checksum verification.
+
+The tag override does not populate the empty Android catalog. For Android-only
+adoption, keep the shared tag and ordinary URLs/digests unchanged and add reviewed
+Android-specific URLs and hashes as described in the
+[release runbook](../../docs/guides/android-ci-kernel-release.md#publication-and-release-boundaries).
+
+Runtime caches include the complete kernel digest in the filename. Existing
+saved VM configurations keep their original kernel path across an upgrade.
+Callers choose a workload profile when resolving the guest kernel.
+
+## Android CI kernel
+
 The opt-in Android profile inherits the CI profile, then builds Intel and AMD KVM hosting
 into the guest kernel and overrides only its Android-specific settings.
 KVM is Linux's hardware virtualization interface; Android uses it inside the
@@ -55,37 +88,6 @@ mitigations stay enabled. W+X means writable and executable at the same time.
 Qualification must boot the resulting artifact and require a passing W+X check;
 compilation alone is insufficient. Other profiles do not apply this Android-scoped
 patch. A Linux version change requires review.
-
-Each build produces an ELF for Firecracker and an Image/bzImage for QEMU.
-
-Build a specific profile and architecture on Linux:
-
-```sh
-CELESTO_KERNEL_PROFILE=github-ci CELESTO_ARCH_OVERRIDE=amd64 \
-  OUT_DIR=/tmp/kernel-out bash kernel/microvm/build.sh
-```
-
-Cross builds also set `CROSS_COMPILE` to the matching toolchain prefix.
-`JOBS` limits compile parallelism. Work directories include both profile and
-architecture so one build cannot reuse another profile's configuration.
-Fragment validation checks the final requested value after child overrides,
-then rejects any value that Kconfig changes while resolving dependencies.
-
-Kernel releases use `KERNELS_RELEASE_TAG`, independently of rootfs releases at
-`IMAGES_RELEASE_TAG`. Candidate AMD64 kernel URLs can be selected with
-`CELESTO_KERNELS_RELEASE_TAG` before importing the SDK. ARM sandbox kernels
-retain their existing `ARM_KERNELS_RELEASE_TAG`. Pin the actual SHA-256
-for every profile, architecture, and format after building and qualification;
-changing a release tag does not waive checksum verification.
-
-The tag override does not populate the empty Android catalog. For Android-only
-adoption, keep the shared tag and ordinary URLs/digests unchanged and add reviewed
-Android-specific URLs and hashes as described in the
-[release runbook](../../docs/guides/android-ci-kernel-release.md#publication-and-release-boundaries).
-
-Runtime caches include the complete kernel digest in the filename. Existing
-saved VM configurations keep their original kernel path across an upgrade.
-Callers choose a workload profile when resolving the guest kernel.
 
 ## Boot qualification
 
