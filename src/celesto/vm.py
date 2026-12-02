@@ -156,9 +156,10 @@ def _reject_external_qcow2_files(path: Path) -> None:
 logger = logging.getLogger(__name__)
 
 
-def _note_cleanup_failure(original: BaseException, cleanup: Exception) -> None:
-    original.add_note(str(cleanup))
-    logger.warning("%s", cleanup)
+def _note_cleanup_failure(original: BaseException, cleanup: BaseException) -> None:
+    detail = str(cleanup) or type(cleanup).__name__
+    original.add_note(detail)
+    logger.warning("%s", detail)
 
 
 # Default paths
@@ -3799,18 +3800,20 @@ class CelestoManager:
                 stop_failed = False
                 try:
                     adapter.stop(pending, timeout=5.0)
-                except Exception as stop_error:
+                except BaseException as stop_error:
                     stop_failed = True
                     _note_cleanup_failure(restore_error, stop_error)
                     pending = pending.model_copy(update={"status": VMState.ERROR})
                     self._unrecorded_public_launches[restore_vm_id] = pending
-                    with suppress(Exception):
+                    try:
                         self.state.update_vm(
                             restore_vm_id,
                             status=pending.status,
                             pid=pending.pid,
                             control_socket_path=pending.control_socket_path,
                         )
+                    except BaseException as persistence_error:
+                        _note_cleanup_failure(restore_error, persistence_error)
                 if stop_failed:
                     raise
                 self._unrecorded_public_launches.pop(restore_vm_id, None)
@@ -4225,6 +4228,26 @@ class CelestoManager:
 
             logger.debug("Starting QEMU: %s", " ".join(cmd))
 
+            key = f"qemu:{vm_info.vm_id}"
+            retain_pending = vm_info.vm_id in self._public_egress or _track_pending_restore
+            pending_launch = vm_info.model_copy(
+                update={
+                    "status": VMState.PAUSED if start_paused else VMState.RUNNING,
+                    "control_socket_path": control_socket_path,
+                }
+            )
+            process = None
+
+            def record_process() -> None:
+                assert process is not None
+                self._unrecorded_public_launches[vm_info.vm_id] = pending_launch.model_copy(
+                    update={"pid": process.pid}
+                )
+                self._process_handles[process.pid] = process
+                self._log_files[key] = log_file
+                if console_relay is not None:
+                    self._qemu_console_relays[vm_info.vm_id] = console_relay
+
             log_file = _open_runtime_log(
                 log_path,
                 ssh_host_key=ssh_host_key,
@@ -4250,7 +4273,14 @@ class CelestoManager:
                     close_fds=True,
                     pass_fds=(tap_fd,) if tap_fd is not None else (),
                 )
+                # Record ownership before descriptor cleanup can be interrupted.
+                record_process()
             except BaseException:
+                if process is not None:
+                    # A failed registration must still give caller rollback the
+                    # live child and its console, without closing either here.
+                    record_process()
+                    raise
                 log_file.close()
                 if console_relay is not None:
                     if console_relay.stdin is not None:
@@ -4271,23 +4301,9 @@ class CelestoManager:
             if tap_fd is not None:
                 os.close(tap_fd)
 
-        key = f"qemu:{vm_info.vm_id}"
-        if console_relay is not None:
-            self._qemu_console_relays[vm_info.vm_id] = console_relay
-        self._log_files[key] = log_file
-        self._process_handles[process.pid] = process
-        if vm_info.vm_id in self._public_egress or _track_pending_restore:
-            # Readiness can be interrupted before the adapter returns. Retain
-            # the child now so failed termination cannot release its listener.
-            self._unrecorded_public_launches[vm_info.vm_id] = vm_info.model_copy(
-                update={
-                    "status": VMState.PAUSED if start_paused else VMState.RUNNING,
-                    "pid": process.pid,
-                    "control_socket_path": control_socket_path,
-                }
-            )
-
         logger.debug("Started QEMU: PID=%d, vm_id=%s", process.pid, vm_info.vm_id)
+        if not retain_pending:
+            self._unrecorded_public_launches.pop(vm_info.vm_id, None)
         return process
 
     def _start_firecracker(

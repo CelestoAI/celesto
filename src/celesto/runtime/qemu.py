@@ -1721,8 +1721,8 @@ class QemuRuntimeAdapter(RuntimeAdapter):
                         ),
                         timeout=5.0,
                     )
-                except Exception as cleanup_error:
-                    restore_error.add_note(str(cleanup_error))
+                except BaseException as cleanup_error:
+                    restore_error.add_note(str(cleanup_error) or type(cleanup_error).__name__)
             elif control_socket_path.exists():
                 with suppress(Exception):
                     self._context.unlink_socket(control_socket_path)
