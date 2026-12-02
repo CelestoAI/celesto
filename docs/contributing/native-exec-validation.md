@@ -32,6 +32,13 @@ limits and incomplete-chunk details. Header/chunk/trailer line limits and header
 interim-response and trailer counts remain finite. It keeps chunk counters, not
 a second body copy; Hyper still drives HTTP framing and payload decoding.
 
+Header limits are checked incrementally on every socket read. Partial headers
+are reparsed when the buffered input doubles; a complete header or EOF always
+triggers parsing. This bounds cumulative parsing work for fragmented replies.
+A malformed partial header can be rejected later than before, or time out if
+the peer stalls below the next parse threshold. Existing limits and the
+production guard remain unchanged.
+
 ## Failure design (written before implementation)
 
 PR1 failure design, written before implementation:
@@ -153,6 +160,16 @@ reviewed the full test diff. External-model review was unavailable.
 
 Hyper has other stricter malformed HTTP checks; exhaustive malformed-message
 compatibility has not been claimed.
+
+Header-hardening evidence is retained in
+`${CELESTO_WORKSPACE}/outputs/celesto-pr733-push-and-parser-20261202/`.
+The deterministic work regression fails on the previous parser and checks a
+four-times-input bound after every fragment, including one-byte fragments and
+maximum-size header lines. Public Unix-socket tests compare Python and Rust
+with fragmented headers following interim responses. The retained timing probe
+uses a debug build and synthetic headers; it does not measure guest execution
+latency or qualify native activation.
+
 Native handshake input is bounded to 64 KiB, whereas legacy Python's CONNECT
 line reader is unbounded. Normal CONNECT bytes and rejection behavior are tested.
 

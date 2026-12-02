@@ -1476,6 +1476,35 @@ def test_exec_fragmented_truncated_chunk_keeps_only_complete_chunks(exec_route, 
     assert str(caught.value) == "IncompleteRead(2 bytes read)"
 
 
+@pytest.mark.parametrize(
+    "fragment_size,line_size,count", [(1, 128, 3), (7, 128, 3), (8192, 65536, 98)]
+)
+def test_exec_fragmented_headers_after_interim_responses(
+    exec_route, fragment_size, line_size, count
+):
+    payload = b'{"ok":true}'
+    line = b"X: " + b"a" * (line_size - 5) + b"\r\n"
+    response = (
+        b"HTTP/1.1 100 Continue\r\nX: interim\r\n\r\n" * 3
+        + b"HTTP/1.1 200 OK\r\n"
+        + line * count
+        + b"Content-Length: +00011\r\n\r\n"
+        + payload
+    )
+
+    def fragmented(conn, requests):
+        requests.append(_read_http_request(conn))
+        for start in range(0, len(response), fragment_size):
+            conn.sendall(response[start : start + fragment_size])
+            if fragment_size < 8192:
+                # gstack-timing-ok: split status lines, CRLF and interim boundaries.
+                time.sleep(0.001)
+
+    with _unix_guest([fragmented], raw=True) as (path, requests):
+        assert RustHttpVsockChannel.from_uds(path).run("true").exit_code == -1
+    assert len(requests) == 1
+
+
 @pytest.mark.parametrize("ending", [b"", b"\r", b"\r\n"])
 def test_exec_accepts_eof_after_zero_chunk(exec_route, ending):
     response = (

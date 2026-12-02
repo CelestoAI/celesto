@@ -279,6 +279,10 @@ fn response_size(
 // Python-accepted integer spellings for Hyper's stricter framing parser.
 struct Reply {
     head: Option<Vec<u8>>,
+    head_scanned: usize,
+    head_line_start: usize,
+    head_lines: usize,
+    next_parse: usize,
     pending: Vec<u8>,
     cursor: usize,
     chunks: Option<ChunkProgress>,
@@ -287,12 +291,18 @@ struct Reply {
     max_digits: usize,
     interim: usize,
     trailer_end_emitted: bool,
+    #[cfg(test)]
+    head_work: usize,
 }
 
 impl Reply {
     fn new(max_bytes: usize, max_digits: usize, completed: Arc<BodyProgress>) -> Self {
         Self {
             head: Some(Vec::new()),
+            head_scanned: 0,
+            head_line_start: 0,
+            head_lines: 0,
+            next_parse: 0,
             pending: Vec::new(),
             cursor: 0,
             chunks: None,
@@ -301,6 +311,8 @@ impl Reply {
             max_digits,
             interim: 0,
             trailer_end_emitted: false,
+            #[cfg(test)]
+            head_work: 0,
         }
     }
 
@@ -308,23 +320,46 @@ impl Reply {
         let Some(bytes) = self.head.as_ref() else {
             return Ok(true);
         };
-        let mut lines = bytes.split_inclusive(|&byte| byte == b'\n');
-        if lines.next().is_some_and(|line| !eof && line.len() > 65536) {
-            return Err(Error::LineTooLong("status line"));
-        }
-        for (index, line) in lines.enumerate() {
-            if !eof && line.len() > 65536 {
-                return Err(Error::LineTooLong("header line"));
+        // Enforce wire limits on every read, visiting each new byte once.
+        let mut complete = false;
+        while self.head_scanned < bytes.len() {
+            self.head_scanned += 1;
+            #[cfg(test)]
+            {
+                self.head_work += 1;
             }
-            if index >= 100 {
+            if !eof && self.head_scanned - self.head_line_start > 65536 {
+                return Err(Error::LineTooLong(if self.head_lines == 0 {
+                    "status line"
+                } else {
+                    "header line"
+                }));
+            }
+            if self.head_lines > 100 {
                 return Err(Error::Protocol("got more than 100 headers".into()));
             }
-            if line == b"\r\n" || line == b"\n" {
-                break;
+            if bytes[self.head_scanned - 1] == b'\n' {
+                let line = &bytes[self.head_line_start..self.head_scanned];
+                if self.head_lines != 0 && (line == b"\r\n" || line == b"\n") {
+                    complete = true;
+                    break;
+                }
+                self.head_lines += 1;
+                self.head_line_start = self.head_scanned;
             }
         }
+        // httparse restarts from byte zero. Doubling the partial-input threshold
+        // bounds cumulative parsing work, even for one-byte socket reads.
+        if !eof && !complete && bytes.len() < self.next_parse {
+            return Ok(false);
+        }
+        self.next_parse = bytes.len().saturating_mul(2).max(1);
         let mut headers = [httparse::EMPTY_HEADER; 100];
         let mut response = httparse::Response::new(&mut headers);
+        #[cfg(test)]
+        {
+            self.head_work += bytes.len();
+        }
         let end = match response.parse(bytes) {
             Ok(httparse::Status::Complete(end)) => end,
             Ok(httparse::Status::Partial) if bytes.len() < 101 * 65536 => return Ok(false),
@@ -344,6 +379,10 @@ impl Reply {
             }
             let mut head = self.head.take().unwrap();
             self.head = Some(head.split_off(end));
+            self.head_scanned = 0;
+            self.head_line_start = 0;
+            self.head_lines = 0;
+            self.next_parse = 0;
             self.pending = head;
             return Ok(true);
         }
@@ -751,5 +790,36 @@ impl AsyncWrite for IdleIo {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_header_work_is_linear() {
+        let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
+        // Exercise the existing maximum line/count bounds, without body work.
+        let line = [b"X: ".as_slice(), &vec![b'a'; 65531], b"\r\n"].concat();
+        for _ in 0..99 {
+            head.extend_from_slice(&line);
+        }
+        head.extend_from_slice(b"\r\n");
+        for fragment in [1, 7, 8192] {
+            let mut reply = Reply::new(8 * 1024 * 1024, 4300, Arc::default());
+            let mut received = 0;
+            for bytes in head.chunks(fragment) {
+                reply.head.as_mut().unwrap().extend_from_slice(bytes);
+                received += bytes.len();
+                assert_eq!(reply.prepare(false).unwrap(), received == head.len());
+                assert!(
+                    reply.head_work <= 4 * received,
+                    "fragment={fragment}, received={received}, work={}",
+                    reply.head_work
+                );
+            }
+            assert!(reply.head.is_none());
+        }
     }
 }
