@@ -966,6 +966,7 @@ class CelestoManager:
             is_process_running=self._is_process_running,
             find_qemu_binary=self._find_qemu_binary,
             async_start_libkrun=self._async_start_libkrun,
+            pending_launches=self._unrecorded_public_launches,
         )
 
     def _runtime_adapter_for_backend(
@@ -3071,7 +3072,11 @@ class CelestoManager:
 
         backend = self._backend_for_vm(vm_info)
         stopped_status = VMState.ERROR if vm_info.status == VMState.ERROR else VMState.STOPPED
-        if needs_stop:
+        if needs_stop or (
+            backend == BACKEND_QEMU
+            and pending is not None
+            and pending.control_socket_path is not None
+        ):
             self._runtime_adapter_for_backend(backend).stop(vm_info, timeout=timeout)
         if pending is not None:
             # Keep start blocked until inventory records the recovery state;
@@ -3803,6 +3808,7 @@ class CelestoManager:
                 except BaseException as stop_error:
                     stop_failed = True
                     _note_cleanup_failure(restore_error, stop_error)
+                    pending = self._unrecorded_public_launches.get(restore_vm_id, pending)
                     pending = pending.model_copy(update={"status": VMState.ERROR})
                     self._unrecorded_public_launches[restore_vm_id] = pending
                     try:
@@ -3810,6 +3816,7 @@ class CelestoManager:
                             restore_vm_id,
                             status=pending.status,
                             pid=pending.pid,
+                            clear_pid=pending.pid is None,
                             control_socket_path=pending.control_socket_path,
                         )
                     except BaseException as persistence_error:
@@ -4229,7 +4236,6 @@ class CelestoManager:
             logger.debug("Starting QEMU: %s", " ".join(cmd))
 
             key = f"qemu:{vm_info.vm_id}"
-            retain_pending = vm_info.vm_id in self._public_egress or _track_pending_restore
             pending_launch = vm_info.model_copy(
                 update={
                     "status": VMState.PAUSED if start_paused else VMState.RUNNING,
@@ -4302,8 +4308,6 @@ class CelestoManager:
                 os.close(tap_fd)
 
         logger.debug("Started QEMU: PID=%d, vm_id=%s", process.pid, vm_info.vm_id)
-        if not retain_pending:
-            self._unrecorded_public_launches.pop(vm_info.vm_id, None)
         return process
 
     def _start_firecracker(
@@ -5702,7 +5706,11 @@ class CelestoManager:
 
         backend = self._backend_for_vm(vm_info)
         stopped_status = VMState.ERROR if vm_info.status == VMState.ERROR else VMState.STOPPED
-        if needs_stop:
+        if needs_stop or (
+            backend == BACKEND_QEMU
+            and pending is not None
+            and pending.control_socket_path is not None
+        ):
             await self._runtime_adapter_for_backend(backend).async_stop(vm_info, timeout=timeout)
         if pending is not None:
             self._unrecorded_public_launches[vm_id] = vm_info.model_copy(

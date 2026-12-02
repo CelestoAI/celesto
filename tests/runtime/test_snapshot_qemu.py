@@ -802,6 +802,18 @@ def test_restore_qemu_snapshot_rolls_back_new_vm_resources_on_failure(
         ("state_interrupt", "stop"),
         ("start_handoff", "none"),
         ("async_start_handoff", "none"),
+        ("start_persistence", "none"),
+        ("async_start_persistence", "none"),
+        ("retired_pid", "none"),
+        ("retired_before_stop", "none"),
+        ("retired_cleanup", "none"),
+        ("retired_start", "none"),
+        ("retired_async_start", "none"),
+        ("retired_publication", "none"),
+        ("retired_cleanup_retry", "stop"),
+        ("retired_cleanup_retry", "async_stop"),
+        ("retired_publish_cleanup", "stop"),
+        ("retired_publish_cleanup", "async_stop"),
     ],
 )
 def test_restore_rollback_preserves_real_process_ownership(
@@ -832,14 +844,22 @@ def test_restore_rollback_preserves_real_process_ownership(
         created_at=datetime.now(UTC),
     )
     qemu_smol_vm.state.create_snapshot(snapshot)
-    start_only = failure_phase in {"start_handoff", "async_start_handoff"}
+    start_only = failure_phase in {
+        "start_handoff",
+        "async_start_handoff",
+        "start_persistence",
+        "async_start_persistence",
+        "retired_start",
+        "retired_async_start",
+    }
+    retired = failure_phase.startswith("retired_")
     if existing:
         qemu_smol_vm.state.update_vm(original.vm_id, status=VMState.STOPPED)
     elif not start_only:
         qemu_smol_vm.delete(original.vm_id)
     adapter = qemu_smol_vm._runtime_adapter_for_backend("qemu")
     real_stop = adapter.stop
-    allow_stop = failure_phase == "interrupt" or start_only
+    allow_stop = failure_phase == "interrupt" or start_only or retired
     allow_error_publication = (
         not recovery.endswith("_persistence") and failure_phase != "state_interrupt"
     )
@@ -908,9 +928,16 @@ def test_restore_rollback_preserves_real_process_ownership(
             if failure_phase == "rollback_both":
                 raise KeyboardInterrupt("rollback interrupted")
             raise CelestoError("owned process could not stop")
-        real_stop(info, **options)
+        return real_stop(info, **options)
 
     def runtime_ready(*_args):
+        if failure_phase in {"retired_cleanup", "retired_cleanup_retry", "retired_publish_cleanup"}:
+            _args[1].parent.mkdir(parents=True, exist_ok=True)
+            _args[1].touch()
+        if failure_phase in {"retired_start", "retired_async_start"}:
+            children[0].terminate()
+            children[0].wait(timeout=5)
+            raise failure
         if failure_phase == "interrupt" or (
             failure_phase in {"readiness", "state_interrupt"} and not allow_stop
         ):
@@ -928,8 +955,9 @@ def test_restore_rollback_preserves_real_process_ownership(
         if (
             failure_phase == "persistence"
             and updates.get("status") == VMState.PAUSED
-            and not failed_persistence
-        ):
+            or failure_phase in {"start_persistence", "async_start_persistence"}
+            and updates.get("status") == VMState.RUNNING
+        ) and not failed_persistence:
             failed_persistence = True
             raise failure
         return update_vm(vm_id, **updates)
@@ -943,12 +971,67 @@ def test_restore_rollback_preserves_real_process_ownership(
     monkeypatch.setattr(qemu_smol_vm.state, "update_vm", publish)
     monkeypatch.setattr(subprocess, "Popen", launch)
     client = _mock_qmp_client()
-    if failure_phase in {"rollback_once", "rollback_both"}:
+    if failure_phase in {"rollback_once", "rollback_both"} or (
+        retired and failure_phase != "retired_publish_cleanup"
+    ):
         client.snapshot_load.side_effect = failure
     monkeypatch.setattr("celesto.runtime.qemu.QMPClient", MagicMock(return_value=client))
     interrupted = False
+    retired_probes = []
+    retired_signals = []
+    if retired:
+        real_running = adapter._context.is_process_running
+        real_kill = os.kill
 
-    if failure_phase == "handoff" or start_only:
+        def running(pid):
+            if children and pid == children[0].pid and children[0].returncode is not None:
+                retired_probes.append(pid)
+                return True  # Simulate the old numeric PID now naming another process.
+            return real_running(pid)
+
+        def signal_process(pid, sig):
+            if children and pid == children[0].pid and children[0].returncode is not None:
+                retired_signals.append((pid, sig))
+                raise AssertionError("attempted to signal a retired child PID")
+            return real_kill(pid, sig)
+
+        monkeypatch.setattr(adapter._context, "is_process_running", running)
+        monkeypatch.setattr(os, "kill", signal_process)
+        if failure_phase == "retired_publication":
+            real_copy = VMInfo.model_copy
+
+            def retire_copy(info, **options):
+                nonlocal interrupted
+                if options.get("update") == {"pid": None} and not interrupted:
+                    interrupted = True
+                    raise KeyboardInterrupt("PID retirement interrupted")
+                return real_copy(info, **options)
+
+            monkeypatch.setattr(VMInfo, "model_copy", retire_copy)
+        if failure_phase == "retired_before_stop":
+
+            def load_failure(*_args):
+                children[0].terminate()
+                children[0].wait(timeout=5)
+                raise failure
+
+            client.snapshot_load.side_effect = load_failure
+        if failure_phase in {"retired_cleanup", "retired_cleanup_retry", "retired_publish_cleanup"}:
+            real_unlink = adapter._context.unlink_socket
+            unlink_failures = 0
+
+            def unlink(path):
+                nonlocal interrupted, unlink_failures
+                limit = 2 if failure_phase == "retired_cleanup_retry" else 1
+                if children and children[0].returncode is not None and unlink_failures < limit:
+                    unlink_failures += 1
+                    interrupted = True
+                    raise KeyboardInterrupt("socket cleanup interrupted")
+                return real_unlink(path)
+
+            monkeypatch.setattr(adapter._context, "unlink_socket", unlink)
+
+    if failure_phase in {"handoff", "start_handoff", "async_start_handoff"}:
         qemu_smol_vm._qemu_log_limit_bytes = 8 * 1024**2
 
         def console(*args, **options):
@@ -980,12 +1063,18 @@ def test_restore_rollback_preserves_real_process_ownership(
 
         monkeypatch.setattr(qemu_smol_vm, "_log_files", LogFiles(qemu_smol_vm._log_files))
     try:
-        if failure_phase == "publication":
+        if failure_phase in {"start_persistence", "async_start_persistence"}:
+            qemu_smol_vm._qemu_log_limit_bytes = 8 * 1024**2
+        if failure_phase in {"publication", "retired_publish_cleanup"}:
             monkeypatch.setattr(
                 qemu_smol_vm.state, "mark_snapshot_restored", MagicMock(side_effect=failure)
             )
         with pytest.raises(BaseException) as caught:
-            if failure_phase == "async_start_handoff":
+            if failure_phase in {
+                "async_start_handoff",
+                "async_start_persistence",
+                "retired_async_start",
+            }:
                 asyncio.run(qemu_smol_vm.async_start(original.vm_id))
             elif start_only:
                 qemu_smol_vm.start(original.vm_id)
@@ -995,12 +1084,42 @@ def test_restore_rollback_preserves_real_process_ownership(
         assert len(children) == 1
         if start_only:
             assert children[0].poll() is not None
+            if retired:
+                assert not retired_probes and not retired_signals
             failed = qemu_smol_vm.get(original.vm_id)
             assert failed.status == VMState.ERROR and failed.pid is None
+            assert original.vm_id not in qemu_smol_vm._unrecorded_public_launches
+            assert original.vm_id not in qemu_smol_vm._qemu_console_relays
             assert managed.read_bytes() == original_bytes
             qemu_smol_vm.delete(original.vm_id)
-        elif failure_phase in {"interrupt", "rollback_once"}:
+        elif retired and recovery in {"stop", "async_stop"}:
             assert children[0].poll() is not None
+            assert not retired_probes and not retired_signals
+            pending = qemu_smol_vm._unrecorded_public_launches[original.vm_id]
+            assert pending.pid is None
+            assert pending.control_socket_path is not None and pending.control_socket_path.exists()
+            failed = qemu_smol_vm.state.get_vm(original.vm_id)
+            assert failed.status == VMState.ERROR and failed.pid is None
+            if recovery == "async_stop":
+                asyncio.run(qemu_smol_vm.async_stop(original.vm_id))
+            else:
+                qemu_smol_vm.stop(original.vm_id)
+            assert not pending.control_socket_path.exists()
+            assert original.vm_id not in qemu_smol_vm._unrecorded_public_launches
+            assert not retired_probes and not retired_signals
+            qemu_smol_vm.delete(original.vm_id)
+        elif failure_phase in {"interrupt", "rollback_once"} or retired:
+            assert children[0].poll() is not None
+            if retired:
+                assert not retired_probes and not retired_signals
+                assert original.vm_id not in qemu_smol_vm._unrecorded_public_launches
+                assert children[0].pid not in qemu_smol_vm._process_handles
+                if failure_phase == "retired_cleanup":
+                    assert interrupted
+                    assert "socket cleanup interrupted" in " ".join(failure.__notes__)
+                if failure_phase == "retired_publication":
+                    assert interrupted
+                    assert "PID retirement interrupted" in " ".join(failure.__notes__)
             if existing:
                 assert managed.read_bytes() == original_bytes
                 assert qemu_smol_vm._read_disk_owner_bytes(managed) == owner

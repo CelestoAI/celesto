@@ -33,6 +33,14 @@ Async cleanup waits in a worker and retains its lifecycle claim through cancella
 
 ## Verification and limits
 
+Ordinary QEMU starts retain pending ownership through the manager's state save,
+including async starts. Cleanup uses the original child process handle while
+it is available. Once exit is confirmed, the pending record drops its PID but
+keeps the remaining cleanup information, so retrying cleanup cannot signal a
+new process with the old PID. Interrupted cleanup and failed state saves keep
+that recovery record until cleanup and persistence finish. Existing detached
+process recovery still uses its previous PID-based path.
+
 The [QEMU manager tests](../../tests/vm/test_vm_qemu.py) cover existing networking/AppArmor launches and the opted-in descriptor and environment contract. The [launcher tests](../../tests/runtime/test_qemu_launch_shim.py) cover preflight refusal, deadlines, process identity, and assigned group membership. Helper refusal is covered separately by the [startup diagnostics tests](../../tests/runtime/test_qemu_console_diagnostics.py).
 
 The [bridge E2E test](../../tests/e2e/test_bridge_networking.py) boots and snapshots QEMU through ordinary network attachment, then restores that memory snapshot with an inherited descriptor opened by the production helper. It checks supported header flags, restored guest execution and network connectivity, and writes a JSON receipt for CI artifacts.
