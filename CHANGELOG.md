@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Prepare a bounded native execution transport for Firecracker computers. Python remains the default while compatibility and hardware validation continue.
+
 ## 0.1.15 — 2026-11-25
 
 ### Added

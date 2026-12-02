@@ -34,3 +34,4 @@ Documentation = "https://docs.celesto.ai"
 features = ["extension-module"]
 python-source = "python"
 module-name = "celesto_core._ffi"
+exclude = ["**/__pycache__/**", "**/*.pyc"]

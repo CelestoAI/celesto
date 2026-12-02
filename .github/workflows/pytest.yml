@@ -49,6 +49,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       # The cache key includes the Python version: celesto-core is a pyo3
       # extension module linked against a specific interpreter, so build
@@ -92,6 +94,11 @@ jobs:
           assert disk.available(), 'Native extension reports native disk I/O unavailable'
           print('celesto-core: OK')
           "
+
+      - name: Check Rust core
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked -p celesto-core
 
       - name: Run pytest
         # Generated-client-only contracts have their own path-filtered workflow.
