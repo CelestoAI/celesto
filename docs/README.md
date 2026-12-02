@@ -35,5 +35,6 @@ Celesto gives an AI agent a disposable computer for running code, using a browse
 - [October 2026 security scan remediation](deep-dive/security-scan-2026-10.md) — trace the 35 findings to source changes and release requirements.
 - [macOS runtime spike](contributing/macos-spike.md) — see verified behavior and release blockers for the desktop preview.
 - [Native core](contributing/native-core.md) — work on the optional Rust acceleration package.
+- [Native execution validation](contributing/native-exec-validation.md) — review bounded execution evidence, rollback, and remaining Firecracker enablement gates.
 
 Pages link to the implementation and relevant tests when they make a claim about current behavior. Those links are evidence for maintainers, not prerequisites for using Celesto.

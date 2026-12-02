@@ -9,6 +9,8 @@ pub mod disk;
 pub mod error;
 #[cfg(unix)]
 pub mod firecracker;
+#[cfg(unix)]
+pub mod guest_exec;
 #[cfg(target_os = "linux")]
 pub mod network;
 pub mod qmp;
