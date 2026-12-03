@@ -49,6 +49,12 @@
     "zod": "^4.6.7"
   },
   "overrides": {
-    "js-yaml": "^4.3.2"
+    "@hey-api/shared": {
+      "cross-spawn": "^7.1.2"
+    },
+    "js-yaml": "^4.3.2",
+    "typedoc": {
+      "minimatch": "^6.2.3"
+    }
   }
 }
