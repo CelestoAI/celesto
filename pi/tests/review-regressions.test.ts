@@ -452,6 +452,23 @@ test("failed archive creation cleans up its owned temporary directory", async ()
   }
 });
 
+test("initial upload preserves a root filename with a colon", async () => {
+  const f = await fixture();
+  try {
+    const filename = "a:notes.txt";
+    await writeFile(path.join(f.local, filename), "notes");
+    const { revision } = await uploadInitialWorkspace(
+      f.computer,
+      f.local,
+      f.remote,
+    );
+    assert.equal(await readFile(path.join(f.remote, filename), "utf8"), "notes");
+    assert.deepEqual(Object.keys(revision.files), [filename]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 // This guards the transfer boundary: scanning only after extraction leaks
 // ignored bytes and lets excluded compressible files reject the whole sync.
 test("remote exclusions stay out of the transferred archive", async () => {

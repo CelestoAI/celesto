@@ -236,8 +236,10 @@ async function createArchive(root: string, files: string[]): Promise<string> {
         portable: false,
         noMtime: true,
         follow: false,
+        // A file that vanishes after the scan must abort the upload.
+        strict: true,
       },
-      files,
+      files.map((file) => `./${file}`),
     );
     return archivePath;
   } catch (error) {
