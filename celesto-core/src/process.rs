@@ -313,31 +313,30 @@ impl Identity {
         let descriptor = self.fd()?;
         // SAFETY: valid owned pidfd and writable siginfo; no numeric PID lookup.
         unsafe {
-            loop {
-                let mut info: libc::siginfo_t = std::mem::zeroed();
-                if libc::waitid(
-                    libc::P_PIDFD,
-                    descriptor as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG,
-                ) == 0
-                {
-                    if info.si_pid() == 0 {
-                        return Ok(None);
-                    }
-                    return Ok(Some(if info.si_code == libc::CLD_EXITED {
-                        info.si_status()
-                    } else {
-                        -info.si_status()
-                    }));
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PIDFD,
+                descriptor as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG,
+            ) == 0
+            {
+                if info.si_pid() == 0 {
+                    return Ok(None);
                 }
-                let error = io::Error::last_os_error();
-                match error.raw_os_error() {
-                    Some(libc::EINTR) => continue,
-                    // Popen-compatible unknown status after an external reap.
-                    Some(libc::ECHILD) => return Ok(Some(0)),
-                    _ => return Err(error),
-                }
+                return Ok(Some(if info.si_code == libc::CLD_EXITED {
+                    info.si_status()
+                } else {
+                    -info.si_status()
+                }));
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                // A timed caller must release its lock before retrying.
+                Some(libc::EINTR) => Ok(None),
+                // Popen-compatible unknown status after an external reap.
+                Some(libc::ECHILD) => Ok(Some(0)),
+                _ => Err(error),
             }
         }
     }
@@ -445,6 +444,7 @@ fn reaper() -> io::Result<&'static mpsc::Sender<Identity>> {
 struct State {
     child: Option<Identity>,
     returncode: Option<i32>,
+    launch_result: Option<Result<(), i32>>,
 }
 
 /// One owning identity. PID is observation/recovery metadata, never a wait target.
@@ -578,6 +578,7 @@ impl Process {
                     error,
                 }),
                 returncode: None,
+                launch_result: None,
             })),
             reaper,
         })
@@ -596,6 +597,19 @@ impl Process {
             .map_err(|_| io::Error::other("process owner lock poisoned"))
     }
 
+    fn try_lock(&self) -> io::Result<Option<std::sync::MutexGuard<'_, State>>> {
+        if !same_process() {
+            return Err(io::Error::from_raw_os_error(libc::ECHILD));
+        }
+        match self.state.try_lock() {
+            Ok(state) => Ok(Some(state)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                Err(io::Error::other("process owner lock poisoned"))
+            }
+        }
+    }
+
     pub fn check_launch(&self) -> io::Result<()> {
         while !self.check_launch_timeout(Duration::from_millis(50))? {}
         Ok(())
@@ -605,12 +619,30 @@ impl Process {
     /// published. EINTR means check again, never another launch or another owner.
     pub fn check_launch_timeout(&self, timeout: Duration) -> io::Result<bool> {
         let start = Instant::now();
-        let mut state = self.lock()?;
+        loop {
+            if let Some(mut state) = self.try_lock()? {
+                if Self::check_launch_state(&mut state)? {
+                    return Ok(true);
+                }
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            // Only nonblocking operations run under the owner lock. No raw
+            // descriptor escapes it, and contention consumes the same budget.
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+    }
+
+    fn check_launch_state(state: &mut State) -> io::Result<bool> {
+        if let Some(result) = state.launch_result {
+            return result.map(|()| true).map_err(io::Error::from_raw_os_error);
+        }
         let Some(identity) = state.child.as_mut() else {
-            return Ok(true);
+            return Err(io::Error::from_raw_os_error(libc::EIO));
         };
         if let Identity::Launching {
-            descriptor,
             receipt,
             status,
             error,
@@ -618,6 +650,12 @@ impl Process {
         } = identity
         {
             if let Some(error) = *error {
+                if state.returncode.is_some() {
+                    // Recovery already reaped the child. Preserve this original
+                    // promotion error without retaining its dead descriptors.
+                    state.launch_result = Some(Err(error));
+                    state.child = None;
+                }
                 return Err(io::Error::from_raw_os_error(error));
             }
             let mut poll = libc::pollfd {
@@ -626,13 +664,7 @@ impl Process {
                 revents: 0,
             };
             // SAFETY: borrowed live status descriptor and writable pollfd.
-            let ready = unsafe {
-                libc::poll(
-                    &mut poll,
-                    1,
-                    timeout.as_millis().min(i32::MAX as u128) as i32,
-                )
-            };
+            let ready = unsafe { libc::poll(&mut poll, 1, 0) };
             if ready == 0 {
                 return Ok(false);
             }
@@ -670,79 +702,42 @@ impl Process {
                         Err(io::Error::from_raw_os_error(libc::EPROTO))
                     };
                 }
-                // The child reports errno then exits. Reap only the atomic pidfd;
-                // ignored SIGCHLD or an external reaper may legitimately yield ECHILD.
-                let mut exit_poll = libc::pollfd {
-                    fd: descriptor.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // A child can stop after reporting errno. Wait only within this
-                // interval, so Python can deliver signals and cleanup can take
-                // the owner lock. The peeked report remains intact for recovery.
-                let ready = unsafe {
-                    libc::poll(
-                        &mut exit_poll,
-                        1,
-                        timeout
-                            .saturating_sub(start.elapsed())
-                            .as_millis()
-                            .min(i32::MAX as u128) as i32,
-                    )
-                };
-                if ready == 0 {
-                    return Ok(false);
-                }
-                if ready == -1 {
-                    let error = io::Error::last_os_error();
-                    return if error.raw_os_error() == Some(libc::EINTR) {
-                        Ok(false)
-                    } else {
-                        Err(error)
-                    };
-                }
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                // SAFETY: owned pidfd, never a numeric PID or wait(-1).
-                if unsafe {
-                    libc::waitid(
-                        libc::P_PIDFD,
-                        descriptor.as_raw_fd() as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOHANG,
-                    )
-                } == 0
-                {
-                    if unsafe { info.si_pid() } == 0 {
+                // A stopped child may have reported errno without exiting.
+                // Observe its atomic identity without waiting under the mutex;
+                // leave the peeked report intact until cleanup can complete.
+                if state.returncode.is_none() {
+                    let Some(code) = identity.poll()? else {
                         return Ok(false);
-                    }
-                    state.returncode = Some(unsafe {
-                        if info.si_code == libc::CLD_EXITED {
-                            info.si_status()
-                        } else {
-                            -info.si_status()
-                        }
-                    });
-                } else {
-                    let error = io::Error::last_os_error();
-                    match error.raw_os_error() {
-                        Some(libc::EINTR) => return Ok(false),
-                        Some(libc::ECHILD) => state.returncode = Some(0),
-                        _ => return Err(error), // retain the live identity on cleanup failure
-                    }
+                    };
+                    state.returncode = Some(code);
                 }
+                let error = i32::from_ne_bytes(errno);
+                state.launch_result = Some(Err(error));
                 state.child = None;
-                return Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)));
+                return Err(io::Error::from_raw_os_error(error));
             }
-            // Never release the atomic pidfd until receipt succeeds: EOF can
-            // also mean the child died before its identity handoff. EMFILE keeps
-            // both the queued descriptor and the atomic owner recoverable.
-            let descriptor = receive_identity(receipt.as_raw_fd())?;
-            *identity = Identity::Ready(descriptor);
+            if state.returncode.is_some() {
+                // No live child remains to recover. EOF means no error report;
+                // an early kill can precede the child's descriptor handoff.
+                state.child = None;
+            } else {
+                // A live child's atomic owner stays until receipt succeeds.
+                // EMFILE leaves its queued descriptor available for recovery.
+                let descriptor = receive_identity(receipt.as_raw_fd())?;
+                *identity = Identity::Ready(descriptor);
+            }
         }
-        if let Some(identity) = state.child.as_mut() {
-            identity.fd()?;
-        }
+        state.launch_result = Some(Ok(()));
         Ok(true)
+    }
+
+    fn finish_reaped_launch(state: &mut State) {
+        if state.launch_result.is_none() {
+            // Record a ready report and release its descriptors, including when
+            // confirmation reports exec errno. Lifecycle calls still return the
+            // cached exit status; an unready reader remains for check or drop.
+            let _ = Self::check_launch_state(state);
+        }
     }
 
     pub fn returncode(&self) -> io::Result<Option<i32>> {
@@ -750,6 +745,10 @@ impl Process {
     }
 
     fn poll_state(state: &mut State) -> io::Result<Option<i32>> {
+        if state.returncode.is_some() {
+            Self::finish_reaped_launch(state);
+            return Ok(state.returncode);
+        }
         let Some(identity) = state.child.as_mut() else {
             return Ok(state.returncode);
         };
@@ -757,7 +756,10 @@ impl Process {
             return Ok(None);
         };
         state.returncode = Some(code);
-        state.child = None;
+        if matches!(identity, Identity::Ready(_)) {
+            state.child = None;
+        }
+        Self::finish_reaped_launch(state);
         Ok(Some(code))
     }
 
@@ -770,8 +772,10 @@ impl Process {
         let start = Instant::now();
         let mut delay = Duration::from_millis(1);
         loop {
-            if let Some(code) = self.poll()? {
-                return Ok(Some(code));
+            if let Some(mut state) = self.try_lock()? {
+                if let Some(code) = Self::poll_state(&mut state)? {
+                    return Ok(Some(code));
+                }
             }
             let sleep = if let Some(timeout) = timeout {
                 let remaining = timeout.saturating_sub(start.elapsed());
@@ -833,8 +837,11 @@ impl Drop for Process {
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(child) = state.child.take() {
-            // Only native descriptors cross this boundary, never a manager.
-            let _ = self.reaper.send(child);
+            if state.returncode.is_none() {
+                // Only native descriptors cross this boundary, never a manager.
+                let _ = self.reaper.send(child);
+            }
+            // Known reaped children need only descriptor cleanup on this thread.
         }
         // SAFETY: creator process only; its state is exclusively borrowed here
         // and is dropped exactly once. Fork children deliberately skip it.
@@ -848,6 +855,85 @@ impl Drop for Process {
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
+
+    fn launch(arguments: &[&str]) -> Process {
+        let output = File::create("/dev/null").unwrap();
+        let argv: Vec<_> = arguments.iter().map(OsString::from).collect();
+        Process::spawn(LaunchSpec {
+            argv: &argv,
+            environment: None,
+            cwd: None,
+            output: output.as_fd(),
+            pass_fds: &[],
+        })
+        .unwrap()
+    }
+
+    fn missing() -> Process {
+        launch(&["/definitely-not-a-celesto-launch-result-executable"])
+    }
+
+    fn launch_errno(child: &Process) -> Option<i32> {
+        child
+            .check_launch()
+            .err()
+            .and_then(|error| error.raw_os_error())
+    }
+
+    fn wait_identity(child: &Process, options: i32) -> i32 {
+        let mut state = child.lock().unwrap();
+        let fd = state.child.as_mut().unwrap().fd().unwrap();
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: this test exclusively borrows its real owned child's pidfd.
+        assert_eq!(
+            unsafe { libc::waitid(libc::P_PIDFD, fd as libc::id_t, &mut info, options) },
+            0
+        );
+        unsafe { info.si_status() }
+    }
+
+    fn pending_descriptors(child: &Process) -> [(RawFd, libc::dev_t, libc::ino_t); 2] {
+        let state = child.lock().unwrap();
+        let Identity::Launching {
+            receipt, status, ..
+        } = state.child.as_ref().unwrap()
+        else {
+            panic!("new child has no pending launch report");
+        };
+        [receipt.as_raw_fd(), status.as_raw_fd()].map(|fd| {
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstat(fd, &mut stat) }, 0);
+            (fd, stat.st_dev, stat.st_ino)
+        })
+    }
+
+    fn descriptors_closed(descriptors: &[(RawFd, libc::dev_t, libc::ino_t)]) -> bool {
+        descriptors.iter().all(|&(fd, device, inode)| {
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            // Another test may reuse this number; its new socket is not ours.
+            let result = unsafe { libc::fstat(fd, &mut stat) };
+            result == -1 || (stat.st_dev, stat.st_ino) != (device, inode)
+        })
+    }
+
+    fn while_owner_locked<T: Send>(
+        child: &Process,
+        operation: impl FnOnce(&Process) -> T + Send,
+    ) -> Result<T, mpsc::RecvTimeoutError> {
+        let guard = child.lock().unwrap();
+        thread::scope(|scope| {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let worker = scope.spawn(move || {
+                let _ = sender.send(operation(child));
+            });
+            // Completion must happen while the mutex is still held. This is a
+            // forced interleaving, not a scheduling race against a short sleep.
+            let observed = receiver.recv_timeout(Duration::from_secs(1));
+            drop(guard);
+            worker.join().unwrap();
+            observed
+        })
+    }
 
     fn sleeper() -> Process {
         let output = File::create("/dev/null").unwrap();
@@ -910,6 +996,187 @@ mod tests {
         };
         child.kill().unwrap();
         child.wait(Some(Duration::from_secs(5))).unwrap();
+        assert!(flags >= 0, "F_GETFD failed before its flag check");
         assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn repeated_launch_checks_preserve_exec_errno() {
+        let child = missing();
+        let first = launch_errno(&child);
+        let second = launch_errno(&child);
+        let status = child.wait(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(status, Some(127));
+        assert_eq!(first, Some(libc::ENOENT));
+        assert_eq!(second, Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn exit_observers_preserve_unread_launch_report() {
+        for observer in ["poll", "wait", "signal"] {
+            let child = missing();
+            assert_eq!(wait_identity(&child, libc::WEXITED | libc::WNOWAIT), 127);
+            let status = match observer {
+                "poll" => child.poll().unwrap(),
+                "wait" => child.wait(Some(Duration::from_secs(5))).unwrap(),
+                "signal" => {
+                    child.kill().unwrap();
+                    child.returncode().unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let first = launch_errno(&child);
+            let second = launch_errno(&child);
+            assert_eq!(status, Some(127), "observer: {observer}");
+            assert_eq!(child.poll().unwrap(), Some(127));
+            assert_eq!(first, Some(libc::ENOENT), "observer: {observer}");
+            assert_eq!(second, Some(libc::ENOENT), "observer: {observer}");
+        }
+    }
+
+    #[test]
+    fn successful_early_exit_is_not_a_launch_error() {
+        for (command, expected) in [("exit 23", 23), ("exit 127", 127)] {
+            let child = launch(&["/bin/sh", "-c", command]);
+            let status = child.wait(Some(Duration::from_secs(5))).unwrap();
+            let first = child.check_launch();
+            let second = child.check_launch();
+            assert_eq!(status, Some(expected));
+            first.unwrap();
+            second.unwrap();
+            assert_eq!(child.poll().unwrap(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn external_reap_preserves_launch_errno_and_unknown_exit_status() {
+        let child = missing();
+        assert_eq!(wait_identity(&child, libc::WEXITED), 127);
+        let status = child.poll().unwrap();
+        let first = launch_errno(&child);
+        let second = launch_errno(&child);
+        child.kill().unwrap();
+        assert_eq!(status, Some(0));
+        assert_eq!(child.wait(Some(Duration::ZERO)).unwrap(), Some(0));
+        assert_eq!(first, Some(libc::ENOENT));
+        assert_eq!(second, Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn dropping_reaped_unconfirmed_owner_closes_pending_report_descriptors() {
+        let child = missing();
+        let descriptors = pending_descriptors(&child);
+        let status = child.wait(Some(Duration::from_secs(5))).unwrap();
+        let recorded_or_pending = {
+            let state = child.lock().unwrap();
+            state.launch_result == Some(Err(libc::ENOENT))
+                || matches!(state.child, Some(Identity::Launching { .. }))
+        };
+        drop(child);
+        assert!(descriptors_closed(&descriptors));
+        assert_eq!(status, Some(127));
+        assert!(
+            recorded_or_pending,
+            "exit observation discarded the launch result"
+        );
+    }
+
+    #[test]
+    fn wait_finalizes_failed_launch_descriptors_while_owner_is_retained() {
+        let child = missing();
+        let descriptors = pending_descriptors(&child);
+        let status = child.wait(Some(Duration::from_secs(5))).unwrap();
+        let closed_before_confirmation = descriptors_closed(&descriptors);
+        let first = launch_errno(&child);
+        let second = launch_errno(&child);
+        assert_eq!(status, Some(127));
+        assert_eq!(first, Some(libc::ENOENT));
+        assert_eq!(second, Some(libc::ENOENT));
+        assert!(
+            closed_before_confirmation,
+            "wait retained a ready launch report"
+        );
+    }
+
+    #[test]
+    fn early_kill_finalizes_descriptors_while_owner_is_retained() {
+        let child = sleeper();
+        let descriptors = pending_descriptors(&child);
+        child.kill().unwrap();
+        let status = child.wait(Some(Duration::from_secs(5))).unwrap();
+        let closed_before_confirmation = descriptors_closed(&descriptors);
+        let first = child.check_launch();
+        let second = child.check_launch();
+        assert_eq!(status, Some(-libc::SIGKILL));
+        assert!(
+            closed_before_confirmation,
+            "kill/wait retained a ready launch report"
+        );
+        first.unwrap();
+        second.unwrap();
+    }
+
+    #[test]
+    fn promotion_error_preserves_live_owner_and_closes_after_reap() {
+        let child = sleeper();
+        let descriptors = pending_descriptors(&child);
+        {
+            let mut state = child.lock().unwrap();
+            let Some(Identity::Launching { error, .. }) = state.child.as_mut() else {
+                panic!("new child has no pending launch state");
+            };
+            // Deterministically enter the state produced when dup3 cannot move
+            // the atomic pidfd above stdio; the real child stays owned.
+            *error = Some(libc::EPERM);
+        }
+        let live_error = launch_errno(&child);
+        let live_status = child.poll().unwrap();
+        let live_descriptors_retained = !descriptors_closed(&descriptors);
+        child.kill().unwrap();
+        let status = child.wait(Some(Duration::from_secs(5))).unwrap();
+        let closed_before_confirmation = descriptors_closed(&descriptors);
+        let first = launch_errno(&child);
+        let second = launch_errno(&child);
+        assert_eq!(live_error, Some(libc::EPERM));
+        assert_eq!(live_status, None);
+        assert!(live_descriptors_retained);
+        assert_eq!(status, Some(-libc::SIGKILL));
+        assert_eq!(first, Some(libc::EPERM));
+        assert_eq!(second, Some(libc::EPERM));
+        assert_eq!(child.poll().unwrap(), Some(-libc::SIGKILL));
+        assert!(
+            closed_before_confirmation,
+            "reaped owner retained the failed-promotion descriptors"
+        );
+    }
+
+    #[test]
+    fn zero_budget_launch_check_does_not_wait_for_owner_mutex() {
+        let child = sleeper();
+        let observed =
+            while_owner_locked(&child, |child| child.check_launch_timeout(Duration::ZERO));
+        child.kill().unwrap();
+        child.wait(Some(Duration::from_secs(5))).unwrap();
+        assert!(matches!(observed, Ok(Ok(false))), "{observed:?}");
+    }
+
+    #[test]
+    fn timed_launch_check_counts_owner_mutex_contention() {
+        let child = sleeper();
+        let observed = while_owner_locked(&child, |child| {
+            child.check_launch_timeout(Duration::from_millis(20))
+        });
+        child.kill().unwrap();
+        child.wait(Some(Duration::from_secs(5))).unwrap();
+        assert!(matches!(observed, Ok(Ok(false))), "{observed:?}");
+    }
+
+    #[test]
+    fn zero_budget_wait_does_not_wait_for_owner_mutex() {
+        let child = sleeper();
+        let observed = while_owner_locked(&child, |child| child.wait(Some(Duration::ZERO)));
+        child.kill().unwrap();
+        child.wait(Some(Duration::from_secs(5))).unwrap();
+        assert!(matches!(observed, Ok(Ok(None))), "{observed:?}");
     }
 }

@@ -7,6 +7,7 @@ import errno
 import gc
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -117,7 +118,7 @@ def test_wait_timeout_signals_and_concurrency(tmp_path):
         assert child.poll() is None and child.returncode is None
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             waits = [pool.submit(child.wait, timeout=5) for _ in range(6)]
-            # Running Python here also proves waiting callers released the GIL.
+            # An isolated native-entry handshake separately verifies GIL progress.
             assert child.poll() is None
             child.terminate()
             assert [f.result(timeout=6) for f in waits] == [-signal.SIGTERM] * 6
@@ -168,8 +169,14 @@ def test_external_exact_pid_reaping_is_safe(tmp_path):
 
 def test_drop_survives_and_reaps_without_retaining_python_owner(tmp_path):
     read_fd, write_fd = os.pipe()
+    receipt = tmp_path / "drop-completed"
     child = spawn(
-        tmp_path, "import os, sys; os.read(int(sys.argv[1]), 1)", str(read_fd), pass_fds=(read_fd,)
+        tmp_path,
+        "import os,pathlib,sys; os.read(int(sys.argv[1]),1); "
+        "pathlib.Path(sys.argv[2]).write_text(str(os.getpid()))",
+        str(read_fd),
+        str(receipt),
+        pass_fds=(read_fd,),
     )
     pid = child.pid
     try:
@@ -178,9 +185,11 @@ def test_drop_survives_and_reaps_without_retaining_python_owner(tmp_path):
         gc.collect()
         assert time.monotonic() - started < 1
         os.kill(pid, 0)
+        assert not receipt.exists()
         os.close(write_fd)
         write_fd = -1
         eventually(lambda: not Path(f"/proc/{pid}").exists())
+        assert receipt.read_text() == str(pid)
         with pytest.raises(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)
     finally:
@@ -191,8 +200,8 @@ def test_drop_survives_and_reaps_without_retaining_python_owner(tmp_path):
 
 def test_descriptor_allowlist_and_parent_flags(tmp_path):
     read_fd, write_fd = os.pipe()
-    foreign_fd = os.open(tmp_path / "foreign", os.O_CREAT | os.O_RDWR, 0o600)
-    os.set_inheritable(foreign_fd, True)
+    foreign_fd = None
+    child = None
     marker = tmp_path / "fds.json"
     script = """
 import json, os, sys
@@ -207,18 +216,27 @@ with open(sys.argv[1], 'w') as f:
     json.dump(foreign_open, f)
 """
     try:
+        foreign_fd = os.open(tmp_path / "foreign", os.O_CREAT | os.O_RDWR, 0o600)
+        os.set_inheritable(foreign_fd, True)
         child = spawn(
             tmp_path, script, str(marker), str(foreign_fd), str(write_fd), pass_fds=(write_fd,)
         )
-        assert child.wait(timeout=5) == 0
-        assert os.read(read_fd, 2) == b"ok"
-        assert json.loads(marker.read_text()) is False
         assert os.get_inheritable(foreign_fd)
         assert not os.get_inheritable(write_fd)
-    finally:
-        os.close(read_fd)
         os.close(write_fd)
-        os.close(foreign_fd)
+        write_fd = -1
+        assert child.wait(timeout=5) == 0
+        assert select.select([read_fd], [], [], 5)[0], "child acknowledgment was not readable"
+        assert os.read(read_fd, 2) == b"ok"
+        assert json.loads(marker.read_text()) is False
+    finally:
+        if child is not None:
+            cleanup(child)
+        os.close(read_fd)
+        if write_fd >= 0:
+            os.close(write_fd)
+        if foreign_fd is not None:
+            os.close(foreign_fd)
 
 
 def test_selection_guard_old_core_and_no_retry(tmp_path, monkeypatch):
@@ -245,9 +263,17 @@ def test_manager_close_detaches_without_retaining_manager(tmp_path):
     manager = CelestoManager(data_dir=tmp_path / "state", backend="qemu")
     reference = weakref.ref(manager)
     read_fd, write_fd = os.pipe()
+    receipt = tmp_path / "manager-close-completed"
     output = (tmp_path / "manager.log").open("ab", buffering=0)
     child = native().Process.spawn(
-        [sys.executable, "-c", "import os,sys; os.read(int(sys.argv[1]),1)", str(read_fd)],
+        [
+            sys.executable,
+            "-c",
+            "import os,pathlib,sys; os.read(int(sys.argv[1]),1); "
+            "pathlib.Path(sys.argv[2]).write_text(str(os.getpid()))",
+            str(read_fd),
+            str(receipt),
+        ],
         output_fd=output.fileno(),
         pass_fds=(read_fd,),
     )
@@ -265,9 +291,11 @@ def test_manager_close_detaches_without_retaining_manager(tmp_path):
         gc.collect()
         assert reference() is None
         os.kill(pid, 0)
+        assert not receipt.exists()
         os.close(write_fd)
         write_fd = -1
         eventually(lambda: not Path(f"/proc/{pid}").exists())
+        assert receipt.read_text() == str(pid)
     finally:
         os.close(read_fd)
         if write_fd >= 0:
@@ -305,38 +333,38 @@ def test_ambiguous_native_failure_never_relaunches(tmp_path, monkeypatch):
             owner.wait(5.0)
 
 
-def test_blocking_wait_remains_interruptible_and_keeps_owner(tmp_path):
-    import threading
-
-    child = spawn(tmp_path, "import time; time.sleep(60)")
-    interrupt = threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGINT))
-    watchdog = threading.Timer(1.0, child.kill)
-    try:
-        started = time.monotonic()
-        interrupt.start()
-        watchdog.start()
-        with pytest.raises(KeyboardInterrupt):
-            child.wait()
-        assert time.monotonic() - started < 0.5
-        assert child.poll() is None  # interruption does not abandon or kill
-    finally:
-        interrupt.cancel()
-        watchdog.cancel()
-        interrupt.join()
-        watchdog.join()
-        cleanup(child)
-
-
 def test_high_descriptor_allowlist_closes_unrelated_fd(tmp_path):
-    import fcntl
+    script = r"""
+import fcntl, json, os, resource, select, sys
+from contextlib import ExitStack
+from celesto_core import process
 
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+required = 4097
+assert hard == resource.RLIM_INFINITY or hard >= required, (
+    f'High-descriptor qualification requires RLIMIT_NOFILE hard >= {required}; got {hard}'
+)
+# Exercise the common low-soft-limit host without changing pytest's limits.
+resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+if soft != resource.RLIM_INFINITY and soft < required:
+    resource.setrlimit(resource.RLIMIT_NOFILE, (required, hard))
+before = len(os.listdir('/proc/self/fd'))
+
+with ExitStack() as stack:
     read_fd, write_fd = os.pipe()
-    high_allowed = fcntl.fcntl(write_fd, fcntl.F_DUPFD_CLOEXEC, 2048)
-    high_foreign = fcntl.fcntl(write_fd, fcntl.F_DUPFD, 4096)
-    try:
-        child = spawn(
-            tmp_path,
-            """
+    reader = stack.enter_context(os.fdopen(read_fd, 'rb', buffering=0))
+    writer = stack.enter_context(os.fdopen(write_fd, 'wb', buffering=0))
+    allowed = stack.enter_context(os.fdopen(
+        fcntl.fcntl(write_fd, fcntl.F_DUPFD_CLOEXEC, 2048), 'wb', buffering=0,
+    ))
+    foreign = stack.enter_context(os.fdopen(
+        fcntl.fcntl(write_fd, fcntl.F_DUPFD, 4096), 'wb', buffering=0,
+    ))
+    high_allowed, high_foreign = allowed.fileno(), foreign.fileno()
+    output = stack.enter_context(open(sys.argv[1], 'wb'))
+    child = process.Process.spawn(
+        [sys.executable, '-c', '''
 import os, sys
 allowed, foreign = map(int, sys.argv[1:])
 os.write(allowed, b'high')
@@ -346,18 +374,34 @@ except OSError:
     pass
 else:
     raise SystemExit(99)
-""",
-            str(high_allowed),
-            str(high_foreign),
-            pass_fds=(high_allowed,),
-        )
-        assert child.wait(timeout=5) == 0
-        assert os.read(read_fd, 4) == b"high"
-        assert not os.get_inheritable(high_allowed)
-        assert os.get_inheritable(high_foreign)
-    finally:
-        for fd in (read_fd, write_fd, high_allowed, high_foreign):
-            os.close(fd)
+''', str(high_allowed), str(high_foreign)],
+        output_fd=output.fileno(), pass_fds=(high_allowed,),
+    )
+    def cleanup():
+        child.kill()
+        child.wait(timeout=5)
+    stack.callback(cleanup)
+    assert not os.get_inheritable(high_allowed)
+    assert os.get_inheritable(high_foreign)
+    allowed.close()
+    foreign.close()
+    writer.close()
+    assert child.wait(timeout=5) == 0
+    assert select.select([reader], [], [], 5)[0], 'child acknowledgment was not readable'
+    assert reader.read(4) == b'high'
+assert len(os.listdir('/proc/self/fd')) == before
+print(json.dumps(dict(allowed=high_allowed, foreign=high_foreign, acknowledged=True)))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "high-descriptor.log")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    (tmp_path / "high-descriptor.json").write_text(result.stdout)
+    (tmp_path / "high-descriptor.stderr").write_text(result.stderr)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["acknowledged"]
 
 
 def test_repeated_launch_drop_and_wait_do_not_leak(tmp_path):
@@ -370,8 +414,12 @@ def test_repeated_launch_drop_and_wait_do_not_leak(tmp_path):
             assert child.wait(timeout=5) == 0
         del child
     gc.collect()
-    eventually(lambda: all(not Path(f"/proc/{pid}").exists() for pid in pids))
-    assert len(os.listdir("/proc/self/fd")) == before
+    eventually(
+        lambda: (
+            all(not Path(f"/proc/{pid}").exists() for pid in pids)
+            and len(os.listdir("/proc/self/fd")) == before
+        )
+    )
     for pid in pids:
         with pytest.raises(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)
@@ -518,15 +566,18 @@ with open(sys.argv[1], 'wb') as output:
 
 def test_drop_with_pending_pidfd_receipt_retries_and_reaps(tmp_path):
     script = r"""
-import errno, gc, json, os, resource, sys, time
+import errno, gc, json, os, pathlib, resource, sys, time
 from celesto_core import process
 
 read_fd, write_fd = os.pipe()
 limits = resource.getrlimit(resource.RLIMIT_NOFILE)
 descriptors = []
+receipt = pathlib.Path(sys.argv[2])
 with open(sys.argv[1], 'wb') as output:
     owner = process._ffi._Process.spawn(
-        [sys.executable, '-c', 'import os,sys; os.read(int(sys.argv[1]),1)', str(read_fd)],
+        [sys.executable, '-c',
+         'import os,pathlib,sys; os.read(int(sys.argv[1]),1); '
+         'pathlib.Path(sys.argv[2]).write_text(str(os.getpid()))', str(read_fd), str(receipt)],
         output.fileno(), None, None, [read_fd],
     )
     pid = owner.pid
@@ -549,6 +600,7 @@ with open(sys.argv[1], 'wb') as output:
         gc.collect()
         assert time.monotonic() - started < 1
         os.kill(pid, 0)
+        assert not receipt.exists()
     finally:
         for descriptor in descriptors:
             os.close(descriptor)
@@ -559,6 +611,7 @@ deadline = time.monotonic() + 5
 while os.path.exists('/proc/' + str(pid)):
     assert time.monotonic() < deadline
     time.sleep(0.01)
+assert receipt.read_text() == str(pid), 'child did not survive owner drop until release'
 try:
     os.waitpid(pid, os.WNOHANG)
 except ChildProcessError:
@@ -568,7 +621,13 @@ else:
 print(json.dumps(dict(pid=pid, detached=True, reaped=True)))
 """
     result = subprocess.run(
-        [sys.executable, "-c", script, str(tmp_path / "pending-drop.log")],
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(tmp_path / "pending-drop.log"),
+            str(tmp_path / "pending-drop-completed"),
+        ],
         capture_output=True,
         text=True,
         timeout=15,

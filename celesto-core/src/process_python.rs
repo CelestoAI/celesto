@@ -100,14 +100,28 @@ impl PyProcess {
     }
 
     fn check_launch(&self, py: Python<'_>) -> PyResult<()> {
+        match self.check_launch_error(py)? {
+            Some(error) => Err(PyErr::from_value(error.into_bound(py).into_any())),
+            None => Ok(()),
+        }
+    }
+
+    fn check_launch_error(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Option<Py<pyo3::exceptions::PyBaseException>>> {
         let process = self.process()?;
         loop {
-            let complete = py
-                .detach(|| process.check_launch_timeout(std::time::Duration::from_millis(50)))
-                .map_err(process_error)?;
+            let outcome =
+                py.detach(|| process.check_launch_timeout(std::time::Duration::from_millis(50)));
+            // Python interruptions keep their original exception even when a
+            // handler raises OSError. Native I/O errors travel as values so the
+            // public wrapper can distinguish their source without guessing.
             py.check_signals()?;
-            if complete {
-                return Ok(());
+            match outcome {
+                Ok(true) => return Ok(None),
+                Ok(false) => (),
+                Err(error) => return Ok(Some(process_error(error).into_value(py))),
             }
         }
     }

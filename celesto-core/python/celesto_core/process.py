@@ -58,6 +58,7 @@ class Process:
         result = object.__new__(cls)
         result.args = argv
         result._owner = None
+        launch_error = None
         try:
             # Native code publishes a preallocated handle into result before
             # releasing the GIL, then installs its child before reacquiring it.
@@ -69,22 +70,21 @@ class Process:
                 list(pass_fds),
                 result,
             )
-            result._owner.check_launch()
-        except OSError as error:
-            if (
-                result._owner is not None
-                and result._owner.started
-                and result._owner.returncode is None
-            ):
-                raise ProcessLaunchError(error, result) from error
-            raise
+            # Native I/O failures are returned separately from Python exceptions
+            # raised by signal/profile handlers, even when those are OSErrors.
+            launch_error = result._owner.check_launch_error()
+            if launch_error is not None:
+                if result._owner.returncode is None:
+                    raise ProcessLaunchError(launch_error, result) from launch_error
+                raise launch_error
+            return result
         except BaseException as error:
-            if result._owner is not None and result._owner.started:
+            if result._owner is not None and result._owner.started and error is not launch_error:
                 # Keep KeyboardInterrupt/SystemExit (and the original instance)
-                # while giving cancellation cleanup the selected native owner.
-                error.process = result  # type: ignore[attr-defined]
+                # without invoking custom exception attribute setters. The
+                # recovery reference belongs to this exception, not a registry.
+                BaseException.__dict__["__dict__"].__get__(error, BaseException)["process"] = result
             raise
-        return result
 
     @property
     def pid(self) -> int:

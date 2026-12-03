@@ -51,12 +51,26 @@ Every wait and signal uses a pidfd. Numeric PID is observation/recovery metadata
 an external reap records Popen-compatible unknown exit status 0 without allowing
 PID reuse to redirect an operation.
 
+Launch confirmation is cached independently from the exit status. Poll, wait
+and signal may observe exit first without discarding an unread launch report.
+Repeated confirmation keeps the original exec errno; a program exiting 127
+after successful exec still has a successful launch result. Pending descriptors
+remain owned until confirmation finishes or the owner is dropped. A terminal
+poll or wait also finalizes an already-ready report and closes its descriptors,
+even while a recovered owner or its exception remains referenced.
+
 The Python result receives a preallocated native handle before the GIL is
 released. Native code installs the child into that handle before reacquiring
 the GIL. An interruption preserves the original exception instance and exposes
 the selected owner as `error.process`. An incomplete launch check raises
 `ProcessLaunchError` with that same recoverable process; it never relaunches
 through Python.
+
+The binding returns native launch I/O failures separately from Python
+interruptions. A signal handler's `TimeoutError` therefore keeps its original
+instance instead of becoming `ProcessLaunchError`. Recovery metadata is written
+through the base exception dictionary so a custom attribute setter cannot
+replace the interruption. No process-wide recovery registry is introduced.
 
 A private close-on-exec Unix stream reports child setup/exec errno. The launcher
 preflights the exact stream `sendmsg` and peek operations before creating a
@@ -70,6 +84,11 @@ After cleanup, the original errno maps to the standard Python exception, such
 as `FileNotFoundError(ENOENT)`, including ignored/auto-reaped SIGCHLD and an
 external reaper winning the wait. Parent signal policy is unchanged.
 
+Launch progress uses nonblocking operations under the owner mutex and sleeps
+outside it. Timed checks and waits count lock contention against one budget;
+a zero-timeout wait does not queue behind another launch check. Descriptors
+remain exclusively owned while inspected, without an unlocked raw-FD window.
+
 EOF means no launch error report. It cannot distinguish successful exec from
 a child dying before exec; the owning identity is still retained. Exit status
 127 is not treated as an exec-error protocol because a real executable can
@@ -79,7 +98,11 @@ Drop is nonblocking and never kills. A native-only reaper receives the owning
 identity and reaps the original child without retaining a Python object or
 manager. It does not need successful descriptor receipt first. There is no
 process-wide SIGCHLD handler, `wait(-1)`, kill-on-drop policy, Tokio runtime or
-async task lifetime dependency. Terminal observation closes the identity.
+async task lifetime dependency. Confirmed terminal observation closes the
+identity. If exit is observed before launch confirmation, the pending report
+is finalized when ready, preserving its result independently of the exit
+status. An unready report is retained until confirmation or drop; dropping an
+already-reaped owner closes those descriptors directly.
 
 Launch setup preserves stdin EOF, merged output and a new session.
 `close_range(CLOSE_RANGE_CLOEXEC)` closes unrelated descriptors at exec without
@@ -131,20 +154,23 @@ and missed clone denial. A stop-after-report probe hung in the old cleanup until
 its watchdog terminated the disposable interpreter. The repaired cases pass;
 interruption preserves its owner and permits deterministic pidfd cleanup.
 
-The current local candidate was built from the exact core sources with Rust
+The pre-follow-up candidate `eea2156` was built from the exact core sources with Rust
 1.89 and CPython 3.13.18 on Linux x86_64. The installed wrapper/extension were
 fingerprinted against that build. These are local debug-build results, not a
 published release or installed-artifact/platform qualification.
 
-| Check | Current recovery result |
+The following receipts predate the CodeRabbit follow-up and do not qualify its
+changed source. Follow-up evidence is recorded separately below.
+
+| Check | Pre-follow-up recovery result |
 | --- | --- |
 | Native process/recovery/selection tests | 36 passed; `final-focused-cleanup.xml` |
 | Adjacent QEMU lifecycle/cancellation/console/TAP and #758 parser tests in the default run | 465 passed, 3 root-only permission skips |
 | Rust core library tests | 29 passed; `final-rust.log` (correct Python library loader path supplied) |
 | Default Python suite, private `/tmp` and CI-style umask 022 | 3668 passed, 40 skipped, 4 failed; 86 e2e tests deselected; `final-host-ci-suite.xml` |
 | Static checks | Repository Ruff and formatting, changed Rust formatting, and diff checks passed |
-| Capability probe | Actual `clone(CLONE_PIDFD | SIGCHLD)` returned `EFAULT`; no child or FD leak; `final-capability-trace.log` |
-| Source review | No remaining actionable defects after independent source/adversarial review; fixtures were reviewed in summary mode by the adversarial reader |
+| Capability probe | Actual `clone(CLONE_PIDFD \| SIGCHLD)` returned `EFAULT`; no child or FD leak; `final-capability-trace.log` |
+| Source review | Prior reviews reported no remaining actionable defects; CodeRabbit subsequently identified the issues addressed below. The prior adversarial reader reviewed fixtures in summary mode. |
 
 The four default-suite failures are unchanged `TestResolveImageDir` cases. This
 machine already has `~/.smolvm/images`, so the unchanged resolver intentionally
@@ -161,6 +187,45 @@ The last test-only fallback cleanup check was rerun in the 36-test focused lane;
 the broad run used the same final production source. No performance gain is
 claimed, and local source versions must not be published over released versions.
 
+### CodeRabbit follow-up evidence
+
+The follow-up preserves launch errno across repeated checks and exit observers,
+keeps Python interruptions unchanged, and counts lock contention against timed
+waits without sleeping under the owner mutex. It also closes descriptors after
+terminal recovery while the owner remains referenced. Regression fixtures now
+isolate SIGINT and descriptor-limit changes, bound acknowledgment reads, prove
+native wait entry before checking Python progress, and require a completion
+artifact to demonstrate child survival after owner drop.
+
+The exact final sources were rebuilt with Rust 1.89.0 and CPython 3.13.18 on
+Linux x86_64. The installed extension and wrapper match the build manifest.
+Receipts are in the `coderabbit-followup/` evidence subdirectory; source and
+test fingerprints establish which bytes each command exercised.
+
+| Check | Follow-up result |
+| --- | --- |
+| Native process/recovery/selection | 46 passed, no skips, 20.07 s; `python-final.xml` and `python-final-manifest.json` |
+| Rust core library, including process and parser regressions | 40 passed, no ignored tests, 2.80 s; `rust-all-final.log` and `rust-all-final-command.json` |
+| Adjacent QEMU lifecycle, cancellation and public API checks | 338 passed, 13 skipped, 175.61 s; `adjacent-final.xml` and `adjacent-final-command.json` |
+| Merged #758 Python/native parser regressions | 318 passed, no skips, 30.04 s; `parser-final.xml` and `parser-final-command.json` |
+| Minimum Rust version | Rust 1.85.0 `cargo check --locked --offline -p celesto-core --all-targets` passed; `msrv-final.log` and `msrv-final-command.json` |
+| Extension build | Passed; installed extension SHA-256 `de7e4a292b02c9835a4cd8aa165bc1df61dafe7852ba084bf6d2dd859fe7deb8`; `final-build-manifest.json` |
+| Source review | Independent reviewers read the final production changes and full regression fixtures; no remaining concrete blocking defect reported; `final-review-confirmed.md` |
+
+The 13 adjacent skips require isolated root permissions (3), QEMU tools (9),
+or macOS (1). They do not qualify those paths. Failure designs preceded repairs:
+the old installed build failed all nine new Python interruption cases, and
+separate Rust regressions exposed launch-result loss, lock contention and
+retained descriptors before the corresponding fixes. Intermediate failing
+runs remain in the evidence directory and are not counted as final passes.
+
+The broad default Python suite was not repeated for this follow-up; its older
+four cache-dependent failures remain disclosed above. These local checks do
+not qualify native QEMU routing, hardware, other platforms or architectures,
+released artifacts, performance or production activation. The production guard
+remains false. Current-head GitHub checks and review disposition remain separate
+merge requirements.
+
 Repeat the focused source tests after rebuilding/installing the local core:
 
 ```sh
@@ -175,7 +240,9 @@ ancestors; do not weaken inventory/SSH permissions to accommodate the runner:
 
 ```sh
 umask 022
-PYTHONPATH=src .venv/bin/python -m pytest --basetemp=/tmp/celesto-native-process-replay
+CELESTO_PROCESS_TEST_TMP=$(mktemp -d /tmp/celesto-native-process-replay.XXXXXX)
+printf 'Test artifacts: %s\n' "$CELESTO_PROCESS_TEST_TMP"
+PYTHONPATH=src .venv/bin/python -m pytest --basetemp="$CELESTO_PROCESS_TEST_TMP"
 ```
 
 ## Foundation merge requirements
