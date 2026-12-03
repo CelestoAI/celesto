@@ -479,21 +479,30 @@ def test_cloud_port_unpublish(monkeypatch: MonkeyPatch, capsys: CaptureFixture[s
     assert "Unpublished port 8000" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("disk_mib", "disk_label"), [(61440, "64.42 GB"), (57221, "60 GB")])
 def test_cloud_get_returns_public_fields(
-    monkeypatch: MonkeyPatch, capsys: CaptureFixture[str]
+    monkeypatch: MonkeyPatch, capsys: CaptureFixture[str], disk_mib: int, disk_label: str
 ) -> None:
     monkeypatch.setattr(
         "celesto._providers.cloud.get_cloud_computer",
-        lambda computer_id: {"computer_id": computer_id, "status": "running", "ram_mb": 15259},
+        lambda computer_id: {
+            "computer_id": computer_id,
+            "status": "running",
+            "ram_mb": 15259,
+            "disk_size_mb": disk_mib,
+        },
     )
     assert main(["computer", "get", "hypatia", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"] == {
         "computer_id": "hypatia",
         "status": "running",
         "ram_mb": 15259,
+        "disk_size_mb": disk_mib,
     }
     assert main(["computer", "get", "hypatia"]) == 0
-    assert "RAM: 16 GB\n" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "RAM: 16 GB\n" in output
+    assert f"Disk: {disk_label}\n" in output
 
 
 def test_cloud_get_not_found_reports_error(
