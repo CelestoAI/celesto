@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import secrets
@@ -23,6 +24,7 @@ import subprocess
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from shutil import which
 
 import pytest
@@ -37,6 +39,7 @@ from _util import (
 from celesto import Celesto
 from celesto.comm import host_supports_vsock
 from celesto.facade import _build_auto_config
+from celesto.runtime._qemu_tap import open_qemu_tap
 from celesto.runtime.backends import BACKEND_FIRECRACKER
 from celesto.types import NetworkAttachmentConfig, SnapshotType, VMState
 
@@ -168,6 +171,8 @@ def test_bridge_connectivity_restart_restore_and_delete(
     backend: E2EBackend,
     bridge_lab: _BridgeLab,
     request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Exercise bridge connectivity, vsock management, repair, restore, and cleanup."""
     selected = selected_backend(request.config)
@@ -200,6 +205,8 @@ def test_bridge_connectivity_restart_restore_and_delete(
     sandbox = Celesto(config, ssh_key_path=ssh_key_path, comm_channel="vsock")
     restored: Celesto | None = None
     tap_name: str | None = None
+    inherited_taps: list[dict[str, object]] = []
+    restored_output: str | None = None
     try:
         sandbox.start(boot_timeout=BOOT_TIMEOUT)
         assert sandbox.status == VMState.RUNNING
@@ -241,8 +248,50 @@ def test_bridge_connectivity_restart_restore_and_delete(
         sandbox.delete()
         assert _run_privileged("ip", "link", "show", tap_name, check=False).returncode != 0
 
-        restored = Celesto.from_snapshot(snapshot.snapshot_id, backend=backend, resume_vm=True)
-        assert restored.run("echo restored-over-vsock").stdout.strip() == "restored-over-vsock"
+        original_popen = subprocess.Popen
+
+        def inherit_tap(command, *args, **options):
+            # Force only the trusted descriptor handoff. Boot/snapshot used
+            # QEMU's ordinary by-name path; restore and the guest remain real.
+            if not Path(str(command[0])).name.startswith("qemu-system-"):
+                return original_popen(command, *args, **options)
+            import fcntl
+            import struct
+
+            command = list(command)
+            position = command.index("-netdev") + 1
+            fields = command[position].split(",")
+            name = next(
+                field.removeprefix("ifname=") for field in fields if field.startswith("ifname=")
+            )
+            descriptor = open_qemu_tap(name)
+            try:
+                flags = struct.unpack("16sH22x", fcntl.ioctl(descriptor, 0x800454D2, bytes(40)))[1]
+                features = struct.unpack("I", fcntl.ioctl(descriptor, 0x800454CF, bytes(4)))[0]
+                assert not features & 0x4000 or flags & 0x4000
+                fields = [
+                    field
+                    for field in fields
+                    if not field.startswith(("ifname=", "script=", "downscript="))
+                ]
+                command[position] = ",".join([*fields, f"fd={descriptor}"])
+                options["pass_fds"] = (*options.get("pass_fds", ()), descriptor)
+                process = original_popen(command, *args, **options)
+                inherited_taps.append(
+                    {"tap": name, "vnet_hdr": bool(flags & 0x4000), "pid": process.pid}
+                )
+                return process
+            finally:
+                os.close(descriptor)
+
+        with monkeypatch.context() as handoff:
+            if backend == "qemu":
+                handoff.setattr(subprocess, "Popen", inherit_tap)
+            restored = Celesto.from_snapshot(snapshot.snapshot_id, backend=backend, resume_vm=True)
+        restored_output = restored.run("echo restored-over-vsock").stdout.strip()
+        assert restored_output == "restored-over-vsock"
+        if backend == "qemu":
+            assert len(inherited_taps) == 1
         _assert_namespace_can_ping(bridge_lab)
     finally:
         # QEMU full-snapshot shutdown has separate lifecycle coverage and can
@@ -254,3 +303,16 @@ def test_bridge_connectivity_restart_restore_and_delete(
             target.delete()
         if tap_name is not None:
             _run_privileged("ip", "link", "del", tap_name, check=False)
+        evidence_dir = Path(os.environ.get("CELESTO_E2E_ARTIFACT_DIR", str(tmp_path)))
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        (evidence_dir / f"bridge-restore-{vm_name}.json").write_text(
+            json.dumps(
+                {
+                    "backend": backend,
+                    "inherited_taps": inherited_taps,
+                    "restored_output": restored_output,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
