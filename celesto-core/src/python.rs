@@ -362,6 +362,7 @@ fn _ffi(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(firecracker_request, m)?)?;
     m.add_function(wrap_pyfunction!(firecracker_wait_for_socket, m)?)?;
     crate::qmp::register(m)?;
+    crate::process_python::register(m)?;
 
     Ok(())
 }
