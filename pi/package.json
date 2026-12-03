@@ -36,7 +36,7 @@
   },
   "dependencies": {
     "ignore": "^7.0.5",
-    "tar": "^8.0.2"
+    "tar": "^8.0.5"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
@@ -56,6 +56,10 @@
     "tsx": "^4.20.0",
     "typebox": "1.3.27",
     "typescript": "^5.9.0"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2",
+    "minimatch": "^11.0.10"
   },
   "publishConfig": {
     "access": "public"
