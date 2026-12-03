@@ -1,8 +1,8 @@
 # Native bounded guest execution: PR 1
 
 Celesto can submit a synchronous command through the Rust core over the
-Firecracker Unix bridge. Python remains the production default. This change is
-for review; it does not enable native execution or publish any artifacts.
+Firecracker Unix bridge. Python remains the production default. PR 758 is
+merged; it does not enable native execution or publish any artifacts.
 
 ## Scope and ownership
 
