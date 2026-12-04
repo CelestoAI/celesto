@@ -137,7 +137,8 @@ def _x86_cpu_arg(base: str, identity: QemuIdentityOptions | None) -> str:
     """
     if identity is None or identity.cpu_model_id is None:
         return base
-    return f"{base},model-id={_qemu_value(identity.cpu_model_id)}"
+    # -cpu is split at every comma with no ",," escape; validation rejects commas.
+    return f"{base},model-id={identity.cpu_model_id}"
 
 
 def _q35_smbios_args(identity: QemuIdentityOptions | None) -> list[str]:
@@ -267,8 +268,14 @@ def build_qemu_argv(
 
     qemu_name = qemu_bin.name
     system = host_system if host_system is not None else platform.system()
-    # CPU brand and SMBIOS overrides are x86_64-only; other machines ignore them.
-    identity = vm_info.config.qemu_identity if qemu_name == "qemu-system-x86_64" else None
+    # CPU brand and SMBIOS overrides apply to Linux x86_64 guests only; other
+    # machines and guest systems keep the host's names.
+    identity = (
+        vm_info.config.qemu_identity
+        if qemu_name == "qemu-system-x86_64"
+        and platform_spec.guest_os in {GuestOS.ALPINE, GuestOS.UBUNTU}
+        else None
+    )
     use_qemu_microvm = _use_qemu_microvm(
         vm_info,
         qemu_name=qemu_name,

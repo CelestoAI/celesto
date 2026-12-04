@@ -4155,6 +4155,11 @@ class CelestoManager:
         digest = hashlib.sha256(anchor + tables).hexdigest()[:32]
         directory = self.data_dir / "smbios"
         directory.mkdir(parents=True, exist_ok=True)
+        # Under sudo, keep it the real user's so a later launch without sudo
+        # can still write the tables for another identity.
+        owner = _get_sudo_user_info()
+        if owner is not None:
+            self._ensure_path_owner(directory, owner.pw_uid, owner.pw_gid)
         paths = (directory / f"{digest}.anchor", directory / f"{digest}.tables")
         for path, data in zip(paths, (anchor, tables), strict=True):
             with suppress(FileNotFoundError):

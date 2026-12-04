@@ -14,8 +14,15 @@ whose string set is malformed. CI cannot boot a guest, so these checks parse
 the bytes the way the firmware and the kernel do.
 """
 
+import os
 import struct
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
+import pytest
+
+from celesto import vm as vm_module
 from celesto.runtime.smbios import build_smbios_tables
 from celesto.types import QemuIdentityOptions
 
@@ -70,3 +77,32 @@ def test_tables_parse_and_carry_identity() -> None:
 def test_tables_are_identical_for_one_identity() -> None:
     identity = QemuIdentityOptions(smbios_manufacturer="Celesto")
     assert build_smbios_tables(identity) == build_smbios_tables(identity)
+
+
+def test_sudo_launch_leaves_the_table_directory_to_the_real_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sudo launch must not leave <data_dir>/smbios root-owned.
+
+    Otherwise a later launch without sudo cannot write the tables for a
+    different identity into it.
+    """
+    chowned: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr(
+        vm_module, "_get_sudo_user_info", lambda: SimpleNamespace(pw_uid=4242, pw_gid=4343)
+    )
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid: chowned.append((Path(path), uid, gid)))
+    manager = SimpleNamespace(
+        data_dir=tmp_path, _ensure_path_owner=vm_module.CelestoManager._ensure_path_owner
+    )
+    vm_info = SimpleNamespace(
+        config=SimpleNamespace(qemu_identity=QemuIdentityOptions(smbios_manufacturer="Celesto"))
+    )
+
+    files = vm_module.CelestoManager._qemu_smbios_files(cast(Any, manager), cast(Any, vm_info))
+
+    assert files is not None
+    anchor, tables = files
+
+    assert anchor.parent == tables.parent == tmp_path / "smbios"
+    assert (tmp_path / "smbios", 4242, 4343) in chowned

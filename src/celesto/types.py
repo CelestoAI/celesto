@@ -703,6 +703,10 @@ class QemuNetOptions(BaseModel):
 
 _FIRMWARE_STRING_PATTERN = r"^[\x20-\x7e]{1,64}$"
 _FirmwareString = Annotated[str, Field(pattern=_FIRMWARE_STRING_PATTERN)]
+# QEMU keeps 48 bytes of model-id (the CPUID brand string) and splits -cpu at
+# every comma with no ",," escape, so a comma would become a CPU property.
+_CPU_MODEL_ID_PATTERN = r"^[\x20-\x2b\x2d-\x7e]{1,48}$"
+_CpuModelId = Annotated[str, Field(pattern=_CPU_MODEL_ID_PATTERN)]
 
 
 class QemuIdentityOptions(BaseModel):
@@ -726,10 +730,11 @@ class QemuIdentityOptions(BaseModel):
     Applies to Linux x86_64 QEMU guests only; other machines ignore it. The
     microvm machine builds no SMBIOS tables of its own, so Celesto builds them
     and hands them to the firmware through fw_cfg; q35 uses QEMU's
-    ``-smbios``. Every string is 1-64 printable ASCII characters.
+    ``-smbios``. The CPU brand string is 1-48 printable ASCII characters
+    without commas; every other string is 1-64 printable ASCII characters.
     """
 
-    cpu_model_id: _FirmwareString | None = None
+    cpu_model_id: _CpuModelId | None = None
     smbios_manufacturer: _FirmwareString | None = None
     smbios_product: _FirmwareString | None = None
     smbios_version: _FirmwareString = "1.0"
