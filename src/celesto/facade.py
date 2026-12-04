@@ -1897,6 +1897,30 @@ class Celesto:
         logger.info("VM %s stopped", self._vm_id)
         return self
 
+    def update_network_policy(self, policy: InternetSettings | dict[str, Any]) -> InternetSettings:
+        """Tighten outbound access on a running Linux Firecracker computer.
+
+        Private networking and vsock control are required. Set mode to
+        ``off`` or ``restricted`` with IPv4 CIDRs. Returns the active policy
+        once the host firewall commits.
+
+        Connections that were already open to a destination the new policy
+        removes are ended: the side that sends next gets a TCP reset, and no
+        more data reaches the computer on them. Commands and file transfers
+        keep working. Access can only be reduced; create a new computer to
+        widen it.
+        """
+        if self._resolve_channel().kind != "vsock":
+            raise ValidationError(
+                f"Computer '{self._vm_id}' uses SSH for commands, so its outbound access "
+                "cannot change while running; create a new computer with "
+                "Celesto(backend='firecracker', comm_channel='vsock') on Linux."
+            )
+        self._info = self._sdk.update_network_policy(self._vm_id, policy)
+        settings = self._info.config.internet_settings
+        assert settings is not None
+        return settings
+
     def pause(self) -> Celesto:
         """Pause the VM."""
         self._cleanup_local_forwards()

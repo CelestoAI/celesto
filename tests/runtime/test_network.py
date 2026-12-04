@@ -879,16 +879,40 @@ class TestExplicitNetworkPolicy:
         assert "flush table inet celesto_policy_tap42" in script
         assert "hook forward priority -10" in script
         assert "hook input priority -10" in script
-        assert "ct state" not in script
+        # Connection state never lets traffic leave the computer: stale
+        # conntrack must not override the destination policy.
+        assert not any(
+            "ct state" in line and 'iifname "tap42"' in line for line in script.splitlines()
+        )
+        related_icmp = (
+            'forward oifname "tap42" icmp type { destination-unreachable, time-exceeded } '
+            "ct state related counter accept"
+        )
+        assert script.count("ct state") == (1 if destinations else 0)
+        assert (related_icmp in script) is bool(destinations)
         assert script.index('oifname "tap*" counter drop') < script.index("169.254.0.0/16")
-        if destinations is not None:
+        if destinations is None:
+            assert "reject" not in script
+            assert 'oifname "tap42"' not in script
+        else:
             assert 'input iifname "tap42" counter drop' in script
             assert "meta nfproto ipv6 counter drop" in script
             assert 'delete element inet celesto_filter allowed_taps { "tap42" }' in script
+            # Both directions end with a TCP reset, then a drop for the rest.
+            for direction in ("iifname", "oifname"):
+                reset = (
+                    f'forward {direction} "tap42" meta l4proto tcp counter reject with tcp reset'
+                )
+                drop = f'forward {direction} "tap42" counter drop'
+                assert script.index(reset) < script.index(drop)
         if destinations:
             assert script.index("169.254.0.0/16") < script.index("203.0.113.7/32")
             assert script.index("203.0.113.7/32") < script.index(
                 'forward iifname "tap42" counter drop'
+            )
+            inbound_allow = 'forward oifname "tap42" ip saddr { 203.0.113.7/32 } counter accept'
+            assert script.index(inbound_allow) < script.index(
+                'forward oifname "tap42" meta l4proto tcp counter reject with tcp reset'
             )
 
     def test_invalid_interface_cannot_change_another_table(self) -> None:
@@ -925,7 +949,8 @@ class TestExplicitNetworkPolicy:
             "ct direction reply ct state established counter accept"
         )
         assert reply in script
-        assert script.count("ct state") == 1
+        # The QEMU reply rule, plus the related-ICMP rule when ranges are allowed.
+        assert script.count("ct state") == (2 if destinations else 1)
         assert script.index("169.254.0.0/16") < script.index(reply)
         assert script.index(reply) < script.index('input iifname "tap42" counter drop')
         assert 'forward iifname "tap42" meta nfproto ipv6 counter drop' in script

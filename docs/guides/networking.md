@@ -69,11 +69,11 @@ with Celesto(
     print(computer.run("echo hello").stdout)
 ```
 
-The `vsock` setting uses a direct connection to the computer for commands and files. It does not need internet access. Networking off blocks IP traffic started inside the computer, including DNS and connections to your machine. Command output and explicit file downloads can still leave the computer through this direct connection.
+The `vsock` setting uses a direct connection to the computer for commands and files. It does not need internet access. Networking off blocks IP traffic started inside the computer, including DNS and connections to your machine. With Firecracker, or QEMU using TAP networking, a blocked TCP connection fails at once instead of waiting for a timeout. Command output and explicit file downloads can still leave the computer through this direct connection.
 
 The default mode is `open`, which enables internet access. Managed Linux TAP networking blocks connections between computers and to IPv4 link-local addresses, including the common cloud metadata address `169.254.169.254`. It does not block every private network or every cloud provider's metadata service. These TAP isolation rules are not a claim about default-open slirp networking.
 
-After upgrading, existing running computers keep their current network rules until Celesto repairs their networking or they restart. Restart them to apply the updated baseline isolation. To use `off` or `restricted`, create a new computer with those settings; reconnecting does not change an existing computer's policy.
+After upgrading, existing running computers keep their current network rules until Celesto repairs their networking or they restart. Restart them to apply the updated baseline isolation. To use `off` or `restricted`, create a new computer with those settings, or [tighten a running Firecracker computer](#tighten-access-while-a-computer-is-running). Reconnecting does not change an existing computer's policy.
 
 ## Allow public web destinations
 
@@ -103,9 +103,9 @@ with Celesto(
 
 `/32` means one address; a range such as `10.20.0.0/24` includes multiple addresses. Bare IPv4 addresses are also accepted.
 
-Only the listed destinations can receive new outbound connections, on any port or protocol. IPv6 and connections from the computer to your machine are blocked. QEMU can still reply to your machine's TCP connections, as described below. The address range Celesto uses for computers and link-local address ranges cannot be allowed. There is no automatic DNS exception: use an IP address directly or explicitly include the resolver's address. Allowing a resolver permits other traffic to that same address too.
+Only the listed destinations can receive new outbound connections, on any port or protocol. A TCP connection to any other address fails at once instead of waiting for a timeout. IPv6 and connections from the computer to your machine are blocked. QEMU can still reply to your machine's TCP connections, as described below. The address range Celesto uses for computers and link-local address ranges cannot be allowed. There is no automatic DNS exception: use an IP address directly or explicitly include the resolver's address. Allowing a resolver permits other traffic to that same address too.
 
-Firecracker requires the direct `vsock` control connection for these modes; its shared folders and exposed ports remain unsupported. QEMU supports the combinations below. Unsupported combinations fail before image preparation or resource allocation. Policy survives restart and supported snapshot restore; create a new computer to change it.
+Firecracker requires the direct `vsock` control connection for these modes; its shared folders and exposed ports remain unsupported. QEMU supports the combinations below. Unsupported combinations fail before image preparation or resource allocation. Policy survives restart and supported snapshot restore. To reduce access while a Firecracker computer runs, see [tighten access while a computer is running](#tighten-access-while-a-computer-is-running); otherwise create a new computer to change it.
 
 ### QEMU address restrictions on Linux
 
@@ -153,6 +153,38 @@ On the tested QEMU 11.0.0/macOS HVF setup, use disk snapshots: full-memory resto
 
 Off and restricted modes do not add dynamic domain rules, DNS services, proxies, helper computers, or per-command policy checks. Their policy work happens during network setup and lifecycle reconciliation. Production rollout requires the separate [QEMU validation gates](../deep-dive/qemu-network-policy-validation.md).
 
+## Tighten access while a computer is running
+
+Start a Linux Firecracker computer with private networking and vsock when setup needs internet access and the application should run with less access. Once setup finishes, call `update_network_policy()` to change from `open` to `off` or `restricted`.
+
+```python
+from celesto import Celesto
+
+with Celesto(
+    backend="firecracker",
+    comm_channel="vsock",
+    internet_settings={"mode": "open"},
+) as computer:
+    # Install dependencies and prepare the application here.
+    active = computer.update_network_policy({"mode": "off"})
+    assert active.mode == "off"
+    # Run the prepared application with outbound access disabled.
+```
+
+The call returns the active `InternetSettings` after the host firewall commits the change. Commands already running continue, and commands and file transfers over vsock remain available.
+
+Connections that were already open to a destination the new policy removes are ended:
+
+- No more data reaches the computer on them.
+- The next side to send gets a TCP reset, so programs see "connection reset" instead of hanging.
+- A connection where neither side sends stays open inside the computer until it next sends, but nothing passes through it.
+
+Connections to destinations that stay allowed keep working. To narrow a restricted policy, pass a subset of its IPv4 ranges or switch to `off`. Increasing access requires a new computer.
+
+If the firewall rejects the change, the previous settings stay in effect and the call raises an error. If the result cannot be confirmed after a timeout, retry with the same settings before starting work that requires the tighter policy. A competing lifecycle operation or network repair can return a busy error. Retry after the active call finishes.
+
+The computer keeps its policy across reconnect, restart, and pause/resume. A snapshot captures the policy active in the inventory at the time of capture and restores with that policy. Use the same inventory and data directory when reconnecting.
+
 ## Legacy domain lists
 
 Existing callers can continue to use domain lists on supported private networking:
@@ -170,7 +202,7 @@ Legacy domain lists require Firecracker private networking or QEMU with `VMConfi
 
 ## Validate settings and handle errors
 
-Use the exported settings class for editor suggestions. Lists are accepted as input; stored collections are immutable tuples. Saved JSON still uses arrays, including when loading older settings. Create a new computer to change its policy.
+Use the exported settings class for editor suggestions. Lists are accepted as input; stored collections are immutable tuples. Saved JSON still uses arrays, including when loading older settings.
 
 ```python
 from celesto import InternetSettings

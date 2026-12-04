@@ -1933,6 +1933,16 @@ class NetworkManager:
         host-originated IPv4 TCP connections. No outbound connection-state
         exemption: stale conntrack cannot override the destination policy on reuse.
         A separate owned table avoids handle discovery and cross-VM update races.
+
+        Restrictive policies filter both directions, so tightening a running
+        computer also ends connections it already had open. Forwarded traffic
+        to or from a destination that is no longer allowed is dropped; TCP gets
+        a reset instead, so each side learns the connection is over at its next
+        packet rather than waiting for a timeout. The shared forward chain still
+        accepts established replies, which is why the inbound rules live here.
+        With allowed destinations, related ICMP errors (destination unreachable,
+        time exceeded) stay accepted inbound so path MTU discovery keeps working.
+        Connection state never lets traffic leave the computer.
         """
         table = self._policy_table(tap_device)
         tap = self._quote(tap_device)
@@ -1973,7 +1983,38 @@ class NetworkManager:
                     f"add rule inet {table} forward iifname {tap} "
                     f"ip daddr {{ {', '.join(destinations)} }} counter accept"
                 )
-            lines.append(f"add rule inet {table} forward iifname {tap} counter drop")
+            lines.extend(
+                [
+                    # Outbound: a reset tells the computer its connection is over.
+                    f"add rule inet {table} forward iifname {tap} meta l4proto tcp "
+                    "counter reject with tcp reset",
+                    f"add rule inet {table} forward iifname {tap} counter drop",
+                    # Inbound: replies on connections the policy no longer allows
+                    # must not reach the computer.
+                    f"add rule inet {table} forward oifname {tap} meta nfproto ipv6 counter drop",
+                ]
+            )
+            if destinations:
+                lines.extend(
+                    [
+                        f"add rule inet {table} forward oifname {tap} "
+                        f"ip saddr {{ {', '.join(destinations)} }} counter accept",
+                        # Routers along an allowed path report errors from their
+                        # own addresses. Only these error types, and only for a
+                        # tracked connection, so path MTU discovery still works.
+                        f"add rule inet {table} forward oifname {tap} "
+                        "icmp type { destination-unreachable, time-exceeded } "
+                        "ct state related counter accept",
+                    ]
+                )
+            lines.extend(
+                [
+                    # A reset tells the remote side its connection is over.
+                    f"add rule inet {table} forward oifname {tap} meta l4proto tcp "
+                    "counter reject with tcp reset",
+                    f"add rule inet {table} forward oifname {tap} counter drop",
+                ]
+            )
             # add+delete is idempotent even if the element is already absent.
             # This is in the SAME transaction as the replacement policy.
             lines.extend(
