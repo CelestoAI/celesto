@@ -2001,10 +2001,12 @@ class NetworkManager:
                         f"ip saddr {{ {', '.join(destinations)} }} counter accept",
                         # Routers along an allowed path report errors from their
                         # own addresses. Only these error types, and only for a
-                        # tracked connection, so path MTU discovery still works.
+                        # tracked connection whose destination stays allowed, so
+                        # path MTU discovery still works.
                         f"add rule inet {table} forward oifname {tap} "
                         "icmp type { destination-unreachable, time-exceeded } "
-                        "ct state related counter accept",
+                        "ct state related "
+                        f"ct original ip daddr {{ {', '.join(destinations)} }} counter accept",
                     ]
                 )
             lines.extend(

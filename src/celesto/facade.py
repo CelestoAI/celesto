@@ -1035,7 +1035,9 @@ class Celesto:
             for typed construction. Unknown settings are rejected before image preparation.
             QEMU supports off on macOS/Linux slirp and off/restricted on Linux TAP.
             Firecracker requires Linux and vsock for off/restricted modes.
-            Policy is immutable after creation. Legacy domain lists allow setup-time
+            Reconnecting never changes the policy. A running Firecracker computer
+            can only reduce access, with :meth:`update_network_policy`; widening
+            needs a new computer. Legacy domain lists allow setup-time
             resolved IPs, not verified hostnames; HTTP-method filtering is unsupported.
         mounts: Host directories to mount inside the guest, as
             ``HOST_PATH[:GUEST_PATH]`` strings. Equivalent to passing
@@ -1923,8 +1925,10 @@ class Celesto:
 
     def pause(self) -> Celesto:
         """Pause the VM."""
-        self._cleanup_local_forwards()
+        # Pause first: if another operation holds the computer, its exposed
+        # ports must stay in place and tracked.
         self._info = self._sdk.pause(self._vm_id)
+        self._cleanup_local_forwards()
         self._reset_runtime_state()
         logger.info("VM %s paused", self._vm_id)
         return self

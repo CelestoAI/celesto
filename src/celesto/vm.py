@@ -1125,7 +1125,14 @@ class CelestoManager:
 
         lock_dir = self.data_dir / "locks"
         lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_file = (lock_dir / lock_name).open("a")
+        lock_path = lock_dir / lock_name
+        lock_file = lock_path.open("a")
+        # Under sudo, keep lock files owned by the real user so later
+        # non-sudo runs can still open them.
+        owner = _get_sudo_user_info()
+        if owner is not None:
+            self._ensure_path_owner(lock_dir, owner.pw_uid, owner.pw_gid)
+            self._ensure_path_owner(lock_path, owner.pw_uid, owner.pw_gid)
         flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
         try:
             fcntl.flock(lock_file.fileno(), flags)
@@ -2288,7 +2295,8 @@ class CelestoManager:
             )
 
         with self._vm_operation_guard(vm_id, "update_network_policy()"):
-            vm_info = self.state.get_vm(vm_id)
+            # Inventory can still say RUNNING after the process exited.
+            vm_info = self.refresh_status(self.state.get_vm(vm_id))
             if vm_info.status != VMState.RUNNING:
                 raise CelestoError(
                     f"Computer '{vm_id}' must be running to update outbound access; "

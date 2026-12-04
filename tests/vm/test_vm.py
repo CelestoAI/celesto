@@ -1606,6 +1606,33 @@ class TestDataDirResolution:
         finally:
             sdk.close()
 
+    def test_sudo_lock_files_stay_owned_by_real_user(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A sudo run must leave lock files the real user can open later."""
+        sudo_home = tmp_path / "sudo-home"
+        fake_passwd = SimpleNamespace(pw_dir=str(sudo_home), pw_uid=1234, pw_gid=1234)
+
+        monkeypatch.delenv("CELESTO_DATA_DIR", raising=False)
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        monkeypatch.setenv("SUDO_USER", "alice")
+
+        with (
+            patch("celesto.vm.os.geteuid", return_value=0),
+            patch("celesto.vm.pwd.getpwnam", return_value=fake_passwd),
+            patch("celesto.vm.os.chown") as chown,
+        ):
+            sdk = CelestoManager(socket_dir=tmp_path / "sockets", backend="firecracker")
+            try:
+                with sdk._vm_operation_guard("vm-lock", "stop"):
+                    pass
+            finally:
+                sdk.close()
+
+        lock_dir = sdk.data_dir / "locks"
+        assert call(lock_dir, 1234, 1234) in chown.call_args_list
+        assert call(lock_dir / "vm-lock.lifecycle.lock", 1234, 1234) in chown.call_args_list
+
 
 class TestFirecrackerLaunchAndSocketCleanup:
     """Tests for Firecracker launch mode and socket cleanup behavior."""
@@ -2040,6 +2067,13 @@ class TestExplicitPolicyLifecycle:
         network.apply_network_policy.side_effect = None
         updated = smol_vm.update_network_policy(info.vm_id, settings)
         assert updated.config.internet_settings == InternetSettings.model_validate(settings)
+        # A failed change must restore the saved ranges, not clear the policy.
+        network.apply_network_policy.side_effect = CelestoError("policy install failed")
+        with pytest.raises(CelestoError, match="policy install failed"):
+            smol_vm.update_network_policy(info.vm_id, {"mode": "off"})
+        assert smol_vm.get(info.vm_id).config.internet_settings == updated.config.internet_settings
+        network.apply_network_policy.side_effect = None
+        # Repair reapplies the restored ranges.
         other.ensure_network_connectivity(stale)
         other_network.apply_network_policy.assert_called_once_with(
             info.network.tap_device, ["203.0.113.0/24"]
@@ -2052,6 +2086,22 @@ class TestExplicitPolicyLifecycle:
         assert other.update_network_policy(
             info.vm_id, tighter
         ).config.internet_settings == InternetSettings.model_validate(tighter)
+
+    def test_runtime_policy_refuses_exited_computer(self, smol_vm, sample_config, monkeypatch):
+        """A computer whose process already exited must not save or report a new policy."""
+        monkeypatch.setattr("celesto.vm.sys.platform", "linux")
+        monkeypatch.setattr("celesto.comm.select.platform.system", lambda: "Linux")
+        network = _attach_mock_network(smol_vm)
+        info = smol_vm.create(sample_config.model_copy(update={"comm_channel": "vsock"}))
+        smol_vm.state.update_vm(info.vm_id, status=VMState.RUNNING, pid=4242)
+        monkeypatch.setattr(smol_vm, "_is_process_running", lambda pid: False)
+        network.apply_network_policy.reset_mock()
+
+        with pytest.raises(CelestoError, match="must be running"):
+            smol_vm.update_network_policy(info.vm_id, {"mode": "off"})
+
+        assert smol_vm.get(info.vm_id).config.internet_settings is None
+        network.apply_network_policy.assert_not_called()
 
     @pytest.mark.parametrize("incompatible", ["ssh", "mount", "forward"])
     def test_incompatible_options_fail_before_allocating(

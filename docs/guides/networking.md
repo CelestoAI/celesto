@@ -69,7 +69,7 @@ with Celesto(
     print(computer.run("echo hello").stdout)
 ```
 
-The `vsock` setting uses a direct connection to the computer for commands and files. It does not need internet access. Networking off blocks IP traffic started inside the computer, including DNS and connections to your machine. With Firecracker, or QEMU using TAP networking, a blocked TCP connection fails at once instead of waiting for a timeout. Command output and explicit file downloads can still leave the computer through this direct connection.
+The `vsock` setting uses a direct connection to the computer for commands and files. It does not need internet access. Networking off blocks IP traffic started inside the computer, including DNS and connections to your machine. With Firecracker, or QEMU using TAP networking, a blocked TCP connection to an outside address fails at once instead of waiting for a timeout. Connections to your machine, to other computers, to link-local addresses, and over IPv6 are dropped silently, so they wait for their timeout. Command output and explicit file downloads can still leave the computer through this direct connection.
 
 The default mode is `open`, which enables internet access. Managed Linux TAP networking blocks connections between computers and to IPv4 link-local addresses, including the common cloud metadata address `169.254.169.254`. It does not block every private network or every cloud provider's metadata service. These TAP isolation rules are not a claim about default-open slirp networking.
 
@@ -103,7 +103,7 @@ with Celesto(
 
 `/32` means one address; a range such as `10.20.0.0/24` includes multiple addresses. Bare IPv4 addresses are also accepted.
 
-Only the listed destinations can receive new outbound connections, on any port or protocol. A TCP connection to any other address fails at once instead of waiting for a timeout. IPv6 and connections from the computer to your machine are blocked. QEMU can still reply to your machine's TCP connections, as described below. The address range Celesto uses for computers and link-local address ranges cannot be allowed. There is no automatic DNS exception: use an IP address directly or explicitly include the resolver's address. Allowing a resolver permits other traffic to that same address too.
+Only the listed destinations can receive new outbound connections, on any port or protocol. A TCP connection to any other outside address fails at once instead of waiting for a timeout. IPv6 and connections from the computer to your machine are blocked; they are dropped silently, so they wait for their timeout. QEMU can still reply to your machine's TCP connections, as described below. The address range Celesto uses for computers and link-local address ranges cannot be allowed. There is no automatic DNS exception: use an IP address directly or explicitly include the resolver's address. Allowing a resolver permits other traffic to that same address too.
 
 Firecracker requires the direct `vsock` control connection for these modes; its shared folders and exposed ports remain unsupported. QEMU supports the combinations below. Unsupported combinations fail before image preparation or resource allocation. Policy survives restart and supported snapshot restore. To reduce access while a Firecracker computer runs, see [tighten access while a computer is running](#tighten-access-while-a-computer-is-running); otherwise create a new computer to change it.
 
@@ -176,14 +176,14 @@ The call returns the active `InternetSettings` after the host firewall commits t
 Connections that were already open to a destination the new policy removes are ended:
 
 - No more data reaches the computer on them.
-- The next side to send gets a TCP reset, so programs see "connection reset" instead of hanging.
+- On IPv4 TCP connections, the next side to send gets a TCP reset, so programs see "connection reset" instead of hanging. Other traffic, such as UDP or IPv6, is dropped silently.
 - A connection where neither side sends stays open inside the computer until it next sends, but nothing passes through it.
 
 Connections to destinations that stay allowed keep working. To narrow a restricted policy, pass a subset of its IPv4 ranges or switch to `off`. Increasing access requires a new computer.
 
 If the firewall rejects the change, the previous settings stay in effect and the call raises an error. If the result cannot be confirmed after a timeout, retry with the same settings before starting work that requires the tighter policy. A competing lifecycle operation or network repair can return a busy error. Retry after the active call finishes.
 
-The computer keeps its policy across reconnect, restart, and pause/resume. A snapshot captures the policy active in the inventory at the time of capture and restores with that policy. Use the same inventory and data directory when reconnecting.
+The computer keeps its policy across reconnect, restart, and pause/resume. A snapshot records the saved policy at the time of capture and restores with that policy. After an update that could not be confirmed, the saved policy may be stricter than what the running computer enforces until you retry the update. Use the same inventory and data directory when reconnecting.
 
 ## Legacy domain lists
 

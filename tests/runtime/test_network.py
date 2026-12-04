@@ -884,9 +884,11 @@ class TestExplicitNetworkPolicy:
         assert not any(
             "ct state" in line and 'iifname "tap42"' in line for line in script.splitlines()
         )
+        # ICMP errors only for tracked connections whose original destination
+        # stays allowed, so removed destinations get no path back in.
         related_icmp = (
             'forward oifname "tap42" icmp type { destination-unreachable, time-exceeded } '
-            "ct state related counter accept"
+            "ct state related ct original ip daddr { 203.0.113.7/32 } counter accept"
         )
         assert script.count("ct state") == (1 if destinations else 0)
         assert (related_icmp in script) is bool(destinations)

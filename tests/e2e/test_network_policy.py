@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import shlex
 import subprocess
@@ -70,20 +71,20 @@ def feed(conn, port):
                 pass
             conn.sendall(f"tick {tick}\\n".encode())
             tick += 1
-    except (ConnectionResetError, BrokenPipeError):
-        record({"stream": port, "address": address, "event": "reset"})
     except OSError as error:
         record({"stream": port, "address": address, "event": type(error).__name__})
-def stream(port):
-    listener = socket.socket()
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(("0.0.0.0", port))
-    listener.listen()
+def stream(listener, port):
     while True:
         conn, _ = listener.accept()
         threading.Thread(target=feed, args=(conn, port), daemon=True).start()
 for port in (18083, 18084):
-    threading.Thread(target=stream, args=(port,), daemon=True).start()
+    # Listen before the HTTP readiness endpoint starts, so a ready lab always
+    # accepts stream connections. A bind failure stops the responder.
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("0.0.0.0", port))
+    listener.listen()
+    threading.Thread(target=stream, args=(listener, port), daemon=True).start()
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         record(self.path)
@@ -453,6 +454,9 @@ def test_firecracker_policy_lifecycle(policy_lab, request, tmp_path, monkeypatch
     )
     restored = None
     snapshot = None
+    evidence: dict[str, object] = {"mode": mode, "allowed": allowed, "denied": denied}
+    checks: list[str] = []
+    evidence["checks_passed"] = checks
     try:
         sandbox.start(boot_timeout=BOOT_TIMEOUT)
         stale_handle = Celesto.from_id(sandbox.vm_id, data_dir=data_dir, state_manager=inventory)
@@ -472,6 +476,7 @@ def test_firecracker_policy_lifecycle(policy_lab, request, tmp_path, monkeypatch
                 sandbox.update_network_policy(settings)
         assert inventory.get_vm(sandbox.vm_id).config.internet_settings.mode == "open"
         assert sandbox.run(open_probe).stdout == "policy-ok"
+        evidence["rejected_install_kept_open_policy"] = True
 
         def check_lifecycle_conflict(self, script):
             if "celesto_policy_" in script:
@@ -486,9 +491,13 @@ def test_firecracker_policy_lifecycle(policy_lab, request, tmp_path, monkeypatch
             effective = sandbox.update_network_policy(settings)
         assert effective.mode == mode
         assert inventory.get_vm(sandbox.vm_id).config.internet_settings == effective
+        evidence["effective_policy"] = effective.model_dump(mode="json")
         stale_handle._sdk.ensure_network_connectivity(stale_handle.info)
-        with pytest.raises(CelestoError):
-            stale_handle.update_network_policy({"mode": "open"})
+        # Valid against the handle's cached open policy, wider than the saved one.
+        wider = {"mode": "restricted", "allowed_cidrs": [allowed, denied]}
+        with pytest.raises(CelestoError, match="cannot broaden"):
+            stale_handle.update_network_policy(wider)
+        evidence["stale_handle_widening_refused"] = True
         payload = tmp_path / "payload"
         payload.write_bytes(b"network-off-file-transfer")
         sandbox.upload_file(str(payload), "/tmp/policy-payload")
@@ -496,7 +505,7 @@ def test_firecracker_policy_lifecycle(policy_lab, request, tmp_path, monkeypatch
         sandbox.download_file("/tmp/policy-payload", str(output))
         assert output.read_bytes() == payload.read_bytes()
 
-        def check(vm):
+        def check(vm, stage: str):
             vm.upload_file(str(payload), "/tmp/policy-payload")
             vm.download_file("/tmp/policy-payload", str(output))
             assert output.read_bytes() == payload.read_bytes()
@@ -506,15 +515,16 @@ def test_firecracker_policy_lifecycle(policy_lab, request, tmp_path, monkeypatch
             assert (
                 vm.run(f"wget -T 1 -qO- http://{denied}:18080/vm-denied", timeout=5).exit_code != 0
             )
+            checks.append(stage)
 
-        check(stale_handle)
+        check(stale_handle, "stale_handle")
         stale_handle.close()
         sandbox.pause()
         sandbox.resume()
-        check(sandbox)
+        check(sandbox, "after_pause_resume")
         sandbox.stop()
         sandbox.start(boot_timeout=BOOT_TIMEOUT)
-        check(sandbox)
+        check(sandbox, "after_restart")
         snapshot = sandbox.snapshot(snapshot_type=SnapshotType.DISK)
         assert snapshot.vm_config.internet_settings == effective
         sandbox.stop()
@@ -526,11 +536,14 @@ def test_firecracker_policy_lifecycle(policy_lab, request, tmp_path, monkeypatch
             data_dir=data_dir,
             state_manager=inventory,
         )
-        check(restored)
+        check(restored, "after_snapshot_restore")
         requests = log.read_text()
         assert '"/vm-open"' in requests
         assert '"/vm-denied"' not in requests
+        evidence["denied_requests_reached_server"] = False
     finally:
+        with suppress(Exception):
+            evidence["requests"] = log.read_text().splitlines()
         target = restored or sandbox
         with suppress(Exception):
             target.stop()
@@ -539,6 +552,11 @@ def test_firecracker_policy_lifecycle(policy_lab, request, tmp_path, monkeypatch
         if snapshot is not None:
             with suppress(Exception):
                 target._sdk.delete_snapshot(snapshot.snapshot_id)
+        evidence_dir = Path(os.environ.get("CELESTO_E2E_ARTIFACT_DIR", str(tmp_path)))
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        (evidence_dir / f"policy-lifecycle-{mode}-{sandbox.vm_id}.json").write_text(
+            json.dumps(evidence, indent=2) + "\n"
+        )
 
 
 def test_firecracker_policy_change_ends_open_connections(policy_lab, request, tmp_path):
@@ -576,6 +594,21 @@ def test_firecracker_policy_change_ends_open_connections(policy_lab, request, tm
     def exited(name: str) -> bool:
         return sandbox.run(f"test -s /tmp/{name}.exit").exit_code == 0
 
+    def exit_code(name: str) -> int:
+        return int(sandbox.run(f"cat /tmp/{name}.exit").stdout.strip())
+
+    def resets_sent() -> dict[str, int]:
+        """Read the policy's TCP reset counters for each direction."""
+        tap = sandbox.info.network.tap_device
+        listing = privileged("nft", "list", "table", "inet", f"celesto_policy_{tap}").stdout
+        counts = {"to_computer": 0, "to_remote": 0}
+        for line in listing.splitlines():
+            match = re.search(r"counter packets (\d+) .*reject with tcp reset", line)
+            if match:
+                key = "to_computer" if f'iifname "{tap}"' in line else "to_remote"
+                counts[key] = int(match.group(1))
+        return counts
+
     def server_events() -> list[dict]:
         lines = (json.loads(line) for line in log.read_text().splitlines())
         return [line for line in lines if isinstance(line, dict) and "stream" in line]
@@ -591,7 +624,7 @@ def test_firecracker_policy_change_ends_open_connections(policy_lab, request, tm
     try:
         sandbox.start(boot_timeout=BOOT_TIMEOUT)
         for name, command in streams.items():
-            script = f"{command} >/tmp/{name}.out 2>/dev/null; echo $? >/tmp/{name}.exit"
+            script = f"{command} >/tmp/{name}.out 2>/tmp/{name}.err; echo $? >/tmp/{name}.exit"
             sandbox.run(f"setsid sh -c {shlex.quote(script)} </dev/null >/dev/null 2>&1 &")
         assert wait_for(lambda: all(received(name) > 0 for name in streams)), server_events()
 
@@ -599,12 +632,25 @@ def test_firecracker_policy_change_ends_open_connections(policy_lab, request, tm
         sandbox.update_network_policy({"mode": "restricted", "allowed_cidrs": [kept]})
         evidence["update_seconds"] = round(time.monotonic() - started, 3)
 
-        # The computer writes on "chatty", so its next packet gets a reset.
+        # The computer writes on "chatty", so its next packet gets a reset
+        # from the firewall. BusyBox nc exits 0 on a reset, so the firewall's
+        # own reset counter is the proof, not the exit status.
         assert wait_for(lambda: exited("chatty")), "The open connection was not reset"
-        # The server writes on "quiet", so the server gets the reset there,
-        # and nothing more reaches the computer.
-        quiet_reset = {"stream": 18084, "address": removed, "event": "reset"}
-        assert wait_for(lambda: quiet_reset in server_events()), server_events()
+        assert resets_sent()["to_computer"] > 0
+
+        # The server writes on "quiet", so the firewall resets the server
+        # there, and nothing more reaches the computer.
+        def quiet_failed() -> bool:
+            return any(
+                event.get("stream") == 18084
+                and event.get("address") == removed
+                and event.get("event") != "open"
+                for event in server_events()
+            )
+
+        assert wait_for(quiet_failed), server_events()
+        assert resets_sent()["to_remote"] > 0
+        evidence["resets_sent"] = resets_sent()
         quiet_bytes = received("quiet")
         time.sleep(1.0)
         assert received("quiet") == quiet_bytes, "Data still reached the computer"
@@ -624,7 +670,12 @@ def test_firecracker_policy_change_ends_open_connections(policy_lab, request, tm
         assert blocked_seconds < 5, "The blocked connection waited instead of being reset"
         assert '"/after-reset"' not in log.read_text()
         evidence["streams"] = {
-            name: {"bytes": received(name), "exited": exited(name)} for name in streams
+            name: {
+                "bytes": received(name),
+                "exit_code": exit_code(name) if exited(name) else None,
+                "error": sandbox.run(f"cat /tmp/{name}.err").stdout.strip(),
+            }
+            for name in streams
         }
     finally:
         with suppress(Exception):
