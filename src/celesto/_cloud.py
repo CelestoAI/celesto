@@ -437,8 +437,8 @@ class _CloudComputer:
                     )
                 elif code == "trial_micro_only":
                     recovery = (
-                        "The free trial covers machines up to Standard (2 vCPUs, 4 GB RAM). "
-                        "Choose an eligible size in the dashboard or add prepaid credit."
+                        "Choose a size your trial covers in the dashboard or add prepaid "
+                        "credit for larger sizes."
                     )
                 elif code == "promotional_size_not_allowed":
                     recovery = (
@@ -481,12 +481,12 @@ class _CloudComputer:
                 reason = (
                     (
                         f"The free trial allows {trial_limit} retained sandboxes at a time, "
-                        "including stopped sandboxes."
+                        "including stopped and failed sandboxes."
                     )
                     if type(trial_limit) is int and 1 <= trial_limit <= 1000
                     else (
                         "The free trial's retained sandbox limit has been reached; "
-                        "stopped sandboxes also count."
+                        "stopped and failed sandboxes also count."
                     )
                 )
                 recovery = (
