@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
+import hashlib
 import json
 import logging
 import math
@@ -84,6 +85,7 @@ from celesto.runtime.guest_platforms import get_guest_platform
 from celesto.runtime.libkrun import LibkrunRuntimeAdapter
 from celesto.runtime.qemu import QEMU_ROOT_NODE_NAME, QemuRuntimeAdapter
 from celesto.runtime.qemu_args import build_qemu_argv
+from celesto.runtime.smbios import build_smbios_tables
 from celesto.runtime.vz import VzRuntimeAdapter
 from celesto.ssh_trust import save_snapshot_host_key, snapshot_host_key
 from celesto.storage import (
@@ -4138,6 +4140,32 @@ class CelestoManager:
 
         return commands
 
+    def _qemu_smbios_files(self, vm_info: VMInfo) -> tuple[Path, Path] | None:
+        """Write the SMBIOS fw_cfg files for this VM's hardware identity, if it sets one.
+
+        The files are named by their content, so every VM with the same
+        identity shares one pair and nothing needs cleaning up on delete. Each
+        is replaced atomically, so a concurrent launch never reads a partial
+        file.
+        """
+        identity = vm_info.config.qemu_identity
+        if identity is None or not identity.has_smbios:
+            return None
+        anchor, tables = build_smbios_tables(identity)
+        digest = hashlib.sha256(anchor + tables).hexdigest()[:32]
+        directory = self.data_dir / "smbios"
+        directory.mkdir(parents=True, exist_ok=True)
+        paths = (directory / f"{digest}.anchor", directory / f"{digest}.tables")
+        for path, data in zip(paths, (anchor, tables), strict=True):
+            with suppress(FileNotFoundError):
+                if path.read_bytes() == data:
+                    continue
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
+                handle.write(data)
+            Path(handle.name).chmod(0o644)
+            os.replace(handle.name, path)
+        return paths
+
     def _start_qemu(
         self,
         vm_info: VMInfo,
@@ -4224,6 +4252,7 @@ class CelestoManager:
                 root_node_name=root_node_name,
                 allow_egress_relay=not profile,
                 tap_fd=tap_fd,
+                smbios_files=self._qemu_smbios_files(vm_info),
             )
 
             # The Linux pool sets this in the host service, outside guest configuration.
