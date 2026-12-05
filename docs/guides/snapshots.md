@@ -22,6 +22,14 @@ Restore the snapshot when you need it:
 celesto computer snapshot restore demo-before-change
 ```
 
+You can return to the same checkpoint more than once, for example after an agent damages the computer again. Add `--force` to a repeat restore:
+
+```bash
+celesto computer snapshot restore demo-before-change --force
+```
+
+The first restore does not need `--force`. A running computer is stopped before either restore, so unsaved changes are lost.
+
 ## Choose a snapshot type
 
 `full` is the default and saves disk plus running-state information. `diff` stores only changes from the base image, so it needs that base image to remain available. `disk` saves a self-contained disk without RAM, so restore starts the computer from disk rather than resuming it.

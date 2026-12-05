@@ -321,6 +321,62 @@ def test_restore_snapshot_rehydrates_deleted_vm(
     mock_client.load_snapshot.assert_called_once()
 
 
+def test_restore_snapshot_force_allows_repeat_restore(
+    smol_vm: CelestoManager,
+    sample_config: VMConfig,
+) -> None:
+    """A forced restore can roll back to the same snapshot more than once."""
+    smol_vm.create(sample_config)
+    managed_disk = smol_vm.data_dir / "disks" / "vm001.ext4"
+    managed_disk.write_text("managed-disk")
+    vm_info = smol_vm.get("vm001")
+
+    snapshot_dir = smol_vm.snapshot_dir / "snap-001"
+    snapshot_dir.mkdir(parents=True)
+    snapshot = SnapshotInfo(
+        snapshot_id="snap-001",
+        vm_id="vm001",
+        backend="firecracker",
+        artifacts=SnapshotArtifacts(
+            state_path=snapshot_dir / "vmstate.bin",
+            memory_path=snapshot_dir / "mem.bin",
+            disk_path=snapshot_dir / "disk.ext4",
+        ),
+        vm_config=vm_info.config,
+        network_config=vm_info.network,
+        created_at=datetime.now(UTC),
+    )
+    snapshot.artifacts.state_path.write_text("vmstate")
+    snapshot.artifacts.memory_path.write_text("memory")
+    snapshot.artifacts.disk_path.write_text("snapshotted-disk")
+    smol_vm.state.create_snapshot(snapshot)
+
+    with (
+        patch.object(smol_vm, "_start_firecracker", return_value=SimpleNamespace(pid=98765)),
+        patch("celesto.runtime.firecracker.FirecrackerClient") as mock_client_cls,
+    ):
+        mock_client_cls.return_value = MagicMock()
+        first = smol_vm.restore_snapshot("snap-001")
+
+    assert first.status == VMState.PAUSED
+    assert managed_disk.read_text() == "snapshotted-disk"
+
+    managed_disk.write_text("damaged-disk")
+    with pytest.raises(CelestoError, match="--force"):
+        smol_vm.restore_snapshot("snap-001")
+
+    with (
+        patch.object(smol_vm, "_start_firecracker", return_value=SimpleNamespace(pid=98766)),
+        patch("celesto.runtime.firecracker.FirecrackerClient") as mock_client_cls,
+    ):
+        mock_client_cls.return_value = MagicMock()
+        second = smol_vm.restore_snapshot("snap-001", force=True)
+
+    assert second.status == VMState.PAUSED
+    assert managed_disk.read_text() == "snapshotted-disk"
+    assert smol_vm.state.get_snapshot("snap-001").restored is True
+
+
 def test_restore_firecracker_full_snapshot_returns_vsock_uds_path(
     smol_vm: CelestoManager,
     sample_config: VMConfig,
