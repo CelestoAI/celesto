@@ -7,6 +7,18 @@
 - Prepare a bounded native execution transport for Firecracker computers. Python remains the default while compatibility and hardware validation continue.
 - Add opt-in `VMConfig.qemu_identity` for Linux x86_64 QEMU guests: a CPU brand string (`-cpu host,model-id=...`, keeping every host CPU feature and the CPUID vendor) and an SMBIOS vendor and product the guest reads in `lscpu` and `/sys/class/dmi/id`. The microvm machine builds no SMBIOS tables, so Celesto writes them under `<data_dir>/smbios/` and hands them to SeaBIOS through fw_cfg; q35 uses QEMU's `-smbios`. Saved configs omit the field while it is unset.
 
+### Changed
+
+- Update the free-trial messages in the Cloud SDK and CLI: a trial that rejects a size now asks for a size the trial covers, and the retained-sandbox limit counts failed sandboxes as well as stopped ones.
+
+### Fixed
+
+- Show RAM and disk sizes in decimal GB in `celesto ci runners list` and the Cloud computer list and detail commands. JSON output keeps the exact allocations.
+
+### Security
+
+- Add opt-in QEMU launch and console controls for prepared Linux pools: per-computer AppArmor policies, an inherited TAP descriptor, cgroup placement before launch, launch deadlines, and bounded console output. Defaults are unchanged; local SDK users see no difference.
+
 ## 0.1.15 — 2026-11-25
 
 ### Added
