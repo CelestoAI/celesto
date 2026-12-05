@@ -809,6 +809,14 @@ class VMConfig(BaseModel):
             reads instead of the host's. ``None`` (default) keeps them. Saved
             configs omit the field while it is ``None``, like
             ``qemu_root_disk``. Ignored by non-QEMU backends.
+        qemu_host_cache_topology: Show the guest the host's CPU cache sizes
+            and put every vCPU in one shared L3 (one last-level cache). Sets
+            ``-cpu host,host-cache-info=on,topoext=on`` and an explicit
+            ``-smp N,sockets=1,cores=N,threads=1``. ``False`` (default)
+            keeps ``-cpu host`` and a bare ``-smp N``. Applies to
+            Linux guests of ``qemu-system-x86_64`` on Linux (KVM) only; other
+            machines, macOS hosts and Windows guests ignore it. Saved configs
+            omit the field while it is ``False``, like ``qemu_root_disk``.
         disk_mode: Disk lifecycle mode:
             - ``"isolated"`` (default): clone rootfs per VM for sandbox isolation.
             - ``"shared"``: boot directly from ``rootfs_path``.
@@ -857,6 +865,7 @@ class VMConfig(BaseModel):
     qemu_root_disk: QemuRootDiskOptions | None = None
     qemu_net: QemuNetOptions | None = None
     qemu_identity: QemuIdentityOptions | None = None
+    qemu_host_cache_topology: bool = False
     disk_mode: Literal["isolated", "shared"] = "isolated"
     disk_size_mib: Annotated[int, Field(ge=1)] | None = None
     grow_filesystem: bool = False
@@ -877,11 +886,13 @@ class VMConfig(BaseModel):
         """Leave unset QEMU tuning out of saved configs.
 
         VMConfig forbids unknown fields, so a config saved with
-        ``qemu_root_disk``, ``qemu_net`` or ``qemu_identity`` could not be loaded by a Celesto
-        release from before that field existed. Each one is written only
-        while it is set. Inside ``qemu_root_disk``, ``qcow2_subclusters`` is
-        written only while it is on, for the same reason. No return
-        annotation: one would replace VMConfig's serialization schema.
+        ``qemu_root_disk``, ``qemu_net``, ``qemu_identity`` or
+        ``qemu_host_cache_topology`` could not be loaded by a Celesto release
+        from before that field existed. Each one is written only while it is
+        set (``qemu_host_cache_topology`` only while it is on). Inside
+        ``qemu_root_disk``, ``qcow2_subclusters`` is written only while it is
+        on, for the same reason. No return annotation: one would replace
+        VMConfig's serialization schema.
         """
         data = handler(self)
         if not isinstance(data, dict):
@@ -896,6 +907,8 @@ class VMConfig(BaseModel):
             data.pop("qemu_net", None)
         if self.qemu_identity is None:
             data.pop("qemu_identity", None)
+        if not self.qemu_host_cache_topology:
+            data.pop("qemu_host_cache_topology", None)
         return data
 
     @property

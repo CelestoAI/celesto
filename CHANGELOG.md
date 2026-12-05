@@ -6,6 +6,7 @@
 
 - Prepare a bounded native execution transport for Firecracker computers. Python remains the default while compatibility and hardware validation continue.
 - Add opt-in `VMConfig.qemu_identity` for Linux x86_64 QEMU guests: a CPU brand string (`-cpu host,model-id=...`, keeping every host CPU feature and the CPUID vendor) and an SMBIOS vendor and product the guest reads in `lscpu` and `/sys/class/dmi/id`. The microvm machine builds no SMBIOS tables, so Celesto writes them under `<data_dir>/smbios/` and hands them to SeaBIOS through fw_cfg; q35 uses QEMU's `-smbios`. Saved configs omit the field while it is unset.
+- Add opt-in `VMConfig.qemu_host_cache_topology` for Linux guests on x86_64 KVM: `-cpu host,host-cache-info=on,topoext=on` and an explicit `-smp N,sockets=1,cores=N,threads=1`, so the guest reads the host's L1/L2/L3 sizes and every vCPU shares one L3. QEMU's `-cpu host` never turns on `topoext`, so AMD guests fell back to legacy cache leaves (512 KiB L2, 16 MiB L3, one L3 id per vCPU). Saved configs omit the field while it is off.
 
 ### Changed
 

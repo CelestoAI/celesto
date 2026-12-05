@@ -15,6 +15,7 @@ QEMU. The default Linux x86_64 direct-kernel path now uses the faster
 compatibility argv exactly.
 """
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1174,3 +1175,137 @@ def test_saved_config_omits_unset_identity(tmp_path: Path) -> None:
 def test_identity_rejects_strings_firmware_cannot_hold(value: str) -> None:
     with pytest.raises(ValueError):
         QemuIdentityOptions(smbios_manufacturer=value)
+
+
+# ── Host cache topology ───────────────────────────────────────────────
+# Failure modes these guard against:
+# 1. A VM without the option gains topology or CPU flags, so its argv (and a
+#    saved snapshot's machine shape) changes under it.
+# 2. The option lands on a machine where QEMU has no ``host`` x86 CPU with
+#    these properties (aarch64, macOS HVF) or on a Windows guest.
+# 3. -smp leaves the topology implicit, so a QEMU that prefers sockets would
+#    put each vCPU in its own package and its own L3.
+# 4. The CPU brand string from qemu_identity is dropped when both are set.
+# 5. Saved configs gain a key that older Celesto releases reject on load.
+
+_HOST_CACHE_CPU = "host,host-cache-info=on,topoext=on"
+
+
+def _host_cache_vm_info(tmp_path: Path, **update: object) -> VMInfo:
+    vm_info = _qemu_vm_info(tmp_path)
+    config = vm_info.config.model_copy(
+        update={"vcpu_count": 4, "qemu_host_cache_topology": True, **update}
+    )
+    return vm_info.model_copy(update={"config": config})
+
+
+def test_host_cache_topology_is_off_by_default(tmp_path: Path) -> None:
+    vm_info = _qemu_vm_info(tmp_path)
+    vm_info = vm_info.model_copy(
+        update={"config": vm_info.config.model_copy(update={"vcpu_count": 4})}
+    )
+    cmd = _linux_argv(vm_info)
+
+    assert vm_info.config.qemu_host_cache_topology is False
+    assert cmd[cmd.index("-smp") + 1] == "4"
+    assert cmd[cmd.index("-cpu") + 1] == "host"
+
+
+def test_microvm_host_cache_topology_shares_one_l3(tmp_path: Path) -> None:
+    """One socket of single-thread cores, host cache sizes, AMD cache leaves on."""
+    cmd = _linux_argv(_host_cache_vm_info(tmp_path))
+
+    assert cmd[cmd.index("-machine") + 1].startswith("microvm,")
+    assert cmd[cmd.index("-smp") + 1] == "4,sockets=1,cores=4,threads=1"
+    assert cmd[cmd.index("-cpu") + 1] == _HOST_CACHE_CPU
+
+
+def test_host_cache_topology_keeps_the_cpu_brand_string(tmp_path: Path) -> None:
+    vm_info = _host_cache_vm_info(
+        tmp_path, qemu_identity=QemuIdentityOptions(cpu_model_id="Celesto vCPU")
+    )
+    cmd = _linux_argv(vm_info)
+
+    assert cmd[cmd.index("-cpu") + 1] == f"{_HOST_CACHE_CPU},model-id=Celesto vCPU"
+
+
+def test_q35_host_cache_topology(tmp_path: Path) -> None:
+    cmd = _linux_argv(_host_cache_vm_info(tmp_path, qemu_machine="q35"))
+
+    assert cmd[cmd.index("-machine") + 1].startswith("q35,accel=kvm")
+    assert cmd[cmd.index("-smp") + 1] == "4,sockets=1,cores=4,threads=1"
+    assert cmd[cmd.index("-cpu") + 1] == _HOST_CACHE_CPU
+
+
+def test_host_cache_topology_is_ignored_on_aarch64(tmp_path: Path) -> None:
+    vm_info = _host_cache_vm_info(tmp_path)
+    cmd = build_qemu_argv(
+        vm_info,
+        qemu_bin=Path("/usr/bin/qemu-system-aarch64"),
+        boot_args=vm_info.config.boot_args,
+        platform_spec=_LINUX_SPEC,
+        host_system="Linux",
+    )
+
+    assert cmd[cmd.index("-smp") + 1] == "4"
+    assert cmd[cmd.index("-cpu") + 1] == "host"
+
+
+def test_host_cache_topology_is_ignored_on_macos(tmp_path: Path) -> None:
+    """HVF has no KVM CPUID passthrough; macOS hosts keep plain -cpu host."""
+    vm_info = _host_cache_vm_info(tmp_path)
+    cmd = build_qemu_argv(
+        vm_info,
+        qemu_bin=Path("/opt/homebrew/bin/qemu-system-x86_64"),
+        boot_args=vm_info.config.boot_args,
+        platform_spec=_LINUX_SPEC,
+        host_system="Darwin",
+    )
+
+    assert cmd[cmd.index("-machine") + 1].startswith("q35,accel=hvf")
+    assert cmd[cmd.index("-smp") + 1] == "4"
+    assert cmd[cmd.index("-cpu") + 1] == "host"
+
+
+def test_host_cache_topology_is_ignored_for_windows_guests(tmp_path: Path) -> None:
+    vm_info = _windows_vm_info(tmp_path)
+    vm_info = vm_info.model_copy(
+        update={
+            "config": vm_info.config.model_copy(
+                update={"vcpu_count": 4, "qemu_host_cache_topology": True}
+            )
+        }
+    )
+    cmd = build_qemu_argv(
+        vm_info,
+        qemu_bin=Path("/usr/bin/qemu-system-x86_64"),
+        boot_args="",
+        platform_spec=_fake_windows_spec(),
+        firmware_vars_path=Path("/state/OVMF_VARS.fd"),
+        swtpm_socket=Path("/state/swtpm-sock"),
+        host_system="Linux",
+    )
+
+    assert cmd[cmd.index("-smp") + 1] == "4"
+    assert "host-cache-info" not in cmd[cmd.index("-cpu") + 1]
+
+
+def test_saved_config_omits_host_cache_topology_while_off(tmp_path: Path) -> None:
+    config = _qemu_vm_info(tmp_path).config
+    assert "qemu_host_cache_topology" not in config.model_dump_json()
+    assert "qemu_host_cache_topology" not in config.model_dump()
+
+    saved = config.model_copy(update={"qemu_host_cache_topology": True}).model_dump_json()
+    assert VMConfig.model_validate_json(saved).qemu_host_cache_topology is True
+
+
+def test_config_saved_before_host_cache_topology_still_loads(tmp_path: Path) -> None:
+    """A config written by an older release has no such key and loads with it off."""
+    vm_info = _qemu_vm_info(tmp_path)
+    saved = json.loads(vm_info.config.model_dump_json())
+    saved.pop("qemu_host_cache_topology", None)
+
+    loaded = VMConfig.model_validate_json(json.dumps(saved))
+    assert loaded.qemu_host_cache_topology is False
+    cmd = _linux_argv(vm_info.model_copy(update={"config": loaded}))
+    assert cmd[cmd.index("-cpu") + 1] == "host"

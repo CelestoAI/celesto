@@ -129,6 +129,18 @@ def _use_qemu_microvm(
     )
 
 
+# -cpu properties for VMConfig.qemu_host_cache_topology (QEMU 8.2 semantics).
+# host-cache-info=on copies the host's cache leaves (2, 4, 0x80000005,
+# 0x80000006, 0x8000001D) into the guest, so it sees the real L1/L2/L3 sizes;
+# QEMU fixes the sharing counts only in leaf 4 (Intel), and passes AMD's
+# 0x8000001D sharing counts through as the host reports them. topoext=on
+# exposes 0x8000001D/0x8000001E at all: "-cpu host" never turns it on by
+# itself, and without it Linux falls back to legacy AMD cache leaves that give
+# every vCPU its own L3 id. KVM drops topoext with a warning on Intel hosts,
+# which use leaf 4 instead.
+_X86_HOST_CACHE_CPU_PROPS = ("host-cache-info=on", "topoext=on")
+
+
 def _x86_cpu_arg(base: str, identity: QemuIdentityOptions | None) -> str:
     """``-cpu`` value: *base* plus the guest's CPU brand string, if one is set.
 
@@ -276,6 +288,15 @@ def build_qemu_argv(
         and platform_spec.guest_os in {GuestOS.ALPINE, GuestOS.UBUNTU}
         else None
     )
+    # Host cache sizes and one shared L3 apply to Linux guests on x86_64 KVM
+    # only; aarch64, macOS (HVF) and Windows guests keep plain -cpu host.
+    host_cache_topology = (
+        vm_info.config.qemu_host_cache_topology
+        and system == "Linux"
+        and qemu_name == "qemu-system-x86_64"
+        and platform_spec.guest_os in {GuestOS.ALPINE, GuestOS.UBUNTU}
+    )
+    x86_cpu_base = ",".join(("host", *_X86_HOST_CACHE_CPU_PROPS)) if host_cache_topology else "host"
     use_qemu_microvm = _use_qemu_microvm(
         vm_info,
         qemu_name=qemu_name,
@@ -356,10 +377,16 @@ def build_qemu_argv(
             netdev_options.extend(["restrict=on", "ipv6=off"])
         netdev_arg = ",".join(netdev_options)
 
+    vcpus = vm_info.config.vcpu_count
+    # One socket of single-thread cores gives the vCPUs APIC IDs 0..N-1, so the
+    # host's L3 sharing count puts them all in one LLC. threads=1 because the
+    # vCPUs are not host SMT siblings. Explicit only with the option on, so
+    # other VMs keep QEMU's own default.
+    smp = f"{vcpus},sockets=1,cores={vcpus},threads=1" if host_cache_topology else str(vcpus)
     cmd: list[str] = [
         str(qemu_bin),
         "-smp",
-        str(vm_info.config.vcpu_count),
+        smp,
         "-m",
         str(vm_info.config.memory),
     ]
@@ -493,7 +520,7 @@ def build_qemu_argv(
         machine = (
             _QEMU_MICROVM_PCIE_MACHINE if root_disk_on_pci or nic_on_pci else _QEMU_MICROVM_MACHINE
         )
-        cmd.extend(["-machine", machine, "-cpu", _x86_cpu_arg("host", identity)])
+        cmd.extend(["-machine", machine, "-cpu", _x86_cpu_arg(x86_cpu_base, identity)])
         if identity is not None and identity.has_smbios:
             # microvm builds no SMBIOS tables (QEMU ignores -smbios there), so
             # SeaBIOS would publish its "Bochs" fallback. It reads these two
@@ -544,7 +571,7 @@ def build_qemu_argv(
         if system == "Darwin":
             machine_base, cpu_base = "q35,accel=hvf", "host"
         else:
-            machine_base, cpu_base = "q35,accel=kvm", "host"
+            machine_base, cpu_base = "q35,accel=kvm", x86_cpu_base
         # Per-OS extras are comma-appended to the base. For _LINUX_SPEC
         # both extra tuples are empty → byte-identical to the legacy form.
         machine_str = ",".join((machine_base, *platform_spec.machine_extra_opts))
