@@ -33,6 +33,7 @@ from celesto.types import (
     InternetSettings,
     NetworkConfig,
     PortForwardConfig,
+    QemuIdentityOptions,
     QemuMachine,
     QemuNetOptions,
     QemuRootDiskOptions,
@@ -1041,3 +1042,135 @@ def test_inherited_tap_descriptor_cannot_fall_back_to_interface_name(
             host_system="Linux",
             tap_fd=17,
         )
+
+
+_CI_IDENTITY = QemuIdentityOptions(
+    cpu_model_id="Celesto vCPU",
+    smbios_manufacturer="Celesto",
+    smbios_product="Celesto Computer",
+)
+
+
+def _identity_vm_info(tmp_path: Path, **update: object) -> VMInfo:
+    vm_info = _qemu_vm_info(tmp_path)
+    config = vm_info.config.model_copy(update={"qemu_identity": _CI_IDENTITY, **update})
+    return vm_info.model_copy(update={"config": config})
+
+
+def test_microvm_identity_names_cpu_and_hands_smbios_to_firmware(tmp_path: Path) -> None:
+    """microvm builds no SMBIOS itself, so the tables reach SeaBIOS through fw_cfg."""
+    anchor, tables = tmp_path / "smbios.anchor", tmp_path / "smbios.tables"
+    vm_info = _identity_vm_info(tmp_path)
+    cmd = build_qemu_argv(
+        vm_info,
+        qemu_bin=Path("/usr/bin/qemu-system-x86_64"),
+        boot_args=vm_info.config.boot_args,
+        platform_spec=_LINUX_SPEC,
+        host_system="Linux",
+        smbios_files=(anchor, tables),
+    )
+
+    assert cmd[cmd.index("-machine") + 1].startswith("microvm,")
+    # Every host CPU feature stays: only the brand string changes.
+    assert cmd[cmd.index("-cpu") + 1] == "host,model-id=Celesto vCPU"
+    fw_cfg = [cmd[i + 1] for i, token in enumerate(cmd) if token == "-fw_cfg"]
+    assert fw_cfg == [
+        f"name=etc/smbios/smbios-anchor,file={anchor}",
+        f"name=etc/smbios/smbios-tables,file={tables}",
+    ]
+    assert "-smbios" not in cmd
+
+
+def test_microvm_identity_without_table_files_fails(tmp_path: Path) -> None:
+    vm_info = _identity_vm_info(tmp_path)
+    with pytest.raises(CelestoError, match="SMBIOS"):
+        _linux_argv(vm_info)
+
+
+def test_microvm_cpu_model_only_needs_no_table_files(tmp_path: Path) -> None:
+    vm_info = _identity_vm_info(
+        tmp_path, qemu_identity=QemuIdentityOptions(cpu_model_id="Celesto vCPU")
+    )
+    cmd = _linux_argv(vm_info)
+
+    assert cmd[cmd.index("-cpu") + 1] == "host,model-id=Celesto vCPU"
+    assert "-fw_cfg" not in cmd
+
+
+@pytest.mark.parametrize("value", ["Celesto, vCPU", "Celesto,kvm=off"])
+def test_cpu_model_rejects_commas(value: str) -> None:
+    """QEMU splits -cpu at every comma (no ",," escape), so a comma would become a CPU property."""
+    with pytest.raises(ValueError):
+        QemuIdentityOptions(cpu_model_id=value)
+
+
+def test_cpu_model_fits_the_48_byte_cpuid_brand_string() -> None:
+    """QEMU keeps only 48 bytes of model-id; a longer name would be cut short silently."""
+    assert QemuIdentityOptions(cpu_model_id="x" * 48).cpu_model_id == "x" * 48
+    with pytest.raises(ValueError):
+        QemuIdentityOptions(cpu_model_id="x" * 49)
+    # Firmware strings keep their 64-character limit.
+    assert QemuIdentityOptions(smbios_manufacturer="x" * 64).smbios_manufacturer == "x" * 64
+
+
+def test_q35_identity_uses_native_smbios(tmp_path: Path) -> None:
+    vm_info = _identity_vm_info(tmp_path, qemu_machine="q35")
+    cmd = _linux_argv(vm_info)
+
+    assert cmd[cmd.index("-cpu") + 1] == "host,model-id=Celesto vCPU"
+    smbios = [cmd[i + 1] for i, token in enumerate(cmd) if token == "-smbios"]
+    assert smbios == [
+        "type=0,vendor=Celesto,version=1.0,date=01/01/2026",
+        "type=1,manufacturer=Celesto,product=Celesto Computer,version=1.0,family=Celesto",
+        "type=2,manufacturer=Celesto,product=Celesto Computer,version=1.0",
+        "type=3,manufacturer=Celesto,version=1.0",
+    ]
+    assert "-fw_cfg" not in cmd
+
+
+def test_identity_is_ignored_on_aarch64(tmp_path: Path) -> None:
+    vm_info = _identity_vm_info(tmp_path)
+    cmd = build_qemu_argv(
+        vm_info,
+        qemu_bin=Path("/usr/bin/qemu-system-aarch64"),
+        boot_args=vm_info.config.boot_args,
+        platform_spec=_LINUX_SPEC,
+        host_system="Linux",
+    )
+
+    assert cmd[cmd.index("-cpu") + 1] == "host"
+    assert "-fw_cfg" not in cmd and "-smbios" not in cmd
+
+
+def test_identity_is_ignored_for_windows_guests(tmp_path: Path) -> None:
+    """The identity applies to Linux guests only; Windows keeps the host's names."""
+    vm_info = _windows_vm_info(tmp_path)
+    vm_info = vm_info.model_copy(
+        update={"config": vm_info.config.model_copy(update={"qemu_identity": _CI_IDENTITY})}
+    )
+    cmd = build_qemu_argv(
+        vm_info,
+        qemu_bin=Path("/usr/bin/qemu-system-x86_64"),
+        boot_args="",
+        platform_spec=_fake_windows_spec(),
+        firmware_vars_path=Path("/state/OVMF_VARS.fd"),
+        swtpm_socket=Path("/state/swtpm-sock"),
+        host_system="Linux",
+    )
+
+    assert "model-id" not in cmd[cmd.index("-cpu") + 1]
+    assert "-smbios" not in cmd and "-fw_cfg" not in cmd
+
+
+def test_saved_config_omits_unset_identity(tmp_path: Path) -> None:
+    config = _qemu_vm_info(tmp_path).config
+    assert '"qemu_identity"' not in config.model_dump_json()
+
+    saved = config.model_copy(update={"qemu_identity": _CI_IDENTITY}).model_dump_json()
+    assert VMConfig.model_validate_json(saved).qemu_identity == _CI_IDENTITY
+
+
+@pytest.mark.parametrize("value", ["", "Celesto\x00", "Célesto", "x" * 65])
+def test_identity_rejects_strings_firmware_cannot_hold(value: str) -> None:
+    with pytest.raises(ValueError):
+        QemuIdentityOptions(smbios_manufacturer=value)

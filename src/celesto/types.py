@@ -701,6 +701,52 @@ class QemuNetOptions(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
 
 
+_FIRMWARE_STRING_PATTERN = r"^[\x20-\x7e]{1,64}$"
+_FirmwareString = Annotated[str, Field(pattern=_FIRMWARE_STRING_PATTERN)]
+# QEMU keeps 48 bytes of model-id (the CPUID brand string) and splits -cpu at
+# every comma with no ",," escape, so a comma would become a CPU property.
+_CPU_MODEL_ID_PATTERN = r"^[\x20-\x2b\x2d-\x7e]{1,48}$"
+_CpuModelId = Annotated[str, Field(pattern=_CPU_MODEL_ID_PATTERN)]
+
+
+class QemuIdentityOptions(BaseModel):
+    """The hardware identity an x86_64 QEMU guest reads, instead of the host's.
+
+    Only names change. The vCPU keeps every host CPU feature (``-cpu host``),
+    its CPUID vendor (``GenuineIntel``/``AuthenticAMD``), family, model and
+    stepping, and the KVM paravirtual interfaces, so performance and feature
+    detection are unchanged.
+
+    Attributes:
+        cpu_model_id: The CPU brand string the guest reads (``lscpu`` "Model
+            name", ``/proc/cpuinfo`` "model name"). ``None`` keeps the host's.
+        smbios_manufacturer: The firmware, system, board and chassis vendor in
+            the guest's SMBIOS (``/sys/class/dmi/id/*_vendor``). ``None`` keeps
+            the hypervisor's default tables (``Bochs`` on microvm).
+        smbios_product: The system and board product name. ``None`` leaves it
+            unset.
+        smbios_version: The firmware, system, board and chassis version.
+
+    Applies to Linux x86_64 QEMU guests only; other machines ignore it. The
+    microvm machine builds no SMBIOS tables of its own, so Celesto builds them
+    and hands them to the firmware through fw_cfg; q35 uses QEMU's
+    ``-smbios``. The CPU brand string is 1-48 printable ASCII characters
+    without commas; every other string is 1-64 printable ASCII characters.
+    """
+
+    cpu_model_id: _CpuModelId | None = None
+    smbios_manufacturer: _FirmwareString | None = None
+    smbios_product: _FirmwareString | None = None
+    smbios_version: _FirmwareString = "1.0"
+
+    model_config = {"frozen": True, "extra": "forbid"}
+
+    @property
+    def has_smbios(self) -> bool:
+        """Whether this identity replaces the guest's SMBIOS tables."""
+        return self.smbios_manufacturer is not None
+
+
 class VMConfig(BaseModel):
     """Configuration for creating a microVM.
 
@@ -759,6 +805,10 @@ class VMConfig(BaseModel):
             (default) keeps QEMU's defaults. Saved configs omit the field while
             it is ``None``, like ``qemu_root_disk``. Ignored by non-QEMU
             backends.
+        qemu_identity: Optional CPU brand string and SMBIOS vendor the guest
+            reads instead of the host's. ``None`` (default) keeps them. Saved
+            configs omit the field while it is ``None``, like
+            ``qemu_root_disk``. Ignored by non-QEMU backends.
         disk_mode: Disk lifecycle mode:
             - ``"isolated"`` (default): clone rootfs per VM for sandbox isolation.
             - ``"shared"``: boot directly from ``rootfs_path``.
@@ -806,6 +856,7 @@ class VMConfig(BaseModel):
     qemu_machine: QemuMachine = "auto"
     qemu_root_disk: QemuRootDiskOptions | None = None
     qemu_net: QemuNetOptions | None = None
+    qemu_identity: QemuIdentityOptions | None = None
     disk_mode: Literal["isolated", "shared"] = "isolated"
     disk_size_mib: Annotated[int, Field(ge=1)] | None = None
     grow_filesystem: bool = False
@@ -826,7 +877,7 @@ class VMConfig(BaseModel):
         """Leave unset QEMU tuning out of saved configs.
 
         VMConfig forbids unknown fields, so a config saved with
-        ``qemu_root_disk`` or ``qemu_net`` could not be loaded by a Celesto
+        ``qemu_root_disk``, ``qemu_net`` or ``qemu_identity`` could not be loaded by a Celesto
         release from before that field existed. Each one is written only
         while it is set. Inside ``qemu_root_disk``, ``qcow2_subclusters`` is
         written only while it is on, for the same reason. No return
@@ -843,6 +894,8 @@ class VMConfig(BaseModel):
             data["qemu_root_disk"].pop("qcow2_subclusters", None)
         if self.qemu_net is None:
             data.pop("qemu_net", None)
+        if self.qemu_identity is None:
+            data.pop("qemu_identity", None)
         return data
 
     @property
