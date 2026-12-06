@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
     "attrs>=23.2",
-    "httpx>=0.27,<0.29",
+    "httpx>=0.27,<0.30",
     "python-dateutil>=2.8",
     "typing-extensions>=4.16.0",
     "websockets>=14.0",
