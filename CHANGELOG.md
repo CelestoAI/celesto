@@ -2,9 +2,34 @@
 
 ## Unreleased
 
+### Added
+
+- Prepare a bounded native execution transport for Firecracker computers. Python remains the default while compatibility and hardware validation continue.
+- Add opt-in `VMConfig.qemu_identity` for Linux x86_64 QEMU guests: a CPU brand string (`-cpu host,model-id=...`, keeping every host CPU feature and the CPUID vendor) and an SMBIOS vendor and product the guest reads in `lscpu` and `/sys/class/dmi/id`. The microvm machine builds no SMBIOS tables, so Celesto writes them under `<data_dir>/smbios/` and hands them to SeaBIOS through fw_cfg; q35 uses QEMU's `-smbios`. Saved configs omit the field while it is unset.
+
 ### Changed
 
 - Copy the disk faster in Firecracker `disk` and `full` snapshots. They now use the same copy as `diff` snapshots: a clone on btrfs and XFS, and a copy that skips empty space on other filesystems. The computer stays paused for a shorter time, and snapshots of mostly empty disks use less space.
+- Update the free-trial messages in the Cloud SDK and CLI: a trial that rejects a size now asks for a size the trial covers, and the retained-sandbox limit counts failed sandboxes as well as stopped ones.
+
+### Fixed
+
+- Show RAM and disk sizes in decimal GB in `celesto ci runners list` and the Cloud computer list and detail commands. JSON output keeps the exact allocations.
+
+### Security
+
+- Add opt-in QEMU launch and console controls for prepared Linux pools: per-computer AppArmor policies, an inherited TAP descriptor, cgroup placement before launch, launch deadlines, and bounded console output. Defaults are unchanged; local SDK users see no difference.
+
+## 0.1.15 — 2026-11-25
+
+### Added
+
+- Enable Landlock in the GitHub CI kernel, so CI tools that sandbox themselves, such as `setpriv --landlock-access`, work on Celesto runners. Tools that skipped their sandbox because Landlock was missing will now enforce it. Sandbox kernels are unchanged. Ships in the `kernels-2026.11.24.0` kernel release.
+- Add opt-in QEMU disk and network tuning for local sandboxes, including PCI devices, vhost-net, and smaller allocation units for qcow2 overlays.
+
+### Changed
+
+- Run the end-to-end CI suite in three QEMU jobs and two Firecracker jobs, and reuse Chromium already installed on the CI runner.
 
 ### Removed
 
@@ -14,6 +39,7 @@
 
 - Stop computers created at the same time from sharing a disk. A computer created without a name now gets a unique one with a random ending, such as `sbx-volta-k3x9p2`. Earlier, names came from a short list of scientists, so two computers could get the same name and the same disk.
 - Stop sandbox creates failing with "database is locked" when many start at once on a busy disk. Celesto's saved VM data now uses SQLite write-ahead logging, so reads no longer wait for writes and commits no longer wait on several disk flushes each.
+- Preserve existing files when a download fails or is canceled.
 
 ## 0.1.14 — 2026-11-14
 

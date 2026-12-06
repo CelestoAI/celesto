@@ -15,6 +15,7 @@ Celesto gives an AI agent a disposable computer for running code, using a browse
 
 - [Run locally or in the cloud](local-first.md) — choose where computers run and migrate from cloud-first Python defaults.
 - [Python cloud computers](python-cloud.md) — run commands, connect to browsers and screens, publish HTTP applications, and clean up resources.
+- [TypeScript cloud computers](../ts-cloud/README.md) — create and control Cloud computers from Node.js with `@celestoai/sdk`.
 - [Browser sessions](guides/browser.md) — run Chromium and connect with a browser or Playwright.
 - [Computers with a desktop](guides/computers.md) — run a visible desktop with Chromium, a terminal, files, and a text editor.
 - [Snapshots](guides/snapshots.md) — save and restore supported computer state.
@@ -30,8 +31,10 @@ Celesto gives an AI agent a disposable computer for running code, using a browse
 - [Python SDK design and status](designs/celesto-sdk.md) — review the public `Computer` contract, implemented capabilities, and deferred work.
 - [Local-first provider design](designs/local-first-providers.md) — review provider selection, lifecycle ownership, and implementation verification.
 - [Public-egress release gate](deep-dive/public-egress-release-gate.md) — track the broader backend release target and remaining validation beyond current QEMU-only source support.
+- [Optional QEMU launch controls](deep-dive/qemu-launch-security.md) — review the prepared pool contract, default SDK behavior, and console ownership checks.
 - [October 2026 security scan remediation](deep-dive/security-scan-2026-10.md) — trace the 35 findings to source changes and release requirements.
 - [macOS runtime spike](contributing/macos-spike.md) — see verified behavior and release blockers for the desktop preview.
 - [Native core](contributing/native-core.md) — work on the optional Rust acceleration package.
+- [Native execution validation](contributing/native-exec-validation.md) — review bounded execution evidence, rollback, and remaining Firecracker enablement gates.
 
 Pages link to the implementation and relevant tests when they make a claim about current behavior. Those links are evidence for maintainers, not prerequisites for using Celesto.

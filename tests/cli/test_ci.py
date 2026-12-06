@@ -43,8 +43,19 @@ RUNNERS = {
             "label": "celesto-micro",
             "size": "micro",
             "vcpus": 1,
-            "ram_mb": 2048,
-            "disk_size_mb": 20480,
+            "ram_gb": 2,
+            "ram_mb": 1908,
+            "disk_size_gb": 20,
+            "disk_size_mb": 19074,
+        },
+        {
+            "label": "celesto-large",
+            "size": "large",
+            "vcpus": 4,
+            "ram_gb": 16,
+            "ram_mb": 15259,
+            "disk_size_gb": 60,
+            "disk_size_mb": 57221,
         },
         {"label": "celesto-xl", "size": "xl", "vcpus": 8, "ram_mb": 32768, "disk_size_mb": 102400},
     ]
@@ -131,8 +142,9 @@ def test_runners_list_prints_each_size(backend: Backend, run: Runner) -> None:
     assert result.exit_code == 0, result.output
     lines = result.output.splitlines()
     assert lines[0].split() == ["LABEL", "VCPU", "RAM", "DISK"]
-    assert lines[1].split() == ["celesto-micro", "1", "2", "GiB", "20", "GiB"]
-    assert lines[2].split() == ["celesto-xl", "8", "32", "GiB", "100", "GiB"]
+    assert lines[1].split() == ["celesto-micro", "1", "2", "GB", "20", "GB"]
+    assert lines[2].split() == ["celesto-large", "4", "16", "GB", "60", "GB"]
+    assert lines[3].split() == ["celesto-xl", "8", "34.36", "GB", "107.37", "GB"]
     assert backend.requests == [
         {
             "path": "/v1/integrations/github/actions/runners",

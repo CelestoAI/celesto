@@ -42,7 +42,8 @@ from celesto.host._public_egress import (
 )
 from celesto.runtime.guest_platforms import GuestPlatformSpec
 from celesto.runtime.qemu import QEMU_ROOT_NODE_NAME
-from celesto.types import GuestOS, QemuMachine, VMInfo
+from celesto.runtime.smbios import BIOS_RELEASE_DATE
+from celesto.types import GuestOS, QemuIdentityOptions, QemuMachine, VMInfo
 
 # DNS server announced to the guest by QEMU's SLIRP stack. The default would
 # also work; we set it explicitly so the guest sees the same address whether
@@ -55,8 +56,9 @@ _Q35_AHCI_PORTS = 6
 
 _QEMU_MACHINE_ENV = "CELESTO_QEMU_MACHINE"
 _QEMU_MICROVM_MACHINE = "microvm,accel=kvm,acpi=on,pcie=off,pic=off,pit=off,rtc=on"
-# microvm with its PCIe bus on, for a root disk on virtio-blk-pci. The other
-# microvm devices (NIC, vsock, 9p) stay on virtio-mmio.
+# microvm with its PCIe bus on, for a root disk on virtio-blk-pci or a NIC on
+# virtio-net-pci. The other microvm devices (vsock, 9p, extra drives unless the
+# root disk is on PCI) stay on virtio-mmio.
 _QEMU_MICROVM_PCIE_MACHINE = "microvm,accel=kvm,acpi=on,pcie=on,pic=off,pit=off,rtc=on"
 _QEMU_MACHINE_VALUES: set[QemuMachine] = {"auto", "q35", "microvm"}
 
@@ -127,6 +129,41 @@ def _use_qemu_microvm(
     )
 
 
+def _x86_cpu_arg(base: str, identity: QemuIdentityOptions | None) -> str:
+    """``-cpu`` value: *base* plus the guest's CPU brand string, if one is set.
+
+    ``model-id`` only renames the CPU. ``-cpu host`` keeps every host feature,
+    the CPUID vendor and the KVM paravirtual leaves.
+    """
+    if identity is None or identity.cpu_model_id is None:
+        return base
+    # -cpu is split at every comma with no ",," escape; validation rejects commas.
+    return f"{base},model-id={identity.cpu_model_id}"
+
+
+def _q35_smbios_args(identity: QemuIdentityOptions | None) -> list[str]:
+    """QEMU ``-smbios`` options for a PC machine, which builds its own tables."""
+    if identity is None or not identity.has_smbios:
+        return []
+    vendor = _qemu_value(identity.smbios_manufacturer)
+    version = _qemu_value(identity.smbios_version)
+    product = (
+        f",product={_qemu_value(identity.smbios_product)}"
+        if identity.smbios_product is not None
+        else ""
+    )
+    return [
+        "-smbios",
+        f"type=0,vendor={vendor},version={version},date={BIOS_RELEASE_DATE}",
+        "-smbios",
+        f"type=1,manufacturer={vendor}{product},version={version},family={vendor}",
+        "-smbios",
+        f"type=2,manufacturer={vendor}{product},version={version}",
+        "-smbios",
+        f"type=3,manufacturer={vendor},version={version}",
+    ]
+
+
 def build_qemu_argv(
     vm_info: VMInfo,
     *,
@@ -140,6 +177,8 @@ def build_qemu_argv(
     root_node_name: str = QEMU_ROOT_NODE_NAME,
     host_system: str | None = None,
     allow_egress_relay: bool = True,
+    tap_fd: int | None = None,
+    smbios_files: tuple[Path, Path] | None = None,
 ) -> list[str]:
     """Build the ``qemu-system-*`` argv for *vm_info*.
 
@@ -169,6 +208,11 @@ def build_qemu_argv(
         host_system: Override of ``platform.system()`` for testing. When
             ``None`` (the default), the live host system is used.
         allow_egress_relay: Whether QEMU may start a public browsing relay.
+        tap_fd: Already opened owned TAP, supplied only by the trusted launcher.
+        smbios_files: ``(anchor, tables)`` files from
+            :func:`celesto.runtime.smbios.build_smbios_tables`. Required when
+            the config's ``qemu_identity`` sets an SMBIOS vendor and the VM
+            uses the microvm machine, which builds no SMBIOS tables itself.
 
     Returns:
         The argv list. No side effects — caller is responsible for
@@ -224,6 +268,14 @@ def build_qemu_argv(
 
     qemu_name = qemu_bin.name
     system = host_system if host_system is not None else platform.system()
+    # CPU brand and SMBIOS overrides apply to Linux x86_64 guests only; other
+    # machines and guest systems keep the host's names.
+    identity = (
+        vm_info.config.qemu_identity
+        if qemu_name == "qemu-system-x86_64"
+        and platform_spec.guest_os in {GuestOS.ALPINE, GuestOS.UBUNTU}
+        else None
+    )
     use_qemu_microvm = _use_qemu_microvm(
         vm_info,
         qemu_name=qemu_name,
@@ -245,6 +297,8 @@ def build_qemu_argv(
         if root_disk.aio != "threads":
             drive_arg += f",aio={root_disk.aio}"
     root_disk_on_pci = use_qemu_microvm and root_disk is not None and root_disk.bus == "pci"
+    net_options = vm_info.config.qemu_net
+    nic_on_pci = use_qemu_microvm and net_options is not None and net_options.bus == "pci"
     root_iothread_id = (
         f"{root_node_name}-iothread"
         if use_qemu_microvm and root_disk is not None and root_disk.iothread
@@ -253,8 +307,19 @@ def build_qemu_argv(
     if tap_mode:
         # Attach to the pre-created host TAP. script=no/downscript=no: the host
         # side (link up, IP, routes, NAT) is owned by NetworkManager, not QEMU.
-        netdev_arg = f"tap,id=net0,ifname={vm_info.network.tap_device},script=no,downscript=no"
+        if tap_fd is not None:
+            if type(tap_fd) is not int or tap_fd < 3:
+                raise CelestoError("Invalid QEMU network descriptor.")
+            netdev_arg = f"tap,id=net0,fd={tap_fd}"
+        else:
+            netdev_arg = f"tap,id=net0,ifname={vm_info.network.tap_device},script=no,downscript=no"
+        if net_options is not None and net_options.vhost:
+            # The kernel's vhost-net worker moves packets between the TAP and
+            # the guest rings, so they no longer pass through QEMU's main loop.
+            netdev_arg += ",vhost=on"
     else:
+        if tap_fd is not None:
+            raise CelestoError("A QEMU network descriptor requires TAP networking.")
         hostfwd_rules = []
         if vm_info.network.ssh_host_port is not None:
             hostfwd_rules.append(f"hostfwd=tcp:127.0.0.1:{vm_info.network.ssh_host_port}-:22")
@@ -425,8 +490,28 @@ def build_qemu_argv(
             ]
         )
     elif use_qemu_microvm:
-        machine = _QEMU_MICROVM_PCIE_MACHINE if root_disk_on_pci else _QEMU_MICROVM_MACHINE
-        cmd.extend(["-machine", machine, "-cpu", "host"])
+        machine = (
+            _QEMU_MICROVM_PCIE_MACHINE if root_disk_on_pci or nic_on_pci else _QEMU_MICROVM_MACHINE
+        )
+        cmd.extend(["-machine", machine, "-cpu", _x86_cpu_arg("host", identity)])
+        if identity is not None and identity.has_smbios:
+            # microvm builds no SMBIOS tables (QEMU ignores -smbios there), so
+            # SeaBIOS would publish its "Bochs" fallback. It reads these two
+            # files first, the same ones QEMU's PC machines provide.
+            if smbios_files is None:
+                raise CelestoError(
+                    "The SMBIOS tables for this computer's hardware identity were not prepared.",
+                    {"vm_id": vm_info.vm_id},
+                )
+            anchor_file, tables_file = smbios_files
+            cmd.extend(
+                [
+                    "-fw_cfg",
+                    f"name=etc/smbios/smbios-anchor,file={_qemu_value(anchor_file)}",
+                    "-fw_cfg",
+                    f"name=etc/smbios/smbios-tables,file={_qemu_value(tables_file)}",
+                ]
+            )
         iothread_opt = ""
         if root_iothread_id is not None:
             cmd.extend(["-object", f"iothread,id={root_iothread_id}"])
@@ -448,7 +533,8 @@ def build_qemu_argv(
                 cmd.extend(["-device", f"virtio-blk-device,drive={drive_id}"])
         for fsdev_id, tag in workspace_fsdev_ids:
             cmd.extend(["-device", f"virtio-9p-device,fsdev={fsdev_id},mount_tag={tag}"])
-        cmd.extend(["-device", f"virtio-net-device,netdev=net0,mac={guest_mac}"])
+        nic_device = "virtio-net-pci" if nic_on_pci else "virtio-net-device"
+        cmd.extend(["-device", f"{nic_device},netdev=net0,mac={guest_mac}"])
         if not root_disk_on_pci:
             cmd.extend(["-device", f"virtio-blk-device,drive={root_drive_id}{iothread_opt}"])
     else:
@@ -462,8 +548,9 @@ def build_qemu_argv(
         # Per-OS extras are comma-appended to the base. For _LINUX_SPEC
         # both extra tuples are empty → byte-identical to the legacy form.
         machine_str = ",".join((machine_base, *platform_spec.machine_extra_opts))
-        cpu_str = ",".join((cpu_base, *platform_spec.cpu_extra_flags))
+        cpu_str = _x86_cpu_arg(",".join((cpu_base, *platform_spec.cpu_extra_flags)), identity)
         cmd.extend(["-machine", machine_str, "-cpu", cpu_str])
+        cmd.extend(_q35_smbios_args(identity))
 
         # -global / -object entries from the spec. Linux: both empty.
         for global_arg in platform_spec.extra_globals:

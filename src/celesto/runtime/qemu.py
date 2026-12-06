@@ -303,8 +303,13 @@ class QemuRuntimeAdapter(RuntimeAdapter):
             )
         except BaseException:
             if process is not None:
-                with suppress(Exception):
-                    self._context.kill_process(process.pid)
+                try:
+                    with suppress(Exception):
+                        process.kill()
+                        process.wait(timeout=0.1)
+                finally:
+                    if process.returncode is not None:
+                        self._retire_process(vm_info.vm_id, process.pid, process)
             if control_socket_path.exists():
                 with suppress(Exception):
                     self._context.unlink_socket(control_socket_path)
@@ -315,23 +320,58 @@ class QemuRuntimeAdapter(RuntimeAdapter):
 
     def stop(self, vm_info: VMInfo, *, timeout: float) -> None:
         """Stop a QEMU VM process and any swtpm sidecar it owns."""
-        if vm_info.pid and self._context.is_process_running(vm_info.pid):
+        if vm_info.pid:
+            pid = vm_info.pid
+            # A reaped pending child's PID can already belong to another VM.
+            # Its original Popen remains authoritative until recovery finishes.
+            process = self._context.pending_process_handles.get(vm_info.vm_id)
+            if process is None:
+                process = self._context.process_handles.get(pid)
+            exited = False
+
+            def running() -> bool:
+                nonlocal exited
+                if exited:
+                    return False
+                alive = (
+                    process.poll() is None
+                    if process is not None
+                    else self._context.is_process_running(pid)
+                )
+                if not alive:
+                    exited = True
+                    self._retire_process(vm_info.vm_id, pid, process)
+                return alive
+
             try:
-                os.kill(vm_info.pid, signal.SIGTERM)
-                self._context.wait_for_process(vm_info.pid, timeout)
-            except (OSError, CelestoError):
-                # Best-effort graceful shutdown failed; fall back to hard kill below.
-                ...
-
-        if vm_info.pid and self._context.is_process_running(vm_info.pid):
-            self._context.kill_process(vm_info.pid)
-            self._context.wait_for_process(vm_info.pid, min(timeout, 5.0))
-
-        if vm_info.pid and self._context.is_process_running(vm_info.pid):
-            raise CelestoError(
-                f"QEMU process did not exit for computer '{vm_info.vm_id}'",
-                {"pid": vm_info.pid},
-            )
+                if running():
+                    try:
+                        if process is not None:
+                            process.terminate()
+                            process.wait(timeout=timeout)
+                        else:
+                            os.kill(pid, signal.SIGTERM)
+                            self._context.wait_for_process(pid, timeout)
+                    except (OSError, CelestoError, subprocess.TimeoutExpired):
+                        # Best-effort graceful shutdown; escalate while still alive.
+                        pass
+                if running():
+                    if process is not None:
+                        process.kill()
+                        with suppress(subprocess.TimeoutExpired):
+                            process.wait(timeout=min(timeout, 5.0))
+                    else:
+                        self._context.kill_process(pid)
+                        self._context.wait_for_process(pid, min(timeout, 5.0))
+                if running():
+                    raise CelestoError(
+                        f"QEMU process did not exit for computer '{vm_info.vm_id}'",
+                        {"pid": pid},
+                    )
+            finally:
+                # wait() can reap the child and then raise KeyboardInterrupt.
+                if process is not None and process.returncode is not None:
+                    self._retire_process(vm_info.vm_id, pid, process)
 
         # Tear down the swtpm sidecar after QEMU is gone. We rederive
         # whether one ran from vm_info.config.guest_os so the stop path
@@ -347,6 +387,19 @@ class QemuRuntimeAdapter(RuntimeAdapter):
 
         if vm_info.control_socket_path and vm_info.control_socket_path.exists():
             self._context.unlink_socket(vm_info.control_socket_path)
+
+    def _retire_process(
+        self, vm_id: str, pid: int, process: subprocess.Popen[bytes] | None
+    ) -> None:
+        pending = self._context.pending_launches.get(vm_id)
+        if pending is not None and pending.pid == pid:
+            # Keep socket/log/disk ownership for interrupted cleanup, without
+            # retrying a numeric PID whose child has exited.
+            self._context.pending_launches[vm_id] = pending.model_copy(update={"pid": None})
+        if process is not None and self._context.pending_process_handles.get(vm_id) is process:
+            self._context.pending_process_handles.pop(vm_id)
+        if process is not None and self._context.process_handles.get(pid) is process:
+            self._context.process_handles.pop(pid)
 
     @staticmethod
     def _resolve_platform_spec(vm_info: VMInfo) -> GuestPlatformSpec:
@@ -1679,6 +1732,7 @@ class QemuRuntimeAdapter(RuntimeAdapter):
                 start_paused=True,
                 root_node_name=QEMU_ROOT_NODE_NAME,
                 ssh_host_key=request.ssh_host_key if not disk_only else None,
+                _track_pending_restore=True,
             )
             self._wait_for_runtime(process, control_socket_path, request.boot_timeout)
 
@@ -1707,11 +1761,22 @@ class QemuRuntimeAdapter(RuntimeAdapter):
                 control_socket_path=control_socket_path,
                 status=VMState.RUNNING if request.resume_vm else VMState.PAUSED,
             )
-        except Exception:
+        except BaseException as restore_error:
             if process is not None:
-                with suppress(Exception):
-                    self._context.kill_process(process.pid)
-            if control_socket_path.exists():
+                try:
+                    self.stop(
+                        vm_info.model_copy(
+                            update={
+                                "pid": process.pid,
+                                "status": VMState.PAUSED,
+                                "control_socket_path": control_socket_path,
+                            }
+                        ),
+                        timeout=5.0,
+                    )
+                except BaseException as cleanup_error:
+                    restore_error.add_note(str(cleanup_error) or type(cleanup_error).__name__)
+            elif control_socket_path.exists():
                 with suppress(Exception):
                     self._context.unlink_socket(control_socket_path)
             raise
