@@ -68,6 +68,7 @@ class Backend:
     def __init__(self) -> None:
         self.routes: dict[str, tuple[int, Any]] = {}
         self.requests: list[dict[str, Any]] = []
+        self.methods: list[str] = []
         self.url = ""
 
     def serve(self, path: str, body: Any, status: int = 200) -> None:
@@ -88,6 +89,7 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Backend
                     "authorization": self.headers.get("Authorization"),
                 }
             )
+            stub.methods.append(self.command)
             status, body = stub.routes.get(parts.path, (404, {"detail": "Not Found"}))
             payload = json.dumps(body).encode()
             self.send_response(status)
@@ -95,6 +97,9 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Backend
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+
+        def do_POST(self) -> None:  # noqa: N802 - http.server's handler name
+            self.do_GET()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - http.server's name
             pass
@@ -969,3 +974,228 @@ def test_usage_errors_name_the_ci_command(
     payload = json.loads(capsys.readouterr().out)
     assert payload["command"] == command
     assert payload["error"]["recovery"] == f"Run '{recovery}' for usage."
+
+
+# --- celesto ci shell -------------------------------------------------------
+#
+# Ways it can go wrong, each covered below:
+# - A refusal (not linked, not the sender, not running, no role, no such job)
+#   becomes a traceback or a message with no next step.
+# - The shell opens against a job the backend refused, or sends the wrong request.
+# - The terminal stays in raw mode after the shell ends or the connection drops.
+# - The one-minute token is shown, or the gateway is dialled with a bad URL.
+
+SHELL_PATH = "/v1/integrations/github/actions/jobs/812/shell"
+
+
+def _ticket(**changes: str) -> dict[str, str]:
+    ticket = {
+        "terminal_id": "term_ci812",
+        "gateway_url": "ws://127.0.0.1:9/connect",
+        "token": "gateway-secret-token",
+        "expires_at": "2026-12-06T12:01:00Z",
+    }
+    return ticket | changes
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "code", "words"),
+    [
+        (
+            403,
+            {"detail": {"error_code": "github_account_not_linked", "message": "x"}},
+            "github_account_not_linked",
+            ["Link it in the Celesto dashboard", "celesto ci shell 812"],
+        ),
+        (
+            403,
+            {"detail": {"error_code": "not_job_sender", "message": "x"}},
+            "not_job_sender",
+            ["started this job", "organization admin"],
+        ),
+        (403, {"detail": "Insufficient permissions"}, "shell_permission_denied", ["write access"]),
+        (404, {"detail": "CI job not found"}, "ci_job_not_found", ["celesto ci jobs list"]),
+        (
+            409,
+            {"detail": "A shell is available only while the job runs on its assigned runner"},
+            "ci_job_not_running",
+            ["only while the job runs", "celesto ci jobs show 812"],
+        ),
+        (401, {"detail": "no"}, "unauthorized", ["celesto auth login"]),
+    ],
+)
+def test_shell_refusals_explain_the_next_step(
+    backend: Backend,
+    run: Runner,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    body: Any,
+    code: str,
+    words: list[str],
+) -> None:
+    backend.serve(SHELL_PATH, body, status)
+    capsys.readouterr()
+    exit_code = main(["ci", "shell", "812"])
+    stderr = " ".join(capsys.readouterr().err.replace("│", " ").split())
+    assert exit_code == 1
+    for word in words:
+        assert word in stderr, stderr
+    assert "Traceback" not in stderr
+    assert code  # the code is part of the case table for readers
+    assert backend.methods == ["POST"]
+    assert backend.requests[0]["authorization"] == "Bearer cel_test_key"
+
+
+class _FakeGateway:
+    """A fake websocket gateway: sends one banner, records what the user typed."""
+
+    def __init__(self, *, drop: bool = False) -> None:
+        self.sent: list[Any] = []
+        self.closed = threading.Event()
+        self.banner = [b"runner# "]
+        self.drop = drop
+
+    def __enter__(self) -> _FakeGateway:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.closed.set()
+
+    def send(self, message: Any) -> None:
+        self.sent.append(message)
+
+    def recv(self, timeout: float | None = None) -> bytes:
+        from websockets.exceptions import ConnectionClosedError
+
+        if self.banner:
+            return self.banner.pop(0)
+        if self.drop:
+            raise ConnectionClosedError(None, None)
+        if self.closed.wait(timeout):
+            from websockets.exceptions import ConnectionClosedOK
+
+            raise ConnectionClosedOK(None, None)
+        raise TimeoutError
+
+    def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed.set()
+
+
+def _modes(attrs: list[Any]) -> list[Any]:
+    """Terminal modes without PENDIN, a flag the kernel sets itself after queued input."""
+    import termios
+
+    result = list(attrs)
+    result[3] &= ~getattr(termios, "PENDIN", 0)
+    return result
+
+
+class _TtyInput:
+    def __init__(self, fd: int) -> None:
+        self.buffer = self
+        self._fd = fd
+
+    def fileno(self) -> int:
+        return self._fd
+
+
+def _attach_over_pty(
+    monkeypatch: pytest.MonkeyPatch, gateway: _FakeGateway, typed: bytes
+) -> tuple[list[str], io.BytesIO, list[Any], list[Any]]:
+    """Run the shell on a real pseudo-terminal; return dialled URLs, output, modes before/after."""
+    import pty
+    import select
+    import termios
+
+    master, slave = pty.openpty()
+    before = _modes(termios.tcgetattr(slave))
+    urls: list[str] = []
+    output = io.BytesIO()
+
+    def connect(url: str, **_kwargs: Any) -> _FakeGateway:
+        urls.append(url)
+        return gateway
+
+    monkeypatch.setattr("websockets.sync.client.connect", connect)
+    monkeypatch.setattr("celesto._terminal.sys.stdin", _TtyInput(slave))
+    monkeypatch.setattr("celesto._terminal.sys.stdout", output)
+    during: list[Any] = []
+    real_select = select.select
+
+    def typing_select(readers: Any, writers: Any, errors: Any, timeout: Any) -> Any:
+        # Typing must arrive after raw mode starts: entering raw mode discards queued input.
+        if not during:
+            during.append(_modes(termios.tcgetattr(slave)))
+            os.write(master, typed)
+        return real_select(readers, writers, errors, timeout)
+
+    monkeypatch.setattr("celesto._terminal.select.select", typing_select)
+    try:
+        code = main(["ci", "shell", "812"])
+        after = _modes(termios.tcgetattr(slave))
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert code == 0
+    return urls, output, [before, during[0] if during else None], [after]
+
+
+def test_shell_relays_input_and_output_and_restores_the_terminal(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend.serve(SHELL_PATH, _ticket(), 201)
+    gateway = _FakeGateway()
+    urls, output, (before, during), (after,) = _attach_over_pty(monkeypatch, gateway, b"ls\n\x1d")
+
+    assert backend.methods == ["POST"]
+    assert backend.requests[0]["path"] == SHELL_PATH
+    assert urls == ["ws://127.0.0.1:9/connect?token=gateway-secret-token"]
+    assert b"ls\n" in gateway.sent
+    assert any(isinstance(m, str) and '"resize"' in m for m in gateway.sent)
+    assert output.getvalue() == b"runner# "
+    assert during is not None and during != before, "terminal should be raw during the shell"
+    assert after == before, "terminal modes must be restored"
+    err = capsys.readouterr().err
+    assert "gateway-secret-token" not in err
+    assert "Ctrl+]" in err
+
+
+def test_shell_restores_the_terminal_when_the_gateway_drops(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import pty
+    import termios
+
+    backend.serve(SHELL_PATH, _ticket(), 201)
+    gateway = _FakeGateway(drop=True)
+    master, slave = pty.openpty()
+    before = _modes(termios.tcgetattr(slave))
+    monkeypatch.setattr("websockets.sync.client.connect", lambda url, **_k: gateway)
+    monkeypatch.setattr("celesto._terminal.sys.stdin", _TtyInput(slave))
+    monkeypatch.setattr("celesto._terminal.sys.stdout", io.BytesIO())
+    try:
+        code = main(["ci", "shell", "812"])
+        after = _modes(termios.tcgetattr(slave))
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert code == 1
+    assert after == before
+    assert "attach again" in " ".join(capsys.readouterr().err.replace("│", " ").split())
+
+
+def test_shell_rejects_an_unsafe_gateway_without_dialling_it(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend.serve(SHELL_PATH, _ticket(gateway_url="ws://gateway.example/connect"), 201)
+    dialled: list[str] = []
+    monkeypatch.setattr("websockets.sync.client.connect", lambda url, **_k: dialled.append(url))
+    assert main(["ci", "shell", "812"]) == 1
+    assert dialled == []
+    err = capsys.readouterr().err
+    assert "gateway-secret-token" not in err
+
+
+def test_shell_requires_a_numeric_job_id(capsys: pytest.CaptureFixture[str]) -> None:
+    capsys.readouterr()
+    assert main(["ci", "shell", "abc"]) != 0

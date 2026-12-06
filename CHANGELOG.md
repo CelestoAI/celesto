@@ -4,6 +4,7 @@
 
 ### Added
 
+- Add `celesto ci shell JOB_ID` to open a terminal inside the machine running a GitHub Actions job on Celesto CI. It works only while the job runs, and only for the person who started the job or an organization admin.
 - Prepare a bounded native execution transport for Firecracker computers. Python remains the default while compatibility and hardware validation continue.
 - Add opt-in `VMConfig.qemu_identity` for Linux x86_64 QEMU guests: a CPU brand string (`-cpu host,model-id=...`, keeping every host CPU feature and the CPUID vendor) and an SMBIOS vendor and product the guest reads in `lscpu` and `/sys/class/dmi/id`. The microvm machine builds no SMBIOS tables, so Celesto writes them under `<data_dir>/smbios/` and hands them to SeaBIOS through fw_cfg; q35 uses QEMU's `-smbios`. Saved configs omit the field while it is unset.
 
