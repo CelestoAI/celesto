@@ -63,6 +63,7 @@ from celesto.exceptions import (
 from celesto.host._public_egress_session import PublicEgressSession
 from celesto.host.manager import HostCapability, HostManager
 from celesto.host.network import NetworkManager, check_network_prerequisites, resolve_domains_to_ips
+from celesto.runtime._process import ProcessHandle
 from celesto.runtime._qemu_console import MIN_CONSOLE_LIMIT_BYTES
 from celesto.runtime._qemu_tap import open_qemu_tap
 from celesto.runtime.backends import (
@@ -810,7 +811,7 @@ class CelestoManager:
         self._log_files: dict[str, TextIO] = {}
         # Retain Popen handles so SIGKILL'd children can be reaped via Popen.wait()
         # — without this, killed VMs linger as zombies and _is_process_running stays True.
-        self._process_handles: dict[int, subprocess.Popen[bytes]] = {}
+        self._process_handles: dict[int, ProcessHandle] = {}
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
 
