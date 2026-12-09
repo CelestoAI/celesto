@@ -1,52 +1,75 @@
-"""Keep the relative links in the documentation pointing at real files.
-
-The ``tests/`` tree was reorganised into per-area subdirectories while the
-"Implementation notes" footers kept pointing at the old flat ``tests/test_*.py``
-paths, so every one of those links 404s both on GitHub and on the rendered docs
-site. No CI job inspects markdown links, so the rot went unnoticed.
-
-This is a repository-level check rather than a per-area behaviour test, so it
-lives beside the other repository-level guard in ``tests/test_release_workflows.py``
-instead of inside one of the ``tests/`` subdirectories.
-"""
+"""Check that repository-relative documentation links reach files and headings."""
 
 import re
+from functools import cache
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from markdown_it import MarkdownIt
 
 _REPOSITORY = Path(__file__).resolve().parents[1]
 _DOCS = _REPOSITORY / "docs"
-
-# Inline links and images, e.g. [label](target). The docs use no reference-style
-# links, and inline scanning keeps this fast enough for every test run.
-_LINK = re.compile(r"\[[^\]]*\]\(\s*(<[^>]*>|[^)\s]+)")
-
-# Targets the repository does not own, so they cannot be resolved on disk.
-_EXTERNAL = ("http://", "https://", "mailto:")
+_MARKDOWN = MarkdownIt()
 
 
-def _relative_targets(document: Path) -> list[tuple[int, str]]:
-    """Return the ``(line, target)`` of every repo-relative link in ``document``."""
-    text = document.read_text(encoding="utf-8")
+def _link_targets(document: Path) -> list[tuple[int, str]]:
+    """Return links and the starting lines of their Markdown blocks."""
     targets = []
-    for match in _LINK.finditer(text):
-        target = match.group(1)
-        if target.startswith("<") and target.endswith(">"):
-            target = target[1:-1]
-        if target.lower().startswith(_EXTERNAL):
+    for token in _MARKDOWN.parse(document.read_text(encoding="utf-8")):
+        if token.type != "inline" or token.map is None:
             continue
-        # Strip the "#anchor" and "?query" parts. A pure anchor leaves nothing to check.
-        path = target.split("#", 1)[0].split("?", 1)[0]
-        if path:
-            targets.append((text.count("\n", 0, match.start()) + 1, path))
+        for child in token.children or []:
+            if child.type == "link_open":
+                target = child.attrGet("href")
+            elif child.type == "image":
+                target = child.attrGet("src")
+            else:
+                continue
+            if isinstance(target, str) and target:
+                targets.append((token.map[0] + 1, target))
     return targets
 
 
-def test_documentation_relative_links_resolve() -> None:
-    broken = [
-        f"{document.relative_to(_REPOSITORY).as_posix()}:{line}: {target}"
-        for document in sorted(_DOCS.rglob("*.md"))
-        for line, target in _relative_targets(document)
-        if not (document.parent / target).exists()
-    ]
+@cache
+def _heading_anchors(document: Path) -> set[str]:
+    tokens = _MARKDOWN.parse(document.read_text(encoding="utf-8"))
+    anchors: set[str] = set()
+    for opening, inline in zip(tokens, tokens[1:], strict=False):
+        if opening.type != "heading_open":
+            continue
+        text = "".join(
+            child.content
+            for child in inline.children or []
+            if child.type in {"text", "code_inline", "image"}
+        )
+        slug = re.sub(r"[^\w -]", "", text.lower()).replace(" ", "-")
+        anchor = slug
+        suffix = 0
+        while anchor in anchors:
+            suffix += 1
+            anchor = f"{slug}-{suffix}"
+        anchors.add(anchor)
+    return anchors
 
-    assert not broken, "Documentation links point at missing files:\n" + "\n".join(broken)
+
+def test_documentation_relative_links_resolve() -> None:
+    broken = []
+    documents = sorted([*_DOCS.rglob("*.md"), *_REPOSITORY.glob("*.md")])
+    for document in documents:
+        for line, target in _link_targets(document):
+            parsed = urlsplit(target)
+            if parsed.scheme or parsed.netloc:
+                continue
+            destination = document.parent / unquote(parsed.path) if parsed.path else document
+            location = f"{document.relative_to(_REPOSITORY).as_posix()}:{line}: {target}"
+            if not destination.exists():
+                broken.append(f"{location} (missing path)")
+            elif (
+                parsed.fragment
+                and destination.suffix == ".md"
+                and destination.is_file()
+                and unquote(parsed.fragment) not in _heading_anchors(destination.resolve())
+            ):
+                broken.append(f"{location} (missing heading)")
+
+    assert not broken, "Broken documentation links:\n" + "\n".join(broken)
