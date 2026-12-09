@@ -96,6 +96,36 @@ class _Connection:
             raise _invalid_response()
         return body
 
+    def open_shell(self, job_id: int) -> dict[str, Any]:
+        """POST the job's shell route and return the gateway ticket.
+
+        The backend schema in this checkout has no generated module for this
+        route yet, so the request is built here with the same transport.
+        """
+        headers: dict[str, str] = {}
+        if self._transport._organization:
+            headers["x-current-organization"] = self._transport._organization
+        try:
+            response = self._transport._client.get_httpx_client().request(
+                method="post",
+                url=f"/v1/integrations/github/actions/jobs/{job_id}/shell",
+                headers=headers,
+            )
+        except httpx.TransportError as exc:
+            raise CIError(
+                "cloud_transport_error",
+                f"Could not reach Celesto ({type(exc).__name__}). Check your connection and retry.",
+            ) from None
+        if response.status_code != 201:
+            raise _shell_error(response.status_code, response.content, job_id)
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise _invalid_response()
+        return body
+
 
 def _invalid_response() -> CIError:
     return CIError(
@@ -523,4 +553,75 @@ def run_logs(*, job_id: int, step: int | None, json_output: bool) -> int:
             print(line.get("text", ""))
     for warning in data["warnings"]:
         console_stderr().print(Text(warning, style="yellow"))
+    return 0
+
+
+def _shell_error(status_code: int, content: bytes, job_id: int) -> CIError:
+    """Map the shell route's refusals to a plain message with a next step."""
+    try:
+        body = json.loads(content)
+    except (ValueError, RecursionError):
+        body = None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    code = detail.get("error_code") if isinstance(detail, dict) else None
+    if status_code == 403 and code == "github_account_not_linked":
+        return CIError(
+            code,
+            "Your GitHub account is not linked to Celesto, so Celesto can't tell if you "
+            "started this job. Link it in the Celesto dashboard, then run "
+            f"'celesto ci shell {job_id}' again.",
+        )
+    if status_code == 403 and code == "not_job_sender":
+        return CIError(
+            code,
+            "Only the person who started this job, or an organization admin, "
+            "can open a shell in it.",
+        )
+    if status_code == 403 and code != "api_key_endpoint_not_allowed":
+        return CIError(
+            "shell_permission_denied",
+            "Your role in this organization can't open a shell. Ask an organization admin "
+            "for write access.",
+        )
+    if status_code == 404:
+        return CIError(
+            "ci_job_not_found",
+            f"CI job {job_id} was not found. Run 'celesto ci jobs list' to see your jobs.",
+        )
+    if status_code == 409:
+        return CIError(
+            "ci_job_not_running",
+            f"Job {job_id} is not running. A shell is available only while the job runs; "
+            f"check it with 'celesto ci jobs show {job_id}'.",
+        )
+    return _api_error(status_code, content, job_id=job_id)
+
+
+def run_shell(*, job_id: int) -> int:
+    """Handle ``celesto ci shell``: a terminal inside a running job's runner."""
+    from celesto._terminal import cloud_terminal_connection
+    from celesto.exceptions import CelestoError
+
+    command = "ci.shell"
+    code, ticket = _run(command, False, lambda connection: connection.open_shell(job_id))
+    if ticket is None:
+        return code
+    try:
+        connection = cloud_terminal_connection(
+            terminal_id=ticket.get("terminal_id"),
+            gateway_url=ticket.get("gateway_url"),
+            token=ticket.get("token"),
+            expires_at=ticket.get("expires_at"),
+        )
+        # The token lasts about a minute, so connect straight away.
+        console_stderr().print(
+            Text(
+                f"Opening a shell in the runner for job {job_id}. "
+                "It ends when the job ends. Press Ctrl+] to leave.",
+                style="dim",
+            )
+        )
+        connection.attach()
+    except CelestoError as exc:
+        return _fail(command, CIError("ci_shell_failed", str(exc)), json_output=False)
     return 0

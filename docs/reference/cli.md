@@ -32,6 +32,15 @@ celesto config telemetry on    # Allow usage events again
 
 The Python SDK reads the same saved setting. Set `CELESTO_NO_TELEMETRY=1` or `DO_NOT_TRACK=1` in the CLI or SDK environment to turn telemetry off without using the command. Those environment settings take precedence over `celesto config telemetry on`. CI and pytest runs do not send usage events.
 
+## Work with Celesto CI
+
+| Command | Use it to |
+| --- | --- |
+| `celesto ci jobs list` / `show` | Find a GitHub Actions job that ran on Celesto, or see one job's status. |
+| `celesto ci logs JOB_ID` | Print a job's log, step by step. |
+| `celesto ci shell JOB_ID` | Open a terminal inside the machine running a job, to look around while a step is stuck or failing. It works only while the job runs and ends when the job ends. Only the person who started the job, or an organization admin, can open it. Your GitHub account must be linked to Celesto in the dashboard. Press `Ctrl+]` to leave; the job keeps running. |
+| `celesto ci runners list` | See the machine sizes a workflow can ask for with `runs-on`. |
+
 ## Work with computers
 
 Run these in the order you need them:

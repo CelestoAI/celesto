@@ -381,6 +381,20 @@ def ci_logs(job_id: int, step: int | None, json_output: bool) -> Any:
     return handlers.run_logs(job_id=job_id, step=step, json_output=json_output)
 
 
+@ci.command("shell")
+@click.argument("job_id", type=int)
+def ci_shell(job_id: int) -> Any:
+    """Open a terminal inside a running CI job's machine.
+
+    Works only while the job runs, and only for the person who started it or an
+    organization admin. Press Ctrl+] to leave.
+    """
+    _before_command(json_output=False)
+    from celesto.cli import ci as handlers
+
+    return handlers.run_shell(job_id=job_id)
+
+
 @ci.group("runners", context_settings=CONTEXT_SETTINGS)
 def ci_runners() -> None:
     """Machine sizes a workflow can ask for with runs-on."""
