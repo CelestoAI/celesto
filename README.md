@@ -429,7 +429,7 @@ See the [benchmark guide](scripts/benchmarks/README.md) for flags, output, and m
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) to set up a development environment and submit a change. Coding agents should also read [AGENTS.md](AGENTS.md) for repository-specific commands, CLI conventions, release checks, and writing guidelines before editing the project.
+See [CONTRIBUTING.md](CONTRIBUTING.md) to set up a development environment and submit a change. Coding agents should also read [AGENTS.md](AGENTS.md) for repository guidance.
 
 ## License
 
