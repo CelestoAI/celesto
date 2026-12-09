@@ -43,10 +43,11 @@ RUNNERS = {
             "label": "celesto-micro",
             "size": "micro",
             "vcpus": 1,
+            # Legacy allocations deliberately differ from the explicit decimal sizes.
             "ram_gb": 2,
-            "ram_mb": 1908,
+            "ram_mb": 1792,
             "disk_size_gb": 20,
-            "disk_size_mb": 19074,
+            "disk_size_mb": 18432,
         },
         {
             "label": "celesto-large",

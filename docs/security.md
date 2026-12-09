@@ -44,4 +44,4 @@ The setup script removes the previous unrestricted passwordless grants for netwo
 
 ## Release requirements
 
-Source fixes do not update existing images or installed native extensions. Before releasing these changes, build and smoke-test both guest architectures and the supported images, publish the guest-agent and image assets, then update the image tag, rootfs checksums and the separate guest-agent checksums in the SDK. Verify source-checkout and installed-wheel paths before tagging the package. The repository's [release checklist](../AGENTS.md#release-checklist) governs that sequence.
+Source fixes do not update existing images or installed native extensions. Before releasing these changes, build and smoke-test both guest architectures and the supported images, publish the guest-agent and image assets, then update the image tag, rootfs checksums and the separate guest-agent checksums in the SDK. Verify source-checkout and installed-wheel paths before tagging the package. The repository's [release checklist](../CONTRIBUTING.md#guest-agent-and-published-images) governs that sequence.

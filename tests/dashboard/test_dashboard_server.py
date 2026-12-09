@@ -107,7 +107,7 @@ def test_latest_dashboard_release_asset_accepts_supported_celesto_prefix(
     ]
     monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _FakeResponse(payload))
 
-    # AGENTS.md and the release workflows support both vX and celesto-vX tags.
+    # The release workflows support both vX and celesto-vX tags.
     assert server._latest_dashboard_release_asset(allow_prerelease=True) == (
         "celesto-v0.0.15a0",
         "https://example.invalid/legacy.tar.gz",
