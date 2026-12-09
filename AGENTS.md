@@ -6,13 +6,7 @@ perform system-level tasks, then disappears without affecting the host.
 
 ## Development
 
-### Commands
-
-- Run tests: `pytest`
-- Lint: `uv run ruff check .`
-- Format: `uv run ruff format .`
-
-Tests live in `tests/`.
+See [contributor checks](CONTRIBUTING.md#core-package) for local verification.
 
 ### Testing rules
 
@@ -25,43 +19,13 @@ Tests live in `tests/`.
   could fail, then write the code. Keep an isolated test only when it catches
   a real bug the end-to-end tests would miss.
 
-### Release checklist
-
-For guest-agent or published-image changes:
-
-1. Build and smoke-test the new image release.
-2. Update `IMAGES_RELEASE_TAG` and the rootfs SHA pins in
-   `src/celesto/images/published.py`.
-3. Update `_GUEST_AGENT_RELEASE_SHA256` in
-   `src/celesto/images/builder.py` using the
-   `celesto-guest-agent-linux-<arch>.sha256` release assets. This pin is
-   separate from the rootfs manifest.
-4. Verify both installation paths:
-   - `uv run celesto ...` from a source checkout may build or use the local
-     guest-agent binary.
-   - `celesto ...` installed with `uv tool` downloads the standalone
-     guest-agent release binary.
-5. Run the focused tests.
-6. Only then tag the Celesto package release. Use either `v<version>` or
-   `celesto-v<version>`; both formats publish the Python package and dashboard.
+For guest-agent or image changes, follow the
+[image release checklist](CONTRIBUTING.md#guest-agent-and-published-images).
 
 ### CLI design
 
-- New commands use `celesto <noun> <verb>`, such as `celesto browser start`.
-- The noun identifies a resource, such as a sandbox or browser
-  session. The verb identifies an action, such as `start`, `stop`, or `ssh`.
-- Register each new resource as a top-level subcommand and place its actions
-  beneath it. Do not overload a global verb.
-- Do not add new top-level aliases without discussion. The existing aliases
-  are:
-  - `celesto prune`, which delegates to `celesto image prune`.
-  - `celesto images`, which delegates to `celesto image list` and mirrors
-    `docker images` for familiarity.
-- `celesto completion <shell>` is an intentional top-level meta-command. It
-  acts on the CLI itself, so the noun-verb rule does not apply.
-- `celesto ci` is the approved top-level group for Celesto CI. Its nouns sit
-  beneath it (`celesto ci jobs list`, `celesto ci runners list`);
-  `celesto ci logs <job-id>` mirrors `celesto sandbox logs`.
+Choose command names that identify the resource and then the action, as in
+`celesto browser start`. Discuss proposed top-level aliases with maintainers.
 
 ## Writing
 

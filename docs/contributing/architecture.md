@@ -19,16 +19,19 @@ Celesto turns a requested sandbox into a guest image, a runtime process, and a s
 ## A normal sandbox lifecycle
 
 1. The CLI or Python API creates a `VMConfig`.
-2. `CelestoManager` materializes an isolated disk and records sandbox state.
-3. The selected runtime starts the guest.
-4. `Celesto` waits for the selected control channel, then performs commands or file operations. A macOS desktop instead becomes ready when its loopback display is available; SSH may follow later.
-5. Stop or delete releases runtime resources; delete also removes managed state unless the configuration says otherwise.
+1. `CelestoManager` materializes an isolated disk and records sandbox state.
+1. The selected runtime starts the guest.
+1. `Celesto` waits for the selected control channel, then performs commands or file operations. A macOS desktop instead becomes ready when its loopback display is available; SSH may follow later.
+1. Stop or delete releases runtime resources; delete also removes managed state unless the configuration says otherwise.
 
 This flow is implemented primarily by [`Celesto`](../../src/celesto/facade.py) and [`CelestoManager`](../../src/celesto/vm.py), and exercised by [`tests/vm/test_facade.py`](../../tests/vm/test_facade.py), [`tests/vm/test_vm.py`](../../tests/vm/test_vm.py), and [`tests/api/test_async_lifecycle.py`](../../tests/api/test_async_lifecycle.py).
 
 ## Backend and control-channel selection
 
-`auto` selects Apple Virtualization.framework (`vz`) for a macOS guest on Apple Silicon. Linux guests still prefer QEMU on macOS and Firecracker on Linux. Automatic control-channel selection uses supported vsock when available and SSH otherwise; Windows guests use SSH in automatic mode. An explicit vsock request for Windows or macOS is rejected instead of falling back to SSH. These are current implementation details, so update this document with [`runtime/backends.py`](../../src/celesto/runtime/backends.py) and [`comm/select.py`](../../src/celesto/comm/select.py) whenever selection rules change.
+See [runtime selection](../../src/celesto/runtime/backends.py) and
+[its tests](../../tests/runtime/test_backends.py) for backend defaults and
+fallbacks. [Control-channel selection](../../src/celesto/comm/select.py)
+applies the guest and runtime capabilities to SSH and vsock selection.
 
 ## How to change behavior safely
 
