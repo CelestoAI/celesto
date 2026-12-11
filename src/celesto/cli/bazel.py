@@ -592,10 +592,13 @@ def ensure_proxy(port: int, budget: _Budget) -> tuple[str, int]:
                     return secret, health[0]
                 _stop_proxy(port, secret, health[0], seconds=max(budget.remaining() - 1, 0.5))
             _spawn_proxy(port)
-            while budget.remaining() > 0.1:
+            while True:
                 time.sleep(0.1)
+                left = budget.remaining()
+                if left < 0.1:
+                    break
                 try:
-                    pid = proxy_pid(port, secret, timeout=min(1.0, budget.remaining()))
+                    pid = proxy_pid(port, secret, timeout=min(1.0, left))
                 except BazelError as exc:
                     if exc.code != "proxy_not_answering":
                         raise
