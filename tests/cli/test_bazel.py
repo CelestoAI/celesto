@@ -1181,6 +1181,35 @@ def test_setup_write_keeps_the_file_when_the_write_fails(
     assert [path.name for path in tmp_path.iterdir()] == ["user.bazelrc"]
 
 
+def test_setup_write_reports_a_symlink_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "user.bazelrc").symlink_to(tmp_path / "user.bazelrc")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
+
+    assert main(["bazel", "setup", "--repo", "o/r", "--write", "--json"]) == 1
+
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "write_failed"
+
+
+def test_setup_write_reports_a_symlink_loop_on_older_python(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before Python 3.13, Path.resolve() raised RuntimeError for a loop."""
+
+    def loop(self: Path, strict: bool = False) -> Path:
+        raise RuntimeError(f"Symlink loop from {self}")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
+    monkeypatch.setattr(Path, "resolve", loop)
+
+    assert main(["bazel", "setup", "--repo", "o/r", "--write", "--json"]) == 1
+
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "write_failed"
+
+
 def test_setup_write_follows_a_symlinked_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

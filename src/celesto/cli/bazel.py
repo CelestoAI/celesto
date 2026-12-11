@@ -42,6 +42,7 @@ endpoints take untyped form bodies, so these calls use ``httpx`` directly.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import html
 import json
@@ -943,7 +944,10 @@ def bazelrc_lines(repository: str, *, base: str, helper: str) -> list[str]:
 
 
 def _write_block(path: Path, lines: list[str]) -> None:
-    path = path.resolve()  # write through a symbolic link rather than replace it
+    try:
+        path = path.resolve()  # write through a symbolic link rather than replace it
+    except RuntimeError:  # a symbolic link loop, before Python 3.13
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path)) from None
     block = "\n".join([BLOCK_BEGIN, *lines, BLOCK_END]) + "\n"
     try:
         existing = path.read_text(encoding="utf-8")
