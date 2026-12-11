@@ -490,6 +490,21 @@ def test_stop_needs_the_secret(proxy: Running) -> None:
     assert not proxy.thread.is_alive()
 
 
+def test_starting_does_not_look_up_the_host_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A slow reverse DNS lookup must not stop the proxy from answering."""
+
+    def hang(*args: Any) -> str:
+        raise AssertionError("looked up the host name")
+
+    monkeypatch.setattr(socket, "getfqdn", hang)
+    server = bazel_proxy.ProxyServer(0, SECRET)
+    try:
+        assert server.server_name == "127.0.0.1"
+    finally:
+        server.server_close()
+        server.pieces.shutdown(wait=False)
+
+
 def test_the_proxy_exits_when_idle(fake: FakeCelesto) -> None:
     server = bazel_proxy.ProxyServer(0, SECRET, idle_seconds=0.3)
     thread = threading.Thread(target=server.run, daemon=True)

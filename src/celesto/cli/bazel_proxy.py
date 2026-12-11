@@ -55,6 +55,7 @@ import os
 import re
 import secrets
 import signal
+import socketserver
 import stat
 import sys
 import tempfile
@@ -498,6 +499,14 @@ class ProxyServer(ThreadingHTTPServer):
             self.server_close()
             self.pieces.shutdown(wait=False)
             raise
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind looks up the host's full name (socket.getfqdn),
+        # a reverse DNS lookup that can hang for minutes, as on macOS CI runners.
+        # The name is only used in CGI variables, so skip the lookup.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.port
 
     @property
     def port(self) -> int:
