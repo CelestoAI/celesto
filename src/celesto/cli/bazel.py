@@ -417,7 +417,12 @@ def _proxy_health(port: int, secret: str, *, timeout: float = 1.0) -> tuple[int,
             timeout=timeout,
         )
     except httpx.TimeoutException:
-        raise _port_taken(port) from None  # something there that does not answer
+        raise BazelError(
+            "proxy_not_answering",
+            f"The Celesto Bazel cache proxy on 127.0.0.1:{port} did not answer in time. "
+            f"Check it with 'celesto bazel status --port {port}', or restart it with "
+            f"'celesto bazel stop --port {port}'.",
+        ) from None
     except httpx.HTTPError:
         return None  # nothing listening, or a proxy that is stopping
     try:
@@ -437,6 +442,16 @@ def _proxy_health(port: int, secret: str, *, timeout: float = 1.0) -> tuple[int,
         pid if isinstance(pid, int) and not isinstance(pid, bool) else 0,
         login if isinstance(login, str) else "",
     )
+
+
+def _patient_health(port: int, secret: str, budget: _Budget) -> tuple[int, str] | None:
+    """``_proxy_health``, waiting within ``budget`` for a proxy too busy to answer at once."""
+    while True:
+        try:
+            return _proxy_health(port, secret, timeout=max(min(1.0, budget.remaining()), 0.1))
+        except BazelError as exc:
+            if exc.code != "proxy_not_answering" or budget.remaining() <= 0.2:
+                raise
 
 
 def _stop_proxy(port: int, secret: str, pid: int, *, seconds: float) -> None:
@@ -536,12 +551,12 @@ def ensure_proxy(port: int, budget: _Budget) -> tuple[str, int]:
         raise _proxy_dir_error(exc) from None
     assert secret is not None
     mine = login_fingerprint(secret)
-    health = _proxy_health(port, secret)
+    health = _patient_health(port, secret, budget)
     if health is not None and hmac.compare_digest(health[1], mine):
         return secret, health[0]
     try:
         with _start_lock(port, budget):
-            health = _proxy_health(port, secret)
+            health = _patient_health(port, secret, budget)
             if health is not None:
                 if hmac.compare_digest(health[1], mine):
                     return secret, health[0]
@@ -549,7 +564,12 @@ def ensure_proxy(port: int, budget: _Budget) -> tuple[str, int]:
             _spawn_proxy(port)
             while budget.remaining() > 0.1:
                 time.sleep(0.1)
-                pid = proxy_pid(port, secret, timeout=min(1.0, budget.remaining()))
+                try:
+                    pid = proxy_pid(port, secret, timeout=min(1.0, budget.remaining()))
+                except BazelError as exc:
+                    if exc.code != "proxy_not_answering":
+                        raise
+                    continue  # still starting up
                 if pid is not None:
                     return secret, pid
     except OSError as exc:

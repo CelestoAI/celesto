@@ -473,8 +473,11 @@ class ProxyServer(ThreadingHTTPServer):
     request_queue_size = 256
 
     def __init__(self, port: int, secret: str, *, idle_seconds: float = IDLE_SECONDS) -> None:
-        super().__init__(("127.0.0.1", port), _Handler)
+        from celesto.cli import bazel  # the health check uses it; load it before listening
+
+        super().__init__(("127.0.0.1", port), _Handler, bind_and_activate=False)
         self.secret = secret
+        self.login_fingerprint = bazel.login_fingerprint
         self.client = CacheClient()
         self.pieces = ThreadPoolExecutor(max_workers=PIECES_IN_FLIGHT, thread_name_prefix="piece")
         self.piece_slots = threading.BoundedSemaphore(PIECES_IN_FLIGHT)
@@ -483,6 +486,14 @@ class ProxyServer(ThreadingHTTPServer):
         self._active = 0
         self._last = time.monotonic()
         self._stopping = threading.Event()
+        # Listen only once ready: the helper waits a short time for an answer.
+        try:
+            self.server_bind()
+            self.server_activate()
+        except BaseException:
+            self.server_close()
+            self.pieces.shutdown(wait=False)
+            raise
 
     @property
     def port(self) -> int:
@@ -557,13 +568,11 @@ class _Handler(BaseHTTPRequestHandler):
         if parts.path == HEALTH_PATH:
             # Not activity: a status check must not keep an idle proxy alive.
             nonce = parse_qs(parts.query).get("nonce", [""])[0][:128]
-            from celesto.cli import bazel
-
             body = json.dumps(
                 {
                     "proof": proof(self.server.secret, nonce),
                     "pid": os.getpid(),
-                    "login": bazel.login_fingerprint(self.server.secret),
+                    "login": self.server.login_fingerprint(self.server.secret),
                 }
             ).encode()
             self.send_response(200)

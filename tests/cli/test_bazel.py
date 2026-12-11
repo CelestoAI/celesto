@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -433,6 +433,49 @@ def test_helper_never_sends_the_secret_to_another_program_on_the_port() -> None:
     assert "Another program is using 127.0.0.1:" in err
     assert "celesto bazel setup --port PORT --write" in err
     assert seen and all(value == "" for value in seen)
+
+
+def test_helper_waits_for_a_proxy_slow_to_answer(port: int) -> None:
+    """A proxy still starting, or busy, is not another program on the port."""
+    from celesto.cli import bazel_proxy
+
+    secret = bazel_proxy.load_secret(create=True) or ""
+    assert secret
+    answered: list[float] = []
+
+    class Slow(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not answered:
+                time.sleep(1.5)  # longer than one health check waits
+            answered.append(time.monotonic())
+            nonce = parse_qs(urlsplit(self.path).query)["nonce"][0]
+            body = json.dumps(
+                {
+                    "proof": bazel_proxy.proof(secret, nonce),
+                    "pid": 4242,
+                    "login": bazel.login_fingerprint(secret),
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        code, out, err = _helper(_proxy_uri(server.server_address[1]))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert (code, err) == (0, "")
+    assert json.loads(out)["headers"] == {"Authorization": [f"Bearer {secret}"]}
+    assert len(answered) >= 2
 
 
 def test_helper_never_fails_the_build_when_the_proxy_cannot_start(
