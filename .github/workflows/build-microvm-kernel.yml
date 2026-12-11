@@ -57,7 +57,7 @@ jobs:
         exclude:
           - arch: arm64
             profile: github-ci
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'celesto-large' }}
     timeout-minutes: 60
     env:
       ARCH: ${{ matrix.arch }}
@@ -73,8 +73,7 @@ jobs:
       - name: Install build dependencies
         run: |
           # bc, flex, bison, libelf-dev, libssl-dev are required by the
-          # Linux kernel build. ubuntu-latest already has most of them but
-          # libelf-dev + a couple others aren't preinstalled.
+          # Linux kernel build.
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
               bc bison flex libelf-dev libssl-dev xz-utils python3

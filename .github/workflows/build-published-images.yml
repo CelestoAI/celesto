@@ -60,7 +60,7 @@ jobs:
       matrix:
         arch: [amd64, arm64]
         os: [ubuntu]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'celesto-large' }}
     timeout-minutes: 15
 
     steps:
@@ -114,7 +114,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'celesto-large' }}
     timeout-minutes: 10
 
     steps:
@@ -253,7 +253,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'celesto-large' }}
     timeout-minutes: 45
 
     steps:
@@ -472,7 +472,7 @@ jobs:
         # firecracker a raw-ext4 Ubuntu for `create --os ubuntu`.
         preset: [ubuntu]
         os: [ubuntu]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'celesto-large' }}
     timeout-minutes: 20
 
     steps:

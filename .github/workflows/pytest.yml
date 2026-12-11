@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [celesto-standard]
         python-version: ["3.13", "3.14"]
         # One macOS leg rather than the full cross-product: macOS runners are
         # slower to schedule, and a single job is enough to catch an assertion
@@ -27,7 +27,7 @@ jobs:
         # classifiers and CONTRIBUTING.md documents it as a dev platform, but
         # the suite had never run on it.
         include:
-          # `label` is undefined on the ubuntu legs, so it renders empty and their
+          # `label` is undefined on the Linux legs, so it renders empty and their
           # existing check names are untouched -- required status checks and the
           # merge queue gate on those names.
           - os: macos-latest
@@ -111,7 +111,7 @@ jobs:
         run: cargo test -p celesto-guest-agent
 
   package-smoke:
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     env:
       UV_CACHE_DIR: /tmp/uv-cache
 
