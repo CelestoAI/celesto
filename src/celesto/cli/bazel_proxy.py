@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import faulthandler
 import hashlib
 import hmac
 import json
@@ -53,6 +54,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import stat
 import sys
 import tempfile
@@ -763,6 +765,10 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr
     )
+    if hasattr(faulthandler, "register") and hasattr(signal, "SIGUSR1"):
+        # 'kill -USR1 <pid>' writes every thread's stack to serve.log.
+        faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
+    log.info("starting on port %d (pid %d)", args.port, os.getpid())
     return serve(args.port, idle_seconds=args.idle_timeout)
 
 

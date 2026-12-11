@@ -21,6 +21,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -325,7 +326,27 @@ def port() -> Iterator[int]:
     """A free port; any proxy started on it is stopped afterwards."""
     chosen = _free_port()
     yield chosen
-    bazel.run_stop(port=chosen, json_output=True)
+    if bazel.run_stop(port=chosen, json_output=True) != 0:
+        _dump_and_kill(chosen)
+
+
+def _dump_and_kill(port: int) -> None:
+    """For a proxy that would not stop: print its stacks and log, then kill it."""
+    found = subprocess.run(
+        ["pgrep", "-f", f"celesto.cli.bazel_proxy --port {port} "],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    pids = [int(pid) for pid in found]
+    for pid in pids:
+        os.kill(pid, signal.SIGUSR1)
+    time.sleep(1)
+    log = bazel_proxy.BAZEL_DIR / "serve.log"
+    print(f"proxy pids {pids}; {log}:")
+    print(log.read_text(errors="replace") if log.exists() else "(no log)")
+    for pid in pids:
+        os.kill(pid, signal.SIGKILL)
 
 
 def _proxy_uri(port: int) -> str:
