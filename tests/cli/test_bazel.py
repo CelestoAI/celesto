@@ -659,9 +659,10 @@ def test_helper_answers_bazels_protocol(stub: StubCelesto, clock: Clock) -> None
 def test_helper_trades_a_new_token_on_every_ask(stub: StubCelesto, clock: Clock) -> None:
     """The helper never hands back a token it gave out before.
 
-    Bazel caches each answer until ``expires`` and asks again only after a
-    401 ``invalid_token`` (see ``test_real_bazel_asks_again_after_a_rejected_token``),
-    so an earlier token on a second ask would be one the gateway refused.
+    Bazel caches each answer until ``expires`` and asks again once that time
+    passes, or earlier after a 401 ``invalid_token`` (see
+    ``test_real_bazel_asks_again_after_a_rejected_token``). An earlier token on
+    an early ask would be one the gateway refused.
     """
     _login(stub)
     first = json.loads(_helper()[1])["headers"]["Authorization"][0]
@@ -1248,15 +1249,24 @@ class StubGateway:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
+@pytest.fixture
+def gateway() -> Iterator[StubGateway]:
+    server = StubGateway()
+    yield server
+    server.server.shutdown()
+    server.server.server_close()
+
+
 @pytest.mark.skipif(
     not os.environ.get("CELESTO_TEST_REAL_BAZEL") or os.name == "nt",
     reason="runs a real Bazel build; set CELESTO_TEST_REAL_BAZEL=1 with bazel on PATH",
 )
-def test_real_bazel_asks_again_after_a_rejected_token(stub: StubCelesto, tmp_path: Path) -> None:
+def test_real_bazel_asks_again_after_a_rejected_token(
+    stub: StubCelesto, gateway: StubGateway, tmp_path: Path
+) -> None:
     """Bazel runs the helper again after the cache's 401 and retries with the new token."""
     bazel_binary = shutil.which("bazel")
     assert bazel_binary, "bazel is not on PATH"
-    gateway = StubGateway()
     home = tmp_path / "home"
     (home / ".celesto" / "bazel").mkdir(parents=True)
     issued = stub.issue()
@@ -1273,10 +1283,12 @@ def test_real_bazel_asks_again_after_a_rejected_token(stub: StubCelesto, tmp_pat
         )
     )
     original_user_token = stub.user_token
+    issued_cache_tokens: list[str] = []
 
     def reject_the_first_token(authorization: str, body: str) -> tuple[int, dict[str, Any]]:
         status, payload = original_user_token(authorization, body)
-        if len(stub.trades) == 1:
+        issued_cache_tokens.append(payload["token"])
+        if len(issued_cache_tokens) == 1:
             gateway.rejected.add(payload["token"])
         return status, payload
 
@@ -1301,6 +1313,8 @@ def test_real_bazel_asks_again_after_a_rejected_token(stub: StubCelesto, tmp_pat
         completed = subprocess.run(
             [
                 bazel_binary,
+                # The developer's own rc files could turn remote reads off.
+                "--ignore_all_rc_files",
                 f"--output_base={output_base}",
                 "build",
                 "//:hello",
@@ -1317,18 +1331,18 @@ def test_real_bazel_asks_again_after_a_rejected_token(stub: StubCelesto, tmp_pat
         )
     finally:
         subprocess.run(
-            [bazel_binary, f"--output_base={output_base}", "shutdown"],
+            [bazel_binary, "--ignore_all_rc_files", f"--output_base={output_base}", "shutdown"],
             cwd=workspace,
             capture_output=True,
             timeout=120,
             check=False,
         )
-        gateway.server.shutdown()
 
     assert completed.returncode == 0, completed.stderr[-2000:]
-    assert len(stub.trades) == 2
-    tokens = [token for _method, _path, token in gateway.requests]
-    first, second = (json.dumps(token) for token in tokens[:2])
-    assert tokens[0] in gateway.rejected, first
-    assert tokens[1] not in gateway.rejected, second
-    assert all(path.startswith("/CelestoAI/celesto/ac/") for _m, path, _t in gateway.requests)
+    assert len(issued_cache_tokens) == 2
+    first, second = gateway.requests[:2]
+    # The same lookup, first with the token the cache refused, then with the new one.
+    assert first[0] == second[0] == "GET"
+    assert first[1] == second[1]
+    assert first[1].startswith("/CelestoAI/celesto/ac/")
+    assert (first[2], second[2]) == tuple(issued_cache_tokens)

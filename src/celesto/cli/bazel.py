@@ -533,8 +533,8 @@ def _read_login() -> dict[str, Any]:
 def _refresh(client: httpx.Client, login: dict[str, Any], budget: _Budget) -> dict[str, Any]:
     """Rotate the refresh token and save the new pair before anything else.
 
-    If the response is lost, the stored refresh token is tried again next
-    time on purpose. Celesto may not have rotated it, and then the retry
+    If the response is lost, the stored refresh token is sent again on the
+    next refresh attempt, on purpose. Celesto may not have rotated it, and then the retry
     works. If Celesto did rotate it, the retry is refused, Celesto revokes
     the grant whose new tokens never arrived, and the helper asks for
     'celesto bazel login'. That is the same outcome for the user as refusing
