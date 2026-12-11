@@ -289,6 +289,15 @@ def bazel() -> None:
     """Read your organization's Celesto Bazel cache from this machine."""
 
 
+def _port_option(func: Any) -> Any:
+    return click.option(
+        "--port",
+        type=click.IntRange(1024, 65535),
+        default=None,
+        help="Port of the local cache proxy. Defaults to one fixed for your user.",
+    )(func)
+
+
 @bazel.command("setup")
 @click.option(
     "--repo",
@@ -308,23 +317,82 @@ def bazel() -> None:
     metavar="PATH",
     help="With --write, the file to save the lines to.",
 )
+@_port_option
+@click.option(
+    "--print-tools-bazel",
+    is_flag=True,
+    help="Print a tools/bazel script that starts the proxy before each build.",
+)
 @json_option
-def bazel_setup(repository: str | None, write: bool, file: str | None, json_output: bool) -> Any:
+def bazel_setup(
+    repository: str | None,
+    write: bool,
+    file: str | None,
+    port: int | None,
+    print_tools_bazel: bool,
+    json_output: bool,
+) -> Any:
     """Print, or save, the .bazelrc lines that use the cache."""
     _before_command(json_output=json_output)
     if file is not None and not write:
         raise click.UsageError("--file needs --write.")
     from celesto.cli import bazel as handlers
 
+    if print_tools_bazel:
+        click.echo(handlers.TOOLS_BAZEL, nl=False)
+        return 0
     return handlers.run_setup(
-        repository=repository, write=write, file=file, json_output=json_output
+        repository=repository, write=write, file=file, port=port, json_output=json_output
     )
+
+
+@bazel.command("serve")
+@_port_option
+def bazel_serve(port: int | None) -> Any:
+    """Run the local cache proxy in the foreground."""
+    _before_command(json_output=False)
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_serve(port=port or handlers.default_port())
+
+
+@bazel.command("start")
+@_port_option
+@json_option
+def bazel_start(port: int | None, json_output: bool) -> Any:
+    """Start the local cache proxy in the background."""
+    _before_command(json_output=json_output)
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_start(port=port or handlers.default_port(), json_output=json_output)
+
+
+@bazel.command("stop")
+@_port_option
+@json_option
+def bazel_stop(port: int | None, json_output: bool) -> Any:
+    """Stop the local cache proxy."""
+    _before_command(json_output=json_output)
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_stop(port=port or handlers.default_port(), json_output=json_output)
+
+
+@bazel.command("status")
+@_port_option
+@json_option
+def bazel_status(port: int | None, json_output: bool) -> Any:
+    """Show whether the local cache proxy is running."""
+    _before_command(json_output=json_output)
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_status(port=port or handlers.default_port(), json_output=json_output)
 
 
 @bazel.command("credential-helper")
 @click.argument("action")
 def bazel_credential_helper(action: str) -> Any:
-    """Give Bazel a cache token (Bazel runs this; see 'celesto bazel setup')."""
+    """Answer Bazel's credential requests (Bazel runs this)."""
     from celesto.cli import bazel as handlers
 
     return handlers.run_credential_helper(action)

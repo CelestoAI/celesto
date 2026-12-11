@@ -101,16 +101,59 @@ See [Run locally or in the cloud](../local-first.md) for setup, examples, and cu
 
 ## Read the Celesto Bazel cache from your laptop
 
-Builds on your laptop can reuse what Celesto CI already built. Bazel only reads the cache; it never gets your API key:
+Builds on your laptop can reuse what Celesto CI already built. Log in, then set up the workspace once:
 
 ```bash
 celesto auth login
 celesto bazel setup --write
 ```
 
-`setup --write` saves four lines to `user.bazelrc` in your Bazel workspace: the cache URL for the repository named by your git remote, the credential helper and a longer timeout for it, and `--noremote_upload_local_results`. Run `celesto bazel setup` without `--write` to print the lines instead. If your `.bazelrc` does not already read `user.bazelrc`, add `try-import %workspace%/user.bazelrc` to it.
+Build as usual. Bazel reads the cache through a small proxy that `celesto` runs on your laptop at `127.0.0.1`. Bazel only reads the cache, and it never sees your API key.
 
-Bazel then runs `celesto-bazel-credential-helper`, which is installed with `celesto`. It uses the API key from `celesto auth login` (or `CELESTO_API_KEY`) to get a read-only cache token for each repository, and gives Bazel only that token. The key needs the dashboard's default permissions or `ci:read`; a key limited to computers is refused. Each token lasts an hour at most, and Bazel asks for a new one when the cache stops accepting it.
+`setup --write` saves six lines to `user.bazelrc` in your Bazel workspace:
+
+- the proxy's address for the repository named by your git remote, such as `--remote_cache=http://127.0.0.1:20501/CelestoAI/celesto`
+- the credential helper, `celesto-bazel-credential-helper`, which is installed with `celesto`, and a longer timeout for it
+- `--remote_upload_local_results=false`, because laptops only read the cache
+- `--remote_local_fallback`, so Bazel builds locally whenever the cache cannot help
+- `--remote_download_toplevel`, so Bazel downloads only the outputs you asked for
+
+Run `celesto bazel setup` without `--write` to print the lines instead. If your `.bazelrc` does not already read `user.bazelrc`, add `try-import %workspace%/user.bazelrc` to it.
+
+### How the proxy works
+
+When Bazel starts a build, it runs the credential helper. The helper starts the proxy if it is not running, and gives Bazel a random secret that only you can read (`~/.celesto/bazel/secret`). The proxy answers only requests that carry that secret.
+
+For each object Bazel asks for, the proxy uses the API key from `celesto auth login` (or `CELESTO_API_KEY`) to get a short-lived, read-only cache token, asks Celesto where the object is, and streams it from storage. Large objects are downloaded in parallel pieces. The key needs the dashboard's default permissions or `ci:read`; a key limited to computers is refused.
+
+The cache never stops a build. When you are not logged in, Celesto cannot be reached, or an object is missing, Bazel builds that step on your laptop.
+
+Bazel prints this warning on every build, because the proxy listens on plain HTTP:
+
+```text
+WARNING: Credentials are transmitted in plaintext to http://127.0.0.1:20501/...
+```
+
+The connection never leaves your laptop, and the secret it carries only reads the cache through your own login.
+
+### Manage the proxy
+
+| Command | What it does |
+| --- | --- |
+| `celesto bazel status` | Show whether the proxy is running, its port and its log file. |
+| `celesto bazel start` | Start the proxy now, in the background. Bazel's credential helper does this for you. |
+| `celesto bazel stop` | Stop the proxy. The next build starts it again. |
+| `celesto bazel serve` | Run the proxy in this terminal, logging to it, until you press Ctrl+C. |
+
+The proxy stops after 30 minutes without requests and writes its log to `~/.celesto/bazel/serve.log`. It listens on a port fixed for your user account. If another program has that port, choose another with `celesto bazel setup --port PORT --write`, and pass the same `--port` to the other commands.
+
+To start the proxy before Bazel itself starts, add a `tools/bazel` wrapper to the workspace. Bazel runs this wrapper in place of itself:
+
+```bash
+mkdir -p tools
+celesto bazel setup --print-tools-bazel > tools/bazel
+chmod +x tools/bazel
+```
 
 ## Shell completion
 

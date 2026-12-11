@@ -4,7 +4,7 @@
 
 ### Added
 
-- Add `celesto bazel setup` to read your organization's Celesto Bazel cache from a laptop. It saves the `.bazelrc` lines for the repository's cache and a credential helper, `celesto-bazel-credential-helper`, that trades the API key from `celesto auth login` for a short-lived, read-only cache token. Bazel never sees the API key.
+- Add `celesto bazel setup` to read your organization's Celesto Bazel cache from a laptop. Bazel reads the cache through a local proxy at `127.0.0.1` that streams objects from storage with a short-lived, read-only cache token from your `celesto auth login`. Bazel never sees the API key, and a build never fails because of the cache. `celesto bazel status`, `start`, `stop` and `serve` manage the proxy, which stops after 30 minutes without requests.
 - Prepare a bounded native execution transport for Firecracker computers. Python remains the default while compatibility and hardware validation continue.
 - Add opt-in `VMConfig.qemu_identity` for Linux x86_64 QEMU guests: a CPU brand string (`-cpu host,model-id=...`, keeping every host CPU feature and the CPUID vendor) and an SMBIOS vendor and product the guest reads in `lscpu` and `/sys/class/dmi/id`. The microvm machine builds no SMBIOS tables, so Celesto writes them under `<data_dir>/smbios/` and hands them to SeaBIOS through fw_cfg; q35 uses QEMU's `-smbios`. Saved configs omit the field while it is unset.
 

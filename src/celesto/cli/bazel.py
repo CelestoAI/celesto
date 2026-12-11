@@ -17,32 +17,31 @@
 There is one login: the API key that ``celesto auth login`` saves (or
 ``CELESTO_API_KEY``), found the same way as by the CLI's other cloud calls.
 
-``credential-helper`` implements Bazel's credential helper protocol. For each
-repository it trades the API key at ``POST /v1/ci-cache/bazel/user-token`` for
-a read-only cache token that lasts an hour at most, and gives Bazel only that
-token, never the key. Bazel cannot pass arguments to a helper, so the package
-also installs the executable ``celesto-bazel-credential-helper``, which
-``setup`` puts in ``.bazelrc``.
+Bazel reads the cache through a proxy on this machine,
+``http://127.0.0.1:<port>/<owner>/<repo>`` (``bazel_proxy``), which trades
+the API key for a read-only cache token per repository and reads hits
+straight from storage. Bazel never sees the API key or a cache token.
 
-The helper keeps no cache tokens of its own; Bazel caches them. Bazel keeps a
-helper's answer per cache base URI until the answer's ``expires`` time. When
-the gateway answers 401 ``Bearer error="invalid_token"``, Bazel clears that
-cache and runs the helper again (``HttpCacheClient.refreshCredentials``). So a
-token the gateway stops accepting (a signing-key rotation, the organization's
-cache turned off and on) is replaced on the next request, never kept until
-it expires. The cost is one trade per Bazel server about once an hour, far
-under the per-member limit (30 a minute).
-
-The generated cloud client predates the user-token route, so the call uses
-``httpx`` directly.
+``credential-helper`` implements Bazel's credential helper protocol for that
+proxy: it makes sure the proxy is running (starting it if not) and answers
+with the per-user secret the proxy requires, so other users of a shared
+machine cannot read through it. Bazel fails the whole build when a helper
+fails, so every problem is a warning on stderr and an answer with no
+headers; the proxy then refuses Bazel, and Bazel builds without the cache.
+Bazel cannot pass arguments to a helper, so the package also installs the
+executable ``celesto-bazel-credential-helper``, which ``setup`` puts in
+``.bazelrc``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -50,7 +49,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
@@ -62,16 +62,16 @@ from celesto.cli._credentials import read_credentials
 from celesto.cli.output import emit_error, emit_json, render_error
 
 DEFAULT_BASE_URL = "https://api.celesto.ai"
-DEFAULT_CACHE_URL = "https://bazel.celesto.ai"
-# Points the helper and ``setup`` at another cache, such as a staging gateway.
-CACHE_URL_ENV = "CELESTO_BAZEL_CACHE_URL"
+PROXY_HOST = "127.0.0.1"
 HELPER_EXECUTABLE = "celesto-bazel-credential-helper"
 
-# Tell Bazel to ask again this long before the cache token really expires.
-BAZEL_EXPIRY_SKEW = 60.0
-# Everything one helper run does over the network. Bazel kills a helper after
-# --credential_helper_timeout (10 s by default), so finish well before that.
+# Bazel asks the helper again after this, which restarts a proxy that went idle.
+HELPER_ANSWER_SECONDS = 600
+# Everything one helper run does, starting the proxy included. Bazel kills a
+# helper after --credential_helper_timeout (10 s by default).
 HELPER_BUDGET = 7.0
+# How long the proxy waits for requests before it exits.
+PROXY_IDLE_SECONDS = 30 * 60
 # What ``setup`` sets --credential_helper_timeout to, for slow starts.
 HELPER_TIMEOUT_FLAG = "30s"
 
@@ -182,20 +182,6 @@ def _valid_segment(value: str) -> bool:
     return bool(_NAME.fullmatch(value)) and value not in {".", ".."}
 
 
-def repository_from_cache_uri(uri: str) -> str:
-    """Return ``owner/repo`` from a cache URI such as ``https://bazel.celesto.ai/o/r/cas/<sha>``."""
-    segments = [segment for segment in urlsplit(uri).path.split("/") if segment]
-    repository = valid_repository("/".join(segments[:2])) if len(segments) >= 2 else None
-    if repository is None:
-        raise BazelError(
-            "invalid_cache_uri",
-            "Bazel asked for credentials for a URL without a repository. "
-            "Set --remote_cache to https://bazel.celesto.ai/<owner>/<repo>; "
-            "'celesto bazel setup' prints the right lines.",
-        )
-    return repository
-
-
 _SCP_REMOTE = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[^:/\s]+):(?P<path>[^\s]+)$")
 _GITHUB_HOSTS = {"github.com", "www.github.com", "ssh.github.com"}
 
@@ -236,25 +222,6 @@ def _check_base_url(base_url: str) -> str:
     if not parsed.hostname or (parsed.scheme != "https" and not local_http):
         raise invalid
     return base_url
-
-
-def cache_url() -> str:
-    """The cache's base URL: ``$CELESTO_BAZEL_CACHE_URL`` or ``https://bazel.celesto.ai``."""
-    value = os.environ.get(CACHE_URL_ENV, "").strip() or DEFAULT_CACHE_URL
-    invalid = BazelError(
-        "invalid_configuration",
-        f"{CACHE_URL_ENV} must be an HTTPS URL with no path, such as {DEFAULT_CACHE_URL}. "
-        "Unset it to use the default.",
-    )
-    try:
-        base = _check_base_url(value)
-    except BazelError:
-        raise invalid from None
-    # The repository is the first two path segments, so the cache must be served at the root.
-    parts = urlsplit(base)
-    if parts.path or parts.query or parts.fragment:
-        raise invalid
-    return base
 
 
 # --- the API key ---------------------------------------------------------------
@@ -385,12 +352,172 @@ def _rfc3339(timestamp: float) -> str:
     return datetime.fromtimestamp(int(timestamp), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _origin(url: str) -> tuple[str, str, int | None]:
-    """Scheme, host and port of ``url``; raises ValueError for a URL that does not parse."""
-    parts = urlsplit(url)
-    scheme = parts.scheme.lower()
-    default = {"https": 443, "http": 80}.get(scheme)
-    return scheme, (parts.hostname or "").lower(), parts.port or default
+# --- the local proxy -------------------------------------------------------------
+
+
+def default_port() -> int:
+    """This user's proxy port: fixed per user, so ``.bazelrc`` can name it."""
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return 20000 + uid % 10000
+
+
+def _proxy_dir_error(exc: OSError) -> BazelError:
+    from celesto.cli import bazel_proxy
+
+    return BazelError(
+        "proxy_folder_error",
+        f"Could not use {bazel_proxy.BAZEL_DIR} ({exc.strerror or exc}). Make it a folder "
+        f"you own, for example with 'rm -rf {bazel_proxy.BAZEL_DIR}', then build again.",
+    )
+
+
+def _port_taken(port: int) -> BazelError:
+    return BazelError(
+        "port_in_use",
+        f"Another program is using 127.0.0.1:{port}, so the Celesto Bazel cache proxy cannot "
+        "run there. Pick a free port with 'celesto bazel setup --port PORT --write'.",
+    )
+
+
+def proxy_pid(port: int, secret: str, *, timeout: float = 1.0) -> int | None:
+    """The pid of this user's proxy on ``port``, or None if nothing listens there.
+
+    Raises ``port_in_use`` when something else answers: it never learns the
+    secret, because the proxy proves it holds the secret instead of being sent it.
+    """
+    from celesto.cli import bazel_proxy
+
+    nonce = secrets.token_hex(16)
+    try:
+        response = httpx.get(
+            f"http://{PROXY_HOST}:{port}{bazel_proxy.HEALTH_PATH}",
+            params={"nonce": nonce},
+            timeout=timeout,
+        )
+    except httpx.TimeoutException:
+        raise _port_taken(port) from None  # something there that does not answer
+    except httpx.HTTPError:
+        return None  # nothing listening, or a proxy that is stopping
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if (
+        response.status_code != 200
+        or not isinstance(body, dict)
+        or not isinstance(body.get("proof"), str)
+        or not hmac.compare_digest(body["proof"], bazel_proxy.proof(secret, nonce))
+    ):
+        raise _port_taken(port)
+    pid = body.get("pid")
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) else 0
+
+
+@contextmanager
+def _start_lock(port: int, budget: _Budget) -> Iterator[None]:
+    """Only one process starts the proxy for ``port`` at a time.
+
+    POSIX only; elsewhere the port's bind decides which start wins.
+    """
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    from celesto.cli import bazel_proxy
+
+    with open(bazel_proxy.BAZEL_DIR / f"start-{port}.lock", "a") as handle:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if budget.remaining() <= 0.05:
+                    raise _helper_timeout() from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _spawn_proxy(port: int) -> None:
+    from celesto.cli import bazel_proxy
+
+    log_path = bazel_proxy.BAZEL_DIR / "serve.log"
+    with contextlib.suppress(OSError):
+        if log_path.stat().st_size > 5 * 1024 * 1024:
+            log_path.unlink()
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    else:
+        kwargs["start_new_session"] = True
+    with open(log_path, "ab") as log_file:
+        # Never hand the child Bazel's pipes: Bazel reads the helper's stdout to its end.
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "celesto.cli.bazel_proxy",
+                "--port",
+                str(port),
+                "--idle-timeout",
+                str(PROXY_IDLE_SECONDS),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=log_file,
+            close_fds=True,
+            **kwargs,
+        )
+
+
+def ensure_proxy(port: int, budget: _Budget) -> tuple[str, int]:
+    """Start this user's proxy on ``port`` if it is not running. Returns ``(secret, pid)``."""
+    from celesto.cli import bazel_proxy
+
+    try:
+        secret = bazel_proxy.load_secret(create=True)
+    except OSError as exc:
+        raise _proxy_dir_error(exc) from None
+    assert secret is not None
+    pid = proxy_pid(port, secret)
+    if pid is not None:
+        return secret, pid
+    try:
+        with _start_lock(port, budget):
+            pid = proxy_pid(port, secret)
+            if pid is not None:
+                return secret, pid
+            _spawn_proxy(port)
+            while budget.remaining() > 0.1:
+                time.sleep(0.1)
+                pid = proxy_pid(port, secret, timeout=min(1.0, budget.remaining()))
+                if pid is not None:
+                    return secret, pid
+    except OSError as exc:
+        raise _proxy_dir_error(exc) from None
+    raise BazelError(
+        "proxy_not_started",
+        f"The Celesto Bazel cache proxy did not start on 127.0.0.1:{port}. "
+        f"See {bazel_proxy.BAZEL_DIR / 'serve.log'}, or run 'celesto bazel serve --port {port}' "
+        "to see the error.",
+    )
+
+
+def _proxy_port(uri: str) -> int | None:
+    """The port of a request for the local proxy, or None for any other URL."""
+    try:
+        parts = urlsplit(uri)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "http" or parts.hostname not in (PROXY_HOST, "localhost"):
+        return None
+    return port
 
 
 def run_credential_helper(
@@ -402,14 +529,25 @@ def run_credential_helper(
 ) -> int:
     """Answer one Bazel credential helper request.
 
-    Writes exactly one JSON object to stdout on success. Never prompts; every
-    failure goes to stderr with exit status 1 (2 for a request Bazel never makes).
+    Writes exactly one JSON object to stdout. Bazel fails the build when a
+    helper fails, so for every request Bazel makes this exits 0: a problem is
+    a warning on stderr and an answer with no headers, and Bazel then builds
+    without the cache. Exit 1 and 2 are for requests Bazel never makes.
     """
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
     budget = _Budget(HELPER_BUDGET)
     prefix = "celesto bazel credential-helper: "
+
+    def answer(headers: dict[str, list[str]]) -> int:
+        body: dict[str, Any] = {"headers": headers}
+        if headers:
+            body["expires"] = _rfc3339(_now() + HELPER_ANSWER_SECONDS)
+        stdout.write(json.dumps(body) + "\n")
+        stdout.flush()
+        return 0
+
     if action != "get":
         print(
             f"{prefix}Unsupported command '{action}'. Bazel runs this helper with 'get'.",
@@ -417,50 +555,36 @@ def run_credential_helper(
         )
         return 2
     try:
-        try:
-            request = json.loads(stdin.read())
-        except ValueError:
-            request = None
-        uri = request.get("uri") if isinstance(request, dict) else None
-        if not isinstance(uri, str) or not uri:
-            raise BazelError(
-                "invalid_request",
-                "Expected a JSON request such as "
-                '{"uri": "https://bazel.celesto.ai/<owner>/<repo>"} '
-                "on standard input. Bazel sends this; run the helper through Bazel.",
-            )
-        base = cache_url()
-        try:
-            requested = _origin(uri)
-        except ValueError:
-            raise BazelError(
-                "invalid_request",
-                "Bazel asked for credentials for a URL that is not valid. "
-                "Check --remote_cache; 'celesto bazel setup' prints the right lines.",
-            ) from None
-        if requested != _origin(base):
-            # A helper configured without a scope is asked about every host.
-            # Never send a cache token there; let Bazel go on without one.
-            print(
-                f"{prefix}Not sending a Celesto token to {requested[1] or 'that URL'}. "
-                f"Scope the helper with --credential_helper={_origin(base)[1]}=...",
-                file=stderr,
-            )
-            stdout.write(json.dumps({"headers": {}}) + "\n")
-            stdout.flush()
-            return 0
-        issued = cache_token(repository_from_cache_uri(uri), budget)
-    except BazelError as exc:
-        print(f"{prefix}{exc}", file=stderr)
+        request = json.loads(stdin.read())
+    except ValueError:
+        request = None
+    uri = request.get("uri") if isinstance(request, dict) else None
+    if not isinstance(uri, str) or not uri:
+        print(
+            f"{prefix}Expected a JSON request such as "
+            '{"uri": "http://127.0.0.1:<port>/<owner>/<repo>"} on standard input. '
+            "Bazel sends this; run the helper through Bazel.",
+            file=stderr,
+        )
         return 1
-    expires = max(_now(), issued["expires_at"] - BAZEL_EXPIRY_SKEW)
-    response = {
-        "headers": {"Authorization": [f"Bearer {issued['token']}"]},
-        "expires": _rfc3339(expires),
-    }
-    stdout.write(json.dumps(response) + "\n")
-    stdout.flush()
-    return 0
+    port = _proxy_port(uri)
+    if port is None:
+        # A helper configured without a scope is asked about every host.
+        # Never send the secret there; let Bazel go on without it.
+        host = urlsplit(uri).hostname if "://" in uri else None
+        print(
+            f"{prefix}Not sending the Celesto cache secret to {host or 'that URL'}. "
+            f"Scope the helper with --credential_helper={PROXY_HOST}=...; "
+            "'celesto bazel setup' prints the right lines.",
+            file=stderr,
+        )
+        return answer({})
+    try:
+        secret, _pid = ensure_proxy(port, budget)
+    except BazelError as exc:
+        print(f"{prefix}{exc} Building without the Celesto cache.", file=stderr)
+        return answer({})
+    return answer({"Authorization": [f"Bearer {secret}"]})
 
 
 def credential_helper_main(argv: list[str] | None = None) -> int:
@@ -485,6 +609,116 @@ def _fail(command: str, error: BazelError, *, json_output: bool) -> int:
         return emit_error(command, error.code, str(error))
     render_error(str(error))
     return 1
+
+
+def run_serve(*, port: int) -> int:
+    """Handle ``celesto bazel serve``: the proxy in the foreground, logging to stderr."""
+    import logging
+
+    from celesto.cli import bazel_proxy
+
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr
+    )
+    try:
+        secret = bazel_proxy.load_secret(create=True)
+        assert secret is not None
+        if proxy_pid(port, secret) is not None:
+            print(
+                f"The Celesto Bazel cache proxy is already running on 127.0.0.1:{port}. "
+                f"Stop it with 'celesto bazel stop --port {port}' first.",
+                file=sys.stderr,
+            )
+            return 1
+    except OSError as exc:
+        render_error(str(_proxy_dir_error(exc)))
+        return 1
+    except BazelError as exc:
+        render_error(str(exc))
+        return 1
+    return bazel_proxy.serve(port, idle_seconds=PROXY_IDLE_SECONDS)
+
+
+def run_start(*, port: int, json_output: bool) -> int:
+    """Handle ``celesto bazel start``."""
+    command = "bazel.start"
+    try:
+        _secret, pid = ensure_proxy(port, _Budget(15.0))
+    except BazelError as exc:
+        return _fail(command, exc, json_output=json_output)
+    if json_output:
+        emit_json(command, 0, data={"running": True, "port": port, "pid": pid})
+    else:
+        print(f"The Celesto Bazel cache proxy is running on http://127.0.0.1:{port} (pid {pid}).")
+    return 0
+
+
+def run_stop(*, port: int, json_output: bool) -> int:
+    """Handle ``celesto bazel stop``."""
+    from celesto.cli import bazel_proxy
+
+    command = "bazel.stop"
+    try:
+        secret = bazel_proxy.load_secret(create=False)
+        pid = proxy_pid(port, secret) if secret else None
+        if secret and pid is not None:
+            with contextlib.suppress(httpx.HTTPError):
+                httpx.post(
+                    f"http://{PROXY_HOST}:{port}{bazel_proxy.STOP_PATH}",
+                    headers={"Authorization": f"Bearer {secret}"},
+                    timeout=5,
+                )
+            deadline = time.monotonic() + 5
+            while proxy_pid(port, secret) is not None:
+                if time.monotonic() > deadline:
+                    raise BazelError(
+                        "proxy_still_running",
+                        f"The Celesto Bazel cache proxy (pid {pid}) did not stop. "
+                        f"Stop it with 'kill {pid}'.",
+                    )
+                time.sleep(0.1)
+    except OSError as exc:
+        return _fail(command, _proxy_dir_error(exc), json_output=json_output)
+    except BazelError as exc:
+        return _fail(command, exc, json_output=json_output)
+    stopped = pid is not None
+    if json_output:
+        emit_json(command, 0, data={"stopped": stopped, "port": port})
+    elif stopped:
+        print(f"Stopped the Celesto Bazel cache proxy on 127.0.0.1:{port}.")
+    else:
+        print(f"The Celesto Bazel cache proxy was not running on 127.0.0.1:{port}.")
+    return 0
+
+
+def run_status(*, port: int, json_output: bool) -> int:
+    """Handle ``celesto bazel status``."""
+    from celesto.cli import bazel_proxy
+
+    command = "bazel.status"
+    try:
+        secret = bazel_proxy.load_secret(create=False)
+        pid = proxy_pid(port, secret) if secret else None
+    except OSError as exc:
+        return _fail(command, _proxy_dir_error(exc), json_output=json_output)
+    except BazelError as exc:
+        return _fail(command, exc, json_output=json_output)
+    log_path = str(bazel_proxy.BAZEL_DIR / "serve.log")
+    if json_output:
+        emit_json(
+            command,
+            0,
+            data={"running": pid is not None, "port": port, "pid": pid, "log": log_path},
+        )
+    elif pid is not None:
+        print(f"The Celesto Bazel cache proxy is running on http://127.0.0.1:{port} (pid {pid}).")
+        print(f"Log: {log_path}")
+    else:
+        print(
+            f"The Celesto Bazel cache proxy is not running on 127.0.0.1:{port}. Bazel starts it "
+            "when it builds, or run 'celesto bazel start'."
+        )
+    return 0
 
 
 _WORKSPACE_FILES = ("MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE", "REPO.bazel")
@@ -542,14 +776,25 @@ def _rc_word(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def bazelrc_lines(repository: str, *, base: str, helper: str) -> list[str]:
-    host = urlsplit(base).hostname or ""
+def bazelrc_lines(repository: str, *, port: int, helper: str) -> list[str]:
     return [
-        f"build {_rc_word(f'--remote_cache={base}/{repository}')}",
-        f"build {_rc_word(f'--credential_helper={host}={helper}')}",
+        f"build --remote_cache=http://{PROXY_HOST}:{port}/{repository}",
+        f"build {_rc_word(f'--credential_helper={PROXY_HOST}={helper}')}",
         f"build --credential_helper_timeout={HELPER_TIMEOUT_FLAG}",
-        "build --noremote_upload_local_results",
+        "build --remote_upload_local_results=false",
+        "build --remote_local_fallback",
+        "build --remote_download_toplevel",
     ]
+
+
+TOOLS_BAZEL = """#!/usr/bin/env bash
+# Starts the Celesto Bazel cache proxy before Bazel runs, when celesto is
+# installed. Bazel's credential helper starts it anyway; this saves that wait.
+if command -v celesto >/dev/null 2>&1; then
+  celesto bazel start >/dev/null 2>&1 || true
+fi
+exec "${BAZEL_REAL:?run this through Bazel}" "$@"
+"""
 
 
 def _write_block(path: Path, lines: list[str]) -> None:
@@ -592,12 +837,19 @@ def _replace_text(path: Path, text: str) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def run_setup(*, repository: str | None, write: bool, file: str | None, json_output: bool) -> int:
+def run_setup(
+    *,
+    repository: str | None,
+    write: bool,
+    file: str | None,
+    port: int | None,
+    json_output: bool,
+) -> int:
     """Handle ``celesto bazel setup``."""
     command = "bazel.setup"
     cwd = Path.cwd()
+    port = port or default_port()
     try:
-        base = cache_url()
         if repository is not None:
             chosen = valid_repository(repository)
             if chosen is None:
@@ -617,7 +869,7 @@ def run_setup(*, repository: str | None, write: bool, file: str | None, json_out
         return _fail(command, exc, json_output=json_output)
 
     helper = helper_path()
-    lines = bazelrc_lines(chosen, base=base, helper=helper)
+    lines = bazelrc_lines(chosen, port=port, helper=helper)
     notes: list[str] = []
     if helper == HELPER_EXECUTABLE:
         notes.append(
@@ -628,12 +880,6 @@ def run_setup(*, repository: str | None, write: bool, file: str | None, json_out
         api_login()
     except BazelError as exc:
         notes.append(str(exc))
-    if os.environ.get(CACHE_URL_ENV, "").strip():
-        notes.append(
-            f"{CACHE_URL_ENV} is set, so these lines use {base}. The helper reads it too: "
-            f"keep {CACHE_URL_ENV}={base} set whenever you build, or the helper sends no "
-            "token to this cache."
-        )
 
     target: Path | None = None
     if write:
