@@ -21,10 +21,12 @@ import hashlib
 import io
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -72,6 +74,10 @@ class StubCelesto:
         self.revoked_tokens: list[str] = []
         self.trades: list[tuple[str, str]] = []
         self.refused_repositories: set[str] = set()
+        self.rejected_cache_tokens: set[str] = set()  # what the gateway now answers 401 to
+        self.server_clock_offset = 0.0  # Celesto's clock minus the laptop's
+        self.token_delay = 0.0
+        self.trade_delay = 0.0
         self.counter = 0
         stub = self
 
@@ -120,6 +126,7 @@ class StubCelesto:
                 self.wfile.write(data)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
         self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -171,6 +178,7 @@ class StubCelesto:
         }
 
     def token(self, form: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        time.sleep(self.token_delay)
         with self.lock:
             self.token_forms.append(form)
             if form.get("grant_type") == "authorization_code":
@@ -214,6 +222,7 @@ class StubCelesto:
             self.revoked_login = True
 
     def user_token(self, authorization: str, body: str) -> tuple[int, dict[str, Any]]:
+        time.sleep(self.trade_delay)
         with self.lock:
             token = authorization.removeprefix("Bearer ")
             expires = self.access.get(token)
@@ -223,7 +232,8 @@ class StubCelesto:
             self.trades.append((token, repository))
             if repository.lower() in self.refused_repositories:
                 return 403, {"detail": "refused"}
-            expires_at = datetime.fromtimestamp(self.clock() + 3600, UTC)
+            server_now = self.clock() + self.server_clock_offset
+            expires_at = datetime.fromtimestamp(server_now + 3600, UTC)
             return 200, {
                 "token": self._next("cache-"),
                 "level": "read",
@@ -386,6 +396,65 @@ def test_login_times_out_without_a_redirect(
     assert "Open this URL to sign in" in captured.err
 
 
+def test_login_is_not_blocked_by_an_idle_browser_connection(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
+) -> None:
+    """Browsers open speculative connections to localhost and send nothing on them."""
+    idle: list[socket.socket] = []
+
+    def open_url(url: str) -> bool:
+        port = urlsplit(parse_qs(urlsplit(url).query)["redirect_uri"][0]).port
+        assert port is not None
+        idle.append(socket.create_connection(("127.0.0.1", port)))
+
+        def visit() -> None:
+            time.sleep(0.2)
+            httpx.get(url, follow_redirects=True, timeout=10)
+
+        threading.Thread(target=visit, daemon=True).start()
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", open_url)
+    codes: list[int] = []
+    login = threading.Thread(
+        target=lambda: codes.append(
+            bazel.run_login(base_url=stub.base_url, open_browser=True, timeout=3, json_output=True)
+        ),
+        daemon=True,
+    )
+    try:
+        login.start()
+        login.join(timeout=20)
+        assert not login.is_alive(), "login hung on an idle connection"
+        assert codes == [0]
+    finally:
+        for connection in idle:
+            connection.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links need privileges on Windows")
+@pytest.mark.parametrize("command", [["bazel", "logout", "--json"], ["bazel", "login", "--json"]])
+def test_login_and_logout_report_a_broken_store(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _bazel_store.BAZEL_DIR.parent.mkdir(parents=True)
+    _bazel_store.BAZEL_DIR.symlink_to(elsewhere)
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+
+    assert main(command) == 1
+
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "credentials_store_error"
+    assert "celesto bazel login" in error["message"]
+    assert opened == []
+
+
 def test_login_refuses_remote_plaintext_http(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["bazel", "login", "--base-url", "http://example.com", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_configuration"
@@ -397,7 +466,6 @@ def test_logout_revokes_the_refresh_token_and_deletes_local_files(
     _login(stub)
     refresh = _bazel_store.read_json(_bazel_store.login_path())["refresh_token"]  # type: ignore[index]
     assert _helper()[0] == 0
-    assert _bazel_store.tokens_path().exists()
 
     assert main(["bazel", "logout", "--json"]) == 0
 
@@ -405,7 +473,6 @@ def test_logout_revokes_the_refresh_token_and_deletes_local_files(
     assert data["removed"] is True and data["revoked"] is True
     assert stub.revoked_tokens == [refresh]
     assert not _bazel_store.login_path().exists()
-    assert not _bazel_store.tokens_path().exists()
 
     assert main(["bazel", "logout", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["data"]["message"] == "Already logged out."
@@ -466,36 +533,47 @@ def test_helper_answers_bazels_protocol(stub: StubCelesto, clock: Clock) -> None
         "expires": datetime.fromtimestamp(clock() + 3600 - 60, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     assert stub.trades[0][1] == "CelestoAI/celesto"
-    assert _mode(_bazel_store.tokens_path()) == 0o600
 
 
-def test_helper_reuses_a_cache_token_per_repository(stub: StubCelesto, clock: Clock) -> None:
+def test_helper_replaces_a_token_the_gateway_rejected(stub: StubCelesto, clock: Clock) -> None:
+    """Bazel asks again after the gateway's 401; the answer must be a new token.
+
+    Bazel caches each answer until its ``expires`` and asks the helper again
+    only after a 401 ``invalid_token``, so a second ask must never get back a
+    token the gateway already refused.
+    """
     _login(stub)
+    first = json.loads(_helper()[1])["headers"]["Authorization"][0]
+    stub.rejected_cache_tokens.add(first.removeprefix("Bearer "))
 
-    first = json.loads(_helper()[1])
-    clock.now += 600
-    again = json.loads(_helper(f"https://bazel.celesto.ai/celestoai/CELESTO/ac/{SHA}")[1])
-    other = json.loads(_helper(f"https://bazel.celesto.ai/CelestoAI/other/ac/{SHA}")[1])
+    clock.now += 60
+    code, out, _err = _helper()
 
-    assert again == first
-    assert other["headers"] != first["headers"]
-    assert [repository for _token, repository in stub.trades] == [
-        "CelestoAI/celesto",
-        "CelestoAI/other",
-    ]
-
-
-def test_helper_trades_again_shortly_before_the_cache_token_expires(
-    stub: StubCelesto, clock: Clock
-) -> None:
-    _login(stub)
-    first = json.loads(_helper()[1])
-
-    clock.now += 3600 - 299
-    second = json.loads(_helper()[1])
-
-    assert second["headers"] != first["headers"]
+    assert code == 0
+    second = json.loads(out)["headers"]["Authorization"][0]
+    assert second.removeprefix("Bearer ") not in stub.rejected_cache_tokens
     assert len(stub.trades) == 2
+    # The access token was still good: no refresh was spent.
+    assert stub.token_forms == []
+
+
+def test_helper_trades_for_the_repository_in_the_uri(stub: StubCelesto) -> None:
+    _login(stub)
+
+    assert _helper(f"https://bazel.celesto.ai/CelestoAI/other/ac/{SHA}")[0] == 0
+
+    assert [repository for _token, repository in stub.trades] == ["CelestoAI/other"]
+
+
+def test_helper_measures_expiry_on_the_laptop_clock(stub: StubCelesto, clock: Clock) -> None:
+    """A laptop clock that runs an hour fast must not shorten the token's life."""
+    _login(stub)
+    stub.server_clock_offset = -3500.0
+
+    response = json.loads(_helper()[1])
+
+    expected = datetime.fromtimestamp(clock() + 3600 - 60, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert response["expires"] == expected
 
 
 def test_helper_refreshes_an_expired_access_token_and_rotates_it(
@@ -545,7 +623,55 @@ def test_concurrent_helpers_use_a_refresh_token_only_once(stub: StubCelesto, clo
     assert results == [0] * 6
     assert stub.revoked_login is False
     assert len(stub.token_forms) == 1
-    assert len(stub.trades) == 1
+    assert len(stub.trades) == 6
+
+
+def test_helper_starts_no_refresh_without_time_to_finish_it(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto, clock: Clock
+) -> None:
+    """Bazel kills a slow helper; a kill mid-refresh would cost the login."""
+    monkeypatch.setattr(bazel, "HELPER_BUDGET", 2.0, raising=False)
+    _login(stub)
+    clock.now += 4000
+
+    code, out, err = _helper()
+
+    assert (code, out) == (1, "")
+    assert "took too long" in err
+    assert stub.token_forms == []
+
+
+def test_helper_gives_up_on_a_slow_celesto_within_its_budget(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
+) -> None:
+    monkeypatch.setattr(bazel, "HELPER_BUDGET", 1.0, raising=False)
+    _login(stub)
+    stub.trade_delay = 4.0
+
+    started = time.monotonic()
+    code, out, err = _helper()
+
+    assert time.monotonic() - started < 2.0
+    assert (code, out) == (1, "")
+    assert err
+
+
+def test_helper_does_not_wait_forever_for_the_lock(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
+) -> None:
+    monkeypatch.setattr(bazel, "HELPER_BUDGET", 0.5, raising=False)
+    _login(stub)
+    results: list[tuple[int, str, str]] = []
+    helper = threading.Thread(target=lambda: results.append(_helper()), daemon=True)
+
+    with _bazel_store.locked():
+        helper.start()
+        helper.join(timeout=5)
+
+    assert not helper.is_alive()
+    [(code, out, err)] = results
+    assert (code, out) == (1, "")
+    assert "Another Celesto credential helper" in err
 
 
 def test_helper_reports_a_revoked_login_on_stderr_only(stub: StubCelesto, clock: Clock) -> None:
@@ -613,7 +739,6 @@ def test_login_replaces_and_revokes_an_earlier_login(
     new = _bazel_store.read_json(_bazel_store.login_path())
     assert new is not None and new["refresh_token"] != old["refresh_token"]
     assert stub.revoked_tokens == [old["refresh_token"]]
-    assert not _bazel_store.tokens_path().exists()
 
 
 def test_helper_sends_no_token_to_other_hosts(stub: StubCelesto) -> None:
@@ -749,6 +874,7 @@ def test_setup_prints_lines_from_the_git_remote(
         "build --remote_cache=https://bazel.celesto.ai/CelestoAI/celesto",
         "build --credential_helper=bazel.celesto.ai="
         "/opt/celesto/bin/celesto-bazel-credential-helper",
+        "build --credential_helper_timeout=30s",
         "build --noremote_upload_local_results",
     ]
     assert "celesto bazel login" in captured.err

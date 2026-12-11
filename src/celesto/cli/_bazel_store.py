@@ -21,12 +21,12 @@ touch the cache login (or the reverse).
 
 - ``login.json``: the OAuth refresh and access tokens of the ``celesto-cli``
   client, for the cache resource only.
-- ``tokens.json``: one-hour read-only cache tokens, one per repository.
-- ``lock``: held while either file is read and changed. The OAuth server
+- ``lock``: held while the login is read and refreshed. The OAuth server
   revokes the whole login when a refresh token is used twice, so two helper
   processes must never refresh at the same time.
 
-Every file is 0600 in a 0700 directory and is replaced atomically.
+Every file is 0600 in a 0700 directory and is replaced atomically. Cache
+tokens are not stored; Bazel keeps them (see ``celesto.cli.bazel``).
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -46,8 +47,8 @@ def login_path() -> Path:
     return BAZEL_DIR / "login.json"
 
 
-def tokens_path() -> Path:
-    return BAZEL_DIR / "tokens.json"
+class LockTimeoutError(Exception):
+    """Another process held the store's lock for longer than the caller waits."""
 
 
 def _ensure_dir() -> None:
@@ -58,43 +59,62 @@ def _ensure_dir() -> None:
         os.chmod(BAZEL_DIR, 0o700)
 
 
+def _try_lock(fd: int) -> bool:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+        except OSError:
+            return False
+        return True
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 @contextmanager
-def locked() -> Iterator[None]:
-    """Hold the store's lock (an exclusive file lock across processes)."""
+def locked(timeout: float | None = None) -> Iterator[None]:
+    """Hold the store's lock (an exclusive file lock across processes).
+
+    With ``timeout``, raise ``LockTimeoutError`` instead of waiting longer.
+    """
     _ensure_dir()
     lock_path = BAZEL_DIR / "lock"
     if lock_path.is_symlink():
         raise OSError(f"{lock_path} must not be a symbolic link.")
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    locked_now = False
     try:
-        if os.name == "nt":
-            import msvcrt
-
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"0")
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
-        else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        locked_now = True
-        yield
-    finally:
+        if os.name == "nt" and os.fstat(fd).st_size == 0:
+            os.write(fd, b"0")
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not _try_lock(fd):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise LockTimeoutError
+            time.sleep(0.02)
         try:
-            if locked_now:
-                if os.name == "nt":
-                    import msvcrt
-
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-                else:
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+            yield
         finally:
-            os.close(fd)
+            _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def read_json(path: Path) -> dict[str, Any] | None:

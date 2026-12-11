@@ -22,9 +22,18 @@ only. No API key is involved.
 ``credential-helper`` implements Bazel's credential helper protocol. For each
 repository it trades the OAuth access token at
 ``POST /v1/ci-cache/bazel/user-token`` for a read-only cache token that lasts
-an hour at most, and keeps it until shortly before it expires. Bazel cannot
-pass arguments to a helper, so the package also installs the executable
-``celesto-bazel-credential-helper``, which ``setup`` puts in ``.bazelrc``.
+an hour at most. Bazel cannot pass arguments to a helper, so the package also
+installs the executable ``celesto-bazel-credential-helper``, which ``setup``
+puts in ``.bazelrc``.
+
+The helper keeps no cache tokens of its own; Bazel caches them. Bazel keeps a
+helper's answer per cache base URI until the answer's ``expires`` time. When
+the gateway answers 401 ``Bearer error="invalid_token"``, Bazel clears that
+cache and runs the helper again (``HttpCacheClient.refreshCredentials``). So a
+token the gateway stops accepting (a signing-key rotation, the organization's
+cache turned off and on) is replaced on the next request, never kept until
+it expires. The cost is one trade per Bazel server about once an hour, far
+under the per-member limit (30 a minute).
 
 The generated cloud client predates the user-token route, and the OAuth
 endpoints take untyped form bodies, so these calls use ``httpx`` directly.
@@ -47,7 +56,7 @@ import time
 import webbrowser
 from collections.abc import Callable
 from datetime import UTC, datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import IO, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -68,16 +77,46 @@ CALLBACK_PATH = "/callback"
 
 # Refresh the OAuth access token when it has less than this left.
 ACCESS_TOKEN_MARGIN = 60.0
-# Trade for a new cache token when the cached one has less than this left.
-CACHE_TOKEN_MARGIN = 300.0
 # Tell Bazel to ask again this long before the cache token really expires.
 BAZEL_EXPIRY_SKEW = 60.0
+# For login and logout, which a person waits on.
 HTTP_TIMEOUT = 15.0
+# Everything one helper run does over the network, lock wait included. Bazel
+# kills a helper after --credential_helper_timeout (10 s by default); a kill
+# after Celesto rotated the refresh token, but before it was saved, would
+# make the next refresh reuse the old one, and Celesto then revokes the login.
+HELPER_BUDGET = 7.0
+# Start a refresh only with at least this much of the budget left.
+REFRESH_MIN_BUDGET = 3.0
+# What ``setup`` sets --credential_helper_timeout to, for slow starts.
+HELPER_TIMEOUT_FLAG = "30s"
 
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 
 # Replaced in tests to move the clock.
 _now: Callable[[], float] = time.time
+
+
+class _Budget:
+    """The time left for one helper run, on the monotonic clock."""
+
+    def __init__(self, seconds: float) -> None:
+        self.deadline = time.monotonic() + seconds
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def timeout(self, minimum: float = 0.0) -> httpx.Timeout:
+        """An httpx timeout that ends the call within the budget; raise if too little is left."""
+        left = self.remaining()
+        if left <= max(minimum, 0.1):
+            raise BazelError(
+                "helper_timeout",
+                "Getting a Bazel cache token took too long. Check your connection; "
+                "Bazel asks again on the next build.",
+            )
+        # httpx applies each limit to each phase; connect plus read stays within ``left``.
+        return httpx.Timeout(left / 2)
 
 
 class BazelError(Exception):
@@ -213,10 +252,18 @@ def _http() -> httpx.Client:
     return httpx.Client(timeout=HTTP_TIMEOUT, follow_redirects=False)
 
 
-def _token_call(client: httpx.Client, base_url: str, form: dict[str, str]) -> dict[str, Any]:
+def _token_call(
+    client: httpx.Client,
+    base_url: str,
+    form: dict[str, str],
+    *,
+    timeout: httpx.Timeout | None = None,
+) -> dict[str, Any]:
     """POST the token endpoint and return the stored login it yields."""
     try:
-        response = client.post(f"{base_url}/oauth/token", data=form)
+        response = client.post(
+            f"{base_url}/oauth/token", data=form, timeout=timeout or HTTP_TIMEOUT
+        )
     except httpx.TransportError as exc:
         raise _transport_error(exc) from None
     if response.status_code == 400:
@@ -283,6 +330,9 @@ class _Callback:
 
 def _callback_handler(callback: _Callback) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        # A browser may open a speculative connection and never send on it.
+        timeout = 5
+
         def do_GET(self) -> None:  # noqa: N802 - http.server's name
             parsed = urlsplit(self.path)
             query = {key: values[0] for key, values in parse_qs(parsed.query).items() if values}
@@ -333,7 +383,10 @@ def _browser_login(
     """Run the authorization-code flow and return the new login."""
     verifier, challenge = new_pkce_pair()
     callback = _Callback(secrets.token_urlsafe(32))
-    server = HTTPServer(("127.0.0.1", 0), _callback_handler(callback))
+    # Threaded, so an idle connection can't keep the redirect from being read,
+    # and daemon threads, so shutting down never waits for one.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _callback_handler(callback))
+    server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1})
     thread.daemon = True
     thread.start()
@@ -422,9 +475,10 @@ def _read_login() -> dict[str, Any]:
     return login
 
 
-def _refresh(client: httpx.Client, login: dict[str, Any]) -> dict[str, Any]:
+def _refresh(client: httpx.Client, login: dict[str, Any], budget: _Budget) -> dict[str, Any]:
     """Rotate the refresh token and save the new pair before anything else."""
     base_url = _check_base_url(login["base_url"])
+    timeout = budget.timeout(minimum=REFRESH_MIN_BUDGET)
     fresh = _token_call(
         client,
         base_url,
@@ -434,13 +488,16 @@ def _refresh(client: httpx.Client, login: dict[str, Any]) -> dict[str, Any]:
             "client_id": CLIENT_ID,
             "resource": login["resource"],
         },
+        timeout=timeout,
     )
     # The old refresh token is spent; losing the new one would end the login.
     store.write_json(store.login_path(), fresh)
     return fresh
 
 
-def _access_token(client: httpx.Client, login: dict[str, Any], *, force: bool) -> dict[str, Any]:
+def _access_token(
+    client: httpx.Client, login: dict[str, Any], budget: _Budget, *, force: bool
+) -> dict[str, Any]:
     expires_at = login.get("access_expires_at")
     if (
         force
@@ -448,11 +505,19 @@ def _access_token(client: httpx.Client, login: dict[str, Any], *, force: bool) -
         or not isinstance(expires_at, int | float)
         or expires_at - _now() < ACCESS_TOKEN_MARGIN
     ):
-        return _refresh(client, login)
+        return _refresh(client, login, budget)
     return login
 
 
 def _parse_expiry(body: dict[str, Any]) -> float:
+    """When the cache token expires, on this machine's clock.
+
+    ``expiresIn`` is relative, so a laptop clock that runs fast or slow does
+    not change it; ``expiresAt`` is the fallback.
+    """
+    expires_in = body.get("expiresIn")
+    if isinstance(expires_in, int | float) and not isinstance(expires_in, bool):
+        return _now() + float(expires_in)
     expires_at = body.get("expiresAt")
     if isinstance(expires_at, str):
         try:
@@ -463,13 +528,12 @@ def _parse_expiry(body: dict[str, Any]) -> float:
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=UTC)
             return parsed.timestamp()
-    expires_in = body.get("expiresIn")
-    if isinstance(expires_in, int | float) and not isinstance(expires_in, bool):
-        return _now() + float(expires_in)
     raise _invalid_response()
 
 
-def _trade(client: httpx.Client, login: dict[str, Any], repository: str) -> dict[str, Any]:
+def _trade(
+    client: httpx.Client, login: dict[str, Any], repository: str, budget: _Budget
+) -> dict[str, Any]:
     """Trade the OAuth access token for a cache token for ``repository``."""
     base_url = _check_base_url(login["base_url"])
     try:
@@ -477,6 +541,7 @@ def _trade(client: httpx.Client, login: dict[str, Any], repository: str) -> dict
             f"{base_url}/v1/ci-cache/bazel/user-token",
             json={"repository": repository},
             headers={"Authorization": f"Bearer {login['access_token']}"},
+            timeout=budget.timeout(),
         )
     except httpx.TransportError as exc:
         raise _transport_error(exc) from None
@@ -512,46 +577,31 @@ def _trade(client: httpx.Client, login: dict[str, Any], repository: str) -> dict
     return {"token": token, "expires_at": _parse_expiry(body)}
 
 
-def cache_token(repository: str) -> dict[str, Any]:
-    """Return ``{"token", "expires_at"}`` for ``repository``, from the cache or Celesto.
+def cache_token(repository: str, budget: _Budget | None = None) -> dict[str, Any]:
+    """Trade for a new ``{"token", "expires_at"}`` for ``repository``.
 
-    Holds the store's lock throughout, so concurrent helpers neither refresh
-    the same refresh token twice nor trade for the same repository twice.
+    Always a new token (see the module docstring for why nothing is cached
+    here). The store's lock covers only reading and refreshing the OAuth
+    login, so concurrent helpers never spend the same refresh token twice.
     """
-    key = repository.lower()
-    with store.locked():
-        tokens = store.read_json(store.tokens_path()) or {}
-        cached = tokens.get(key)
-        if (
-            isinstance(cached, dict)
-            and isinstance(cached.get("token"), str)
-            and isinstance(cached.get("expires_at"), int | float)
-            and cached["expires_at"] - _now() > CACHE_TOKEN_MARGIN
-        ):
-            return cached
-        login = _read_login()
-        with _http() as client:
-            stored = login
-            login = _access_token(client, login, force=False)
-            try:
-                issued = _trade(client, login, repository)
-            except BazelError as exc:
-                if exc.code != "login_expired" or login is not stored:
-                    raise
-                # The stored access token was refused before its time; refresh once and retry.
-                login = _access_token(client, login, force=True)
-                issued = _trade(client, login, repository)
-        now = _now()
-        tokens = {
-            name: entry
-            for name, entry in tokens.items()
-            if isinstance(entry, dict)
-            and isinstance(entry.get("expires_at"), int | float)
-            and entry["expires_at"] > now
-        }
-        tokens[key] = issued
-        store.write_json(store.tokens_path(), tokens)
-        return issued
+    budget = budget or _Budget(HELPER_BUDGET)
+    with _http() as client:
+        with store.locked(timeout=budget.remaining()):
+            stored = _read_login()
+            login = _access_token(client, stored, budget, force=False)
+        try:
+            return _trade(client, login, repository, budget)
+        except BazelError as exc:
+            if exc.code != "login_expired" or login is not stored:
+                raise
+        # The stored access token was refused before its time; refresh once and retry.
+        with store.locked(timeout=budget.remaining()):
+            current = _read_login()
+            if current["refresh_token"] == stored["refresh_token"]:
+                login = _access_token(client, current, budget, force=True)
+            else:
+                login = current  # Another helper refreshed while we traded.
+        return _trade(client, login, repository, budget)
 
 
 def _rfc3339(timestamp: float) -> str:
@@ -586,6 +636,7 @@ def run_credential_helper(
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
+    budget = _Budget(HELPER_BUDGET)
     prefix = "celesto bazel credential-helper: "
     if action != "get":
         print(
@@ -618,16 +669,19 @@ def run_credential_helper(
             stdout.write(json.dumps({"headers": {}}) + "\n")
             stdout.flush()
             return 0
-        issued = cache_token(repository_from_cache_uri(uri))
+        issued = cache_token(repository_from_cache_uri(uri), budget)
     except BazelError as exc:
         print(f"{prefix}{exc}", file=stderr)
         return 1
-    except OSError as exc:
+    except store.LockTimeoutError:
         print(
-            f"{prefix}Could not use the login stored in {store.BAZEL_DIR} ({exc.strerror or exc}). "
-            "Check its permissions, then run 'celesto bazel login'.",
+            f"{prefix}Another Celesto credential helper is still getting a token. "
+            "Bazel asks again on the next build.",
             file=stderr,
         )
+        return 1
+    except OSError as exc:
+        print(f"{prefix}{_store_error(exc)}", file=stderr)
         return 1
     expires = max(_now(), issued["expires_at"] - BAZEL_EXPIRY_SKEW)
     response = {
@@ -656,6 +710,15 @@ def credential_helper_main(argv: list[str] | None = None) -> int:
 # --- commands ----------------------------------------------------------------
 
 
+def _store_error(exc: OSError) -> BazelError:
+    return BazelError(
+        "credentials_store_error",
+        f"Could not use the Bazel cache login folder {store.BAZEL_DIR} "
+        f"({exc.strerror or exc}). Make it a folder you own, for example with "
+        f"'rm -rf {store.BAZEL_DIR}', then run 'celesto bazel login'.",
+    )
+
+
 def _fail(command: str, error: BazelError, *, json_output: bool) -> int:
     if json_output:
         return emit_error(command, error.code, str(error))
@@ -668,14 +731,17 @@ def run_login(*, base_url: str, open_browser: bool, timeout: float, json_output:
     command = "bazel.login"
     try:
         base_url = _check_base_url(base_url)
+        # Find a broken store before the browser, not after.
+        with store.locked():
+            pass
         login = _browser_login(
             base_url, open_browser=open_browser, timeout=timeout, notice=sys.stderr
         )
         with store.locked():
             previous = store.read_json(store.login_path())
             store.write_json(store.login_path(), login)
-            # Cache tokens from an earlier login may be for another organization.
-            store.delete(store.tokens_path())
+    except OSError as exc:
+        return _fail(command, _store_error(exc), json_output=json_output)
     except BazelError as exc:
         return _fail(command, exc, json_output=json_output)
     if previous and isinstance(previous.get("refresh_token"), str):
@@ -701,23 +767,25 @@ def run_login(*, base_url: str, open_browser: bool, timeout: float, json_output:
 def run_logout(*, json_output: bool) -> int:
     """Handle ``celesto bazel logout``."""
     command = "bazel.logout"
-    with store.locked():
-        login = store.read_json(store.login_path())
-        revoked: bool | None = None
-        if login is not None:
-            token = login.get("refresh_token") or login.get("access_token")
-            base_url = login.get("base_url")
-            revoked = False
-            if isinstance(token, str) and isinstance(base_url, str):
-                try:
-                    base_url = _check_base_url(base_url)
-                except BazelError:
-                    pass
-                else:
-                    with _http() as client:
-                        revoked = _revoke(client, base_url, token)
-        removed = store.delete(store.login_path())
-        store.delete(store.tokens_path())
+    revoked: bool | None = None
+    try:
+        with store.locked():
+            login = store.read_json(store.login_path())
+            if login is not None:
+                token = login.get("refresh_token") or login.get("access_token")
+                base_url = login.get("base_url")
+                revoked = False
+                if isinstance(token, str) and isinstance(base_url, str):
+                    try:
+                        base_url = _check_base_url(base_url)
+                    except BazelError:
+                        pass
+                    else:
+                        with _http() as client:
+                            revoked = _revoke(client, base_url, token)
+            removed = store.delete(store.login_path())
+    except OSError as exc:
+        return _fail(command, _store_error(exc), json_output=json_output)
     warning = None
     if removed and not revoked:
         warning = (
@@ -803,6 +871,7 @@ def bazelrc_lines(repository: str, *, base: str, helper: str) -> list[str]:
     return [
         f"build {_rc_word(f'--remote_cache={base}/{repository}')}",
         f"build {_rc_word(f'--credential_helper={host}={helper}')}",
+        f"build --credential_helper_timeout={HELPER_TIMEOUT_FLAG}",
         "build --noremote_upload_local_results",
     ]
 
