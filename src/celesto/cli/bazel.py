@@ -121,12 +121,12 @@ class _Budget:
         refresh answer is handled like any other (see ``_refresh``).
         """
         left = self.require()
-        outcome: list[httpx.Response | BaseException] = []
+        outcome: list[httpx.Response | Exception] = []
 
         def call() -> None:
             try:
                 outcome.append(client.post(url, timeout=httpx.Timeout(left), **kwargs))
-            except BaseException as exc:  # handed to the caller below
+            except Exception as exc:  # handed to the caller below
                 outcome.append(exc)
 
         worker = threading.Thread(target=call, daemon=True)
@@ -134,7 +134,7 @@ class _Budget:
         worker.join(left)
         if not outcome:
             raise _helper_timeout()
-        if isinstance(outcome[0], BaseException):
+        if isinstance(outcome[0], Exception):
             raise outcome[0]
         return outcome[0]
 
