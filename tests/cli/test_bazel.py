@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""`celesto bazel setup/credential-helper` against a stub Celesto."""
+"""`celesto bazel` commands, the credential helper and the token trade, against stubs."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -31,16 +32,17 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
-from celesto.cli import _credentials, bazel
+from celesto.cli import _credentials, bazel, bazel_proxy
 from celesto.cli.main import main
 
-SHA = "a" * 64
-CACHE_URI = f"https://bazel.celesto.ai/CelestoAI/celesto/cas/{SHA}"
 API_KEY = "celesto_sk_test"
+REPO = "CelestoAI/celesto"
+PORT = 20999  # what default_port() answers in these tests
 
 
 class Clock:
@@ -154,7 +156,10 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         _credentials, "CREDENTIALS_PATH", tmp_path / "home" / ".celesto" / "credentials"
     )
-    monkeypatch.delenv(bazel.CACHE_URL_ENV, raising=False)
+    monkeypatch.setattr(bazel_proxy, "BAZEL_DIR", tmp_path / "home" / ".celesto" / "bazel")
+    # Proxies the helper starts find the same folder through HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(bazel, "default_port", lambda: PORT)
     monkeypatch.delenv("CELESTO_API_KEY", raising=False)
 
 
@@ -170,33 +175,25 @@ def _saved_login(home: Path, stub: StubCelesto) -> None:
     )
 
 
-def _helper(
-    uri: str = CACHE_URI, *, action: str = "get", raw: str | None = None
-) -> tuple[int, str, str]:
+def _helper(uri: str, *, action: str = "get", raw: str | None = None) -> tuple[int, str, str]:
     stdout, stderr = io.StringIO(), io.StringIO()
     stdin = io.StringIO(raw if raw is not None else json.dumps({"uri": uri}))
     code = bazel.run_credential_helper(action, stdin=stdin, stdout=stdout, stderr=stderr)
     return code, stdout.getvalue(), stderr.getvalue()
 
 
-# --- credential helper -----------------------------------------------------------
+# --- trading the API key for a cache token (the proxy does this) -------------------
 
 
-def test_helper_trades_the_api_key_and_gives_bazel_only_the_cache_token(
+def test_the_trade_sends_the_api_key_and_returns_the_cache_token(
     stub: StubCelesto, clock: Clock
 ) -> None:
     _login(stub)
 
-    code, out, err = _helper()
+    issued = bazel.cache_token(REPO)
 
-    assert (code, err) == (0, "")
-    assert out.count("\n") == 1
-    assert json.loads(out) == {
-        "headers": {"Authorization": ["Bearer cache-1"]},
-        "expires": datetime.fromtimestamp(clock() + 3600 - 60, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    assert stub.trades == [(API_KEY, "CelestoAI/celesto")]
-    assert API_KEY not in out
+    assert issued == {"token": "cache-1", "expires_at": clock() + 3600}
+    assert stub.trades == [(API_KEY, REPO)]
 
 
 def test_bazel_login_and_logout_are_gone(capsys: pytest.CaptureFixture[str]) -> None:
@@ -206,215 +203,443 @@ def test_bazel_login_and_logout_are_gone(capsys: pytest.CaptureFixture[str]) -> 
     capsys.readouterr()
 
 
-def test_helper_uses_celesto_api_key_first(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_api_key_comes_from_celesto_api_key_first(monkeypatch: pytest.MonkeyPatch) -> None:
     """Like the CLI's other cloud calls: the variable, then the saved login."""
     _credentials.write_credentials(
         api_key="saved", email="", base_url="https://staging.celesto.example"
     )
-    assert bazel.api_login() == ("saved", "https://staging.celesto.example")
+    assert bazel.celesto_api_key() == ("saved", "https://staging.celesto.example")
 
     monkeypatch.setenv("CELESTO_API_KEY", " from-env ")
 
-    assert bazel.api_login() == ("from-env", bazel.DEFAULT_BASE_URL)
+    assert bazel.celesto_api_key() == ("from-env", bazel.DEFAULT_BASE_URL)
 
 
-def test_helper_trades_a_new_token_on_every_ask(stub: StubCelesto, clock: Clock) -> None:
-    """The helper never hands back a token it gave out before.
-
-    Bazel caches each answer until ``expires`` and asks again once that time
-    passes, or earlier after a 401 ``invalid_token`` (see
-    ``test_real_bazel_asks_again_after_a_rejected_token``). An earlier token on
-    an early ask would be one the gateway refused.
-    """
-    _login(stub)
-    first = json.loads(_helper()[1])["headers"]["Authorization"][0]
-    stub.rejected_cache_tokens.add(first.removeprefix("Bearer "))
-
-    clock.now += 60
-    code, out, _err = _helper()
-
-    assert code == 0
-    second = json.loads(out)["headers"]["Authorization"][0]
-    assert second.removeprefix("Bearer ") not in stub.rejected_cache_tokens
-    assert len(stub.trades) == 2
-
-
-def test_helper_trades_for_the_repository_in_the_uri(stub: StubCelesto) -> None:
-    _login(stub)
-
-    assert _helper(f"https://bazel.celesto.ai/CelestoAI/other/ac/{SHA}")[0] == 0
-
-    assert [repository for _key, repository in stub.trades] == ["CelestoAI/other"]
-
-
-def test_helper_measures_expiry_on_the_laptop_clock(stub: StubCelesto, clock: Clock) -> None:
+def test_the_trade_measures_expiry_on_the_laptop_clock(stub: StubCelesto, clock: Clock) -> None:
     """A laptop clock that runs an hour fast must not shorten the token's life."""
     _login(stub)
     stub.server_clock_offset = -3500.0
 
-    response = json.loads(_helper()[1])
-
-    expected = datetime.fromtimestamp(clock() + 3600 - 60, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    assert response["expires"] == expected
+    assert bazel.cache_token(REPO)["expires_at"] == clock() + 3600
 
 
-def test_helper_gives_up_on_an_answer_sent_slowly(
-    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
-) -> None:
-    """httpx limits each read, not the whole call; the helper must stop at its budget."""
-    monkeypatch.setattr(bazel, "HELPER_BUDGET", 1.0, raising=False)
+def _trade_error(budget: float = 7.0) -> bazel.BazelError:
+    with pytest.raises(bazel.BazelError) as caught:
+        bazel.cache_token(REPO, bazel._Budget(budget))
+    return caught.value
+
+
+def test_the_trade_gives_up_on_an_answer_sent_slowly(stub: StubCelesto) -> None:
+    """httpx limits each read, not the whole call; the trade must stop at its budget."""
     _login(stub)
     stub.drip_seconds = 0.1
 
     started = time.monotonic()
-    code, out, err = _helper()
+    error = _trade_error(1.0)
 
     assert time.monotonic() - started < 2.0
-    assert (code, out) == (1, "")
-    assert "took too long" in err
+    assert error.code == "helper_timeout"
 
 
-def test_helper_gives_up_on_a_slow_celesto_within_its_budget(
-    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
-) -> None:
-    monkeypatch.setattr(bazel, "HELPER_BUDGET", 1.0, raising=False)
+def test_the_trade_gives_up_on_a_slow_celesto(stub: StubCelesto) -> None:
     _login(stub)
     stub.trade_delay = 4.0
 
     started = time.monotonic()
-    code, out, err = _helper()
+    error = _trade_error(1.0)
 
     assert time.monotonic() - started < 2.0
-    assert (code, out) == (1, "")
-    assert "took too long" in err
+    assert "took too long" in str(error)
 
 
-def test_helper_reports_an_unreachable_celesto(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_trade_reports_an_unreachable_celesto() -> None:
     with socket.socket() as unused:
         unused.bind(("127.0.0.1", 0))
         port = unused.getsockname()[1]
     _credentials.write_credentials(api_key=API_KEY, email="", base_url=f"http://127.0.0.1:{port}")
 
-    code, out, err = _helper()
-
-    assert (code, out) == (1, "")
-    assert "Could not reach Celesto" in err
+    assert "Could not reach Celesto" in str(_trade_error())
 
 
-def test_helper_reports_a_malformed_uri(stub: StubCelesto) -> None:
-    _login(stub)
-
-    code, out, err = _helper("https://[bazel.celesto.ai/o/r/cas/x")
-
-    assert (code, out) == (1, "")
-    assert "not valid" in err
-
-
-def test_helper_reports_a_rejected_api_key_on_stderr_only(stub: StubCelesto) -> None:
+def test_the_trade_reports_a_rejected_api_key(stub: StubCelesto) -> None:
     _login(stub)
     stub.api_keys.clear()
 
-    code, out, err = _helper()
+    error = _trade_error()
 
-    assert (code, out) == (1, "")
-    assert "Celesto did not accept your API key" in err
-    assert "Run 'celesto auth login'" in err
+    assert error.code == "api_key_rejected"
+    assert "Run 'celesto auth login'" in str(error)
 
 
-def test_helper_reports_a_key_without_ci_read(stub: StubCelesto) -> None:
+def test_the_trade_reports_a_key_without_ci_read(stub: StubCelesto) -> None:
     _login(stub)
     stub.computers_only_keys.add(API_KEY)
 
-    code, out, err = _helper()
+    error = _trade_error()
 
-    assert (code, out) == (1, "")
-    assert "cannot read CI data" in err
-    assert "'ci:read'" in err
-    assert "run 'celesto auth login'" in err
+    assert error.code == "api_key_scope_required"
+    assert "'ci:read'" in str(error)
+    assert "run 'celesto auth login'" in str(error)
 
 
-def test_helper_reports_an_owner_who_left_the_organization(stub: StubCelesto) -> None:
+def test_the_trade_reports_an_owner_who_left_the_organization(stub: StubCelesto) -> None:
     _login(stub)
     stub.former_members.add(API_KEY)
 
-    code, out, err = _helper()
-
-    assert (code, out) == (1, "")
-    assert "no longer a member" in err
-    assert "refused Bazel cache access" not in err
+    assert _trade_error().code == "organization_access_denied"
 
 
-def test_helper_without_a_login(stub: StubCelesto) -> None:
-    code, out, err = _helper()
+def test_the_trade_without_a_login(stub: StubCelesto) -> None:
+    error = _trade_error()
 
-    assert (code, out) == (1, "")
-    assert "You are not logged in to Celesto. Run 'celesto auth login'." in err
+    assert str(error) == "You are not logged in to Celesto. Run 'celesto auth login'."
     assert stub.trades == []
 
 
 @pytest.mark.parametrize("base_url", ["ftp://api.celesto.ai", "https://[bad"])
-def test_helper_reports_a_saved_login_with_a_bad_api_url(base_url: str) -> None:
+def test_the_trade_reports_a_saved_login_with_a_bad_api_url(base_url: str) -> None:
     _credentials.write_credentials(api_key=API_KEY, email="", base_url=base_url)
 
-    code, out, err = _helper()
+    error = _trade_error()
 
-    assert (code, out) == (1, "")
-    assert "invalid API URL" in err
-    assert "Run 'celesto auth login' again." in err
+    assert "invalid API URL" in str(error)
+    assert "Run 'celesto auth login' again." in str(error)
 
 
-def test_helper_reports_a_refused_repository(stub: StubCelesto) -> None:
+def test_the_trade_reports_a_refused_repository(stub: StubCelesto) -> None:
     _login(stub)
     stub.refused_repositories.add("celestoai/celesto")
 
-    code, out, err = _helper()
+    assert "refused Bazel cache access for CelestoAI/celesto" in str(_trade_error())
 
-    assert (code, out) == (1, "")
-    assert "refused Bazel cache access for CelestoAI/celesto" in err
+
+# --- credential helper and the local proxy ---------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+@pytest.fixture
+def port() -> Iterator[int]:
+    """A free port; any proxy started on it is stopped afterwards."""
+    chosen = _free_port()
+    yield chosen
+    if bazel.run_stop(port=chosen, json_output=True) != 0:
+        _dump_and_kill(chosen)
+
+
+def _dump_and_kill(port: int) -> None:
+    """For a proxy that would not stop: print its stacks and log, then kill it."""
+    found = subprocess.run(
+        ["pgrep", "-f", f"celesto.cli.bazel_proxy --port {port} "],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    pids = [int(pid) for pid in found]
+    for pid in pids:
+        os.kill(pid, signal.SIGUSR1)
+    time.sleep(1)
+    log = bazel_proxy.BAZEL_DIR / "serve.log"
+    print(f"proxy pids {pids}; {log}:")
+    print(log.read_text(errors="replace") if log.exists() else "(no log)")
+    for pid in pids:
+        os.kill(pid, signal.SIGKILL)
+
+
+def _proxy_uri(port: int) -> str:
+    return f"http://127.0.0.1:{port}/{REPO}"
+
+
+def _secret() -> str:
+    secret = bazel_proxy.load_secret(create=False)
+    assert secret
+    return secret
+
+
+def _cache_headers() -> dict[str, list[str]]:
+    secret = _secret()
+    credential = bazel.cache_credential(secret, bazel.login_fingerprint(secret))
+    return {"Authorization": [f"Bearer {credential}"]}
+
+
+def test_helper_starts_the_proxy_and_answers_with_a_login_credential(
+    port: int, clock: Clock
+) -> None:
+    code, out, err = _helper(_proxy_uri(port))
+
+    assert (code, err) == (0, "")
+    assert out.count("\n") == 1
+    secret = _secret()
+    assert json.loads(out) == {
+        "headers": _cache_headers(),
+        "expires": datetime.fromtimestamp(clock(), UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    pid = bazel.proxy_pid(port, secret)
+    assert pid and pid != os.getpid()
+    assert "serving the Celesto Bazel cache" in (bazel_proxy.BAZEL_DIR / "serve.log").read_text()
+
+    assert _helper(_proxy_uri(port))[0] == 0
+    assert bazel.proxy_pid(port, secret) == pid
+
+
+def test_helper_replaces_a_proxy_started_with_another_api_key(
+    monkeypatch: pytest.MonkeyPatch, port: int
+) -> None:
+    """A build reads the cache with its own CELESTO_API_KEY, not the first build's."""
+    monkeypatch.setenv("CELESTO_API_KEY", "celesto_sk_first")
+    old = json.loads(_helper(_proxy_uri(port))[1])["headers"]["Authorization"][0]
+    first = bazel.proxy_pid(port, _secret())
+    assert _helper(_proxy_uri(port))[0] == 0
+    assert bazel.proxy_pid(port, _secret()) == first
+
+    monkeypatch.setenv("CELESTO_API_KEY", "celesto_sk_second")
+    code, out, err = _helper(_proxy_uri(port))
+
+    assert (code, err) == (0, "")
+    assert json.loads(out)["headers"]
+    second = bazel.proxy_pid(port, _secret())
+    assert second and second != first
+    assert (
+        httpx.get(_proxy_uri(port), headers={"Authorization": old}, trust_env=False).status_code
+        == 401
+    )
+    current = json.loads(out)["headers"]["Authorization"][0]
+    assert (
+        httpx.get(_proxy_uri(port), headers={"Authorization": current}, trust_env=False).status_code
+        == 404
+    )
+
+
+def test_helper_keeps_the_proxy_when_the_saved_login_changes(stub: StubCelesto, port: int) -> None:
+    """The proxy reads the saved login on every request, so it needs no restart."""
+    _login(stub)
+    assert _helper(_proxy_uri(port))[0] == 0
+    first = bazel.proxy_pid(port, _secret())
+    _credentials.write_credentials(api_key="celesto_sk_new", email="", base_url=stub.base_url)
+
+    assert _helper(_proxy_uri(port))[0] == 0
+
+    assert bazel.proxy_pid(port, _secret()) == first
+
+
+def test_helper_never_sends_proxy_checks_through_an_http_proxy(
+    monkeypatch: pytest.MonkeyPatch, port: int
+) -> None:
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")  # nothing listens there
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    code, out, err = _helper(_proxy_uri(port))
+
+    assert (code, err) == (0, "")
+    assert json.loads(out)["headers"]
+
+
+def test_api_and_storage_calls_take_proxies_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert not bazel.http_client()._mounts
+
+    monkeypatch.setenv("HTTPS_PROXY", "proxy.corp.example:3128")
+    monkeypatch.setenv("NO_PROXY", "localhost,.internal.example")
+    mounts = {
+        pattern.pattern: transport for pattern, transport in bazel.http_client()._mounts.items()
+    }
+
+    assert isinstance(mounts["https://"], httpx.HTTPTransport)
+    assert mounts["all://localhost"] is None
+    assert mounts["all://*.internal.example"] is None
+
+
+def test_custom_ca_is_used_for_direct_and_proxied_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import ssl
+
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("https_proxy", "http://proxy.example:3128")
+    monkeypatch.setenv("no_proxy", "localhost")
+    with bazel.http_client() as client:
+        assert isinstance(client._transport, httpx.HTTPTransport)
+        direct = client._transport._pool._ssl_context
+        mounted = client._transport_for_url(httpx.URL("https://example.org"))
+        assert mounted is not client._transport
+        assert isinstance(mounted, httpx.HTTPTransport)
+        assert mounted._pool._ssl_context is direct
+        assert direct is not None
+        assert direct.verify_mode == ssl.CERT_REQUIRED
+        assert direct.get_ca_certs() == []
+
+
+def test_helpers_asked_at_once_start_one_proxy(port: int) -> None:
+    results: list[tuple[int, str, str]] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(_helper(_proxy_uri(port)))) for _ in range(6)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert [json.loads(out)["headers"] for _code, out, _err in results] == [_cache_headers()] * 6
+    log = (bazel_proxy.BAZEL_DIR / "serve.log").read_text()
+    assert log.count("serving the Celesto Bazel cache") == 1
+
+
+def test_helper_never_sends_the_secret_to_another_program_on_the_port() -> None:
+    """Another user could listen on the port first; the helper must not hand it the secret."""
+    seen: list[str] = []
+
+    class Squatter(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            seen.append(self.headers.get("Authorization", ""))
+            body = b'{"proof": "guess", "pid": 1}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Squatter)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        code, out, err = _helper(_proxy_uri(server.server_address[1]))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert (code, json.loads(out)["headers"]) == (0, {})
+    assert "Another program is using 127.0.0.1:" in err
+    assert "celesto bazel setup --port PORT --write" in err
+    assert seen and all(value == "" for value in seen)
+
+
+def test_helper_waits_for_a_proxy_slow_to_answer(port: int) -> None:
+    """A proxy still starting, or busy, is not another program on the port."""
+    from celesto.cli import bazel_proxy
+
+    secret = bazel_proxy.load_secret(create=True) or ""
+    assert secret
+    answered: list[float] = []
+
+    class Slow(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if not answered:
+                time.sleep(1.5)  # longer than one health check waits
+            answered.append(time.monotonic())
+            nonce = parse_qs(urlsplit(self.path).query)["nonce"][0]
+            body = json.dumps(
+                {
+                    "proof": bazel_proxy.proof(secret, nonce),
+                    "pid": 4242,
+                    "login": bazel.login_fingerprint(secret),
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        code, out, err = _helper(_proxy_uri(server.server_address[1]))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert (code, err) == (0, "")
+    assert json.loads(out)["headers"] == _cache_headers()
+    assert len(answered) >= 2
+
+
+def test_helper_never_fails_the_build_when_the_proxy_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, port: int
+) -> None:
+    """Bazel fails the whole build when a helper exits non-zero."""
+    monkeypatch.setattr(bazel, "HELPER_BUDGET", 1.0)
+    monkeypatch.setattr(bazel, "_spawn_proxy", lambda port: None)
+
+    code, out, err = _helper(_proxy_uri(port))
+
+    assert (code, json.loads(out)["headers"]) == (0, {})
+    assert "did not start" in err
+    assert f"celesto bazel serve --port {port}" in err
+    assert "Building without the Celesto cache." in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links need privileges on Windows")
+def test_helper_never_fails_the_build_when_its_folder_is_broken(tmp_path: Path, port: int) -> None:
+    bazel_proxy.BAZEL_DIR.parent.mkdir(parents=True)
+    bazel_proxy.BAZEL_DIR.symlink_to(tmp_path)
+
+    code, out, err = _helper(_proxy_uri(port))
+
+    assert (code, json.loads(out)["headers"]) == (0, {})
+    assert "Make it a folder you own" in err
 
 
 @pytest.mark.parametrize(
-    "raw",
-    ["", "not json", "[]", '{"uri": 3}', json.dumps({"uri": "https://bazel.celesto.ai/"})],
+    "uri",
+    [
+        "https://github.com/bazelbuild/bazel/archive/x.tar.gz",
+        "https://127.0.0.1:8443/o/r",
+        "http://127.0.0.1/o/r",
+    ],
 )
-def test_helper_rejects_bad_requests(raw: str) -> None:
-    code, out, err = _helper(raw=raw)
+def test_helper_sends_no_secret_to_other_urls(uri: str) -> None:
+    code, out, err = _helper(uri)
+
+    assert (code, json.loads(out)["headers"]) == (0, {})
+    assert "Not sending the Celesto cache secret" in err
+    assert not bazel_proxy.secret_path().exists()
+
+
+@pytest.mark.parametrize("raw", ["", "not json", "[]", '{"uri": 3}'])
+def test_helper_rejects_requests_bazel_never_sends(raw: str) -> None:
+    code, out, err = _helper("", raw=raw)
     assert (code, out) == (1, "")
-    assert err
+    assert "Bazel sends this" in err
 
 
 def test_helper_rejects_other_commands() -> None:
-    code, out, err = _helper(action="store")
+    code, out, err = _helper("", action="store")
     assert (code, out) == (2, "")
     assert "'get'" in err
 
 
-def test_helper_accepts_the_cache_host_with_an_explicit_port(stub: StubCelesto) -> None:
-    _login(stub)
-    code, out, _err = _helper(f"https://BAZEL.celesto.ai:443/CelestoAI/celesto/cas/{SHA}")
-    assert code == 0
-    assert json.loads(out)["headers"]["Authorization"][0].startswith("Bearer cache-")
+def test_helper_executable_prints_only_the_response(port: int, tmp_path: Path) -> None:
+    """The installed entry point and the click command write nothing else, and return at once.
 
-
-def test_helper_sends_no_token_to_other_hosts(stub: StubCelesto) -> None:
-    _login(stub)
-
-    code, out, err = _helper("https://github.com/bazelbuild/bazel/archive/x.tar.gz")
-
-    assert code == 0
-    assert json.loads(out) == {"headers": {}}
-    assert "Not sending a Celesto token to github.com." in err
-    assert stub.trades == []
-
-
-def test_helper_executable_prints_only_the_response(stub: StubCelesto, tmp_path: Path) -> None:
-    """The installed entry point and the click command write nothing else to stdout."""
-    home = tmp_path / "subprocess-home"
-    _saved_login(home, stub)
-    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
-    for name in ("PYTEST_CURRENT_TEST", bazel.CACHE_URL_ENV, "CELESTO_API_KEY"):
+    The proxy they start must not hold their stdout: Bazel reads it to its end.
+    """
+    env = {**os.environ, "HOME": str(tmp_path / "home")}
+    for name in ("PYTEST_CURRENT_TEST", "CELESTO_API_KEY"):
         env.pop(name, None)
-    request = json.dumps({"uri": CACHE_URI})
+    request = json.dumps({"uri": _proxy_uri(port)})
     for code in (
         "from celesto.cli.bazel import credential_helper_main; "
         "raise SystemExit(credential_helper_main())",
@@ -432,39 +657,60 @@ def test_helper_executable_prints_only_the_response(stub: StubCelesto, tmp_path:
         )
         assert completed.returncode == 0, completed.stderr
         assert completed.stderr == ""
-        response = json.loads(completed.stdout)
-        assert response["headers"]["Authorization"][0].startswith("Bearer cache-")
+        assert json.loads(completed.stdout)["headers"] == _cache_headers()
+
+
+def test_start_status_and_stop(port: int, capsys: pytest.CaptureFixture[str]) -> None:
+    def run(*args: str) -> dict[str, Any]:
+        assert main(["bazel", *args, "--port", str(port), "--json"]) == 0
+        data: dict[str, Any] = json.loads(capsys.readouterr().out)["data"]
+        return data
+
+    assert run("status")["running"] is False
+    started = run("start")
+    assert started["running"] is True and started["pid"] > 0
+    assert run("status")["pid"] == started["pid"]
+    assert run("stop")["stopped"] is True
+    assert run("status")["running"] is False
+    assert run("stop")["stopped"] is False
+
+
+def test_the_started_proxy_exits_when_idle(monkeypatch: pytest.MonkeyPatch, port: int) -> None:
+    monkeypatch.setattr(bazel, "PROXY_IDLE_SECONDS", 1)
+    _secret_answer = _helper(_proxy_uri(port))
+    assert json.loads(_secret_answer[1])["headers"]
+    secret = _secret()
+
+    deadline = time.monotonic() + 15
+    while bazel.proxy_pid(port, secret) is not None:
+        assert time.monotonic() < deadline, "the proxy did not exit"
+        time.sleep(0.2)
+    assert "idle for 1 seconds; exiting" in (bazel_proxy.BAZEL_DIR / "serve.log").read_text()
+
+
+def test_serve_refuses_a_port_its_proxy_already_has(
+    port: int, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["bazel", "start", "--port", str(port)]) == 0
+
+    assert main(["bazel", "serve", "--port", str(port)]) == 1
+
+    assert "already running" in capsys.readouterr().err
+
+
+def test_serve_reports_a_port_another_program_has(capsys: pytest.CaptureFixture[str]) -> None:
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        number = taken.getsockname()[1]
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(bazel, "proxy_pid", lambda *args, **kwargs: None)
+            assert main(["bazel", "serve", "--port", str(number)]) == 1
+
+    assert f"Could not listen on 127.0.0.1:{number}" in capsys.readouterr().err
 
 
 # --- parsing -----------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("uri", "repository"),
-    [
-        (f"https://bazel.celesto.ai/CelestoAI/celesto/cas/{SHA}", "CelestoAI/celesto"),
-        (f"https://bazel.celesto.ai/o/r.js/ac/{SHA}", "o/r.js"),
-        ("https://bazel.celesto.ai/owner/my_repo-2", "owner/my_repo-2"),
-        ("https://bazel.celesto.ai/owner/repo/", "owner/repo"),
-    ],
-)
-def test_repository_from_cache_uri(uri: str, repository: str) -> None:
-    assert bazel.repository_from_cache_uri(uri) == repository
-
-
-@pytest.mark.parametrize(
-    "uri",
-    [
-        "https://bazel.celesto.ai/",
-        "https://bazel.celesto.ai/owner",
-        "https://bazel.celesto.ai/../repo/cas/x",
-        "https://bazel.celesto.ai/own%20er/repo",
-        "https://bazel.celesto.ai/owner/re$po",
-    ],
-)
-def test_repository_from_cache_uri_rejects(uri: str) -> None:
-    with pytest.raises(bazel.BazelError):
-        bazel.repository_from_cache_uri(uri)
 
 
 @pytest.mark.parametrize(
@@ -514,10 +760,12 @@ def test_setup_prints_lines_from_the_git_remote(
     captured = capsys.readouterr()
     helper = "/opt/celesto/bin/celesto-bazel-credential-helper"
     assert captured.out.splitlines() == [
-        "build --remote_cache=https://bazel.celesto.ai/CelestoAI/celesto",
-        f"build --credential_helper=bazel.celesto.ai={helper}",
+        f"build --remote_cache=http://127.0.0.1:{PORT}/CelestoAI/celesto",
+        f"build --credential_helper=127.0.0.1={helper}",
         "build --credential_helper_timeout=30s",
-        "build --noremote_upload_local_results",
+        "build --remote_upload_local_results=false",
+        "build --remote_local_fallback",
+        "build --remote_download_toplevel",
     ]
     assert "Run 'celesto auth login'" in captured.err
 
@@ -534,7 +782,7 @@ def test_setup_quotes_a_helper_path_with_spaces(
 
     lines = json.loads(capsys.readouterr().out)["data"]["lines"]
     assert (
-        lines[1] == 'build "--credential_helper=bazel.celesto.ai='
+        lines[1] == 'build "--credential_helper=127.0.0.1='
         '/Users/a b/bin/celesto-bazel-credential-helper"'
     )
 
@@ -559,8 +807,8 @@ def test_setup_write_manages_one_block_in_user_bazelrc(
     assert any("try-import %workspace%/user.bazelrc" in note for note in first["notes"])
     assert text.startswith("build --config=mine\n\n# BEGIN celesto bazel cache")
     assert text.count(bazel.BLOCK_BEGIN) == 1
-    assert "https://bazel.celesto.ai/CelestoAI/other" in text
-    assert "https://bazel.celesto.ai/CelestoAI/celesto" not in text
+    assert f"http://127.0.0.1:{PORT}/CelestoAI/other" in text
+    assert f"http://127.0.0.1:{PORT}/CelestoAI/celesto" not in text
     assert (workspace / ".bazelrc").read_text() == "build --jobs=8\n"
 
 
@@ -604,19 +852,32 @@ def test_setup_file_needs_write(capsys: pytest.CaptureFixture[str]) -> None:
     assert "--file needs --write" in json.loads(capsys.readouterr().out)["error"]["message"]
 
 
-@pytest.mark.parametrize(
-    "value", ["https://[bad", "https://cache.example.test/proxy", "https://cache.example.test:0x"]
-)
-def test_setup_reports_a_bad_cache_url_override(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str
+def test_setup_uses_the_chosen_port(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv(bazel.CACHE_URL_ENV, value)
+    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
 
-    assert main(["bazel", "setup", "--repo", "o/r", "--json"]) == 1
+    assert main(["bazel", "setup", "--repo", "o/r", "--port", "31000"]) == 0
 
-    error = json.loads(capsys.readouterr().out)["error"]
-    assert error["code"] == "invalid_configuration"
-    assert bazel.CACHE_URL_ENV in error["message"]
+    assert capsys.readouterr().out.splitlines()[0] == (
+        "build --remote_cache=http://127.0.0.1:31000/o/r"
+    )
+
+
+def test_the_default_port_is_fixed_per_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.undo()
+    if not hasattr(os, "getuid"):
+        pytest.skip("no user ids")
+    assert bazel.default_port() == 20000 + os.getuid() % 10000
+
+
+def test_setup_prints_a_tools_bazel_hook(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["bazel", "setup", "--print-tools-bazel"]) == 0
+
+    script = capsys.readouterr().out
+    assert script.startswith("#!/usr/bin/env bash\n")
+    assert "celesto bazel start" in script
+    assert 'exec "${BAZEL_REAL:?' in script
 
 
 def test_setup_write_keeps_the_file_when_the_write_fails(
@@ -685,155 +946,131 @@ def test_setup_write_follows_a_symlinked_file(
     assert bazel.BLOCK_BEGIN in real.read_text()
 
 
-def test_setup_uses_the_cache_url_override(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setenv(bazel.CACHE_URL_ENV, "https://bazel.staging.celesto.ai/")
-    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
-
-    assert main(["bazel", "setup", "--repo", "o/r"]) == 0
-
-    captured = capsys.readouterr()
-    assert captured.out.splitlines()[:2] == [
-        "build --remote_cache=https://bazel.staging.celesto.ai/o/r",
-        "build --credential_helper=bazel.staging.celesto.ai=/bin/helper",
-    ]
-    assert (
-        f"keep {bazel.CACHE_URL_ENV}=https://bazel.staging.celesto.ai set whenever you build"
-        in captured.err
-    )
-
-
-def test_setup_says_nothing_about_the_override_when_it_is_unset(
-    stub: StubCelesto, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _login(stub)
-    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
-
-    assert main(["bazel", "setup", "--repo", "o/r", "--json"]) == 0
-
-    notes = json.loads(capsys.readouterr().out)["data"]["notes"]
-    assert not any(bazel.CACHE_URL_ENV in note for note in notes)
-
-
 # --- real Bazel ------------------------------------------------------------------------
 
 
-class StubGateway:
-    """A Bazel HTTP cache that, like the gateway, answers 401 ``invalid_token`` to bad tokens."""
+class WritableCache:
+    """A plain Bazel HTTP cache that keeps what Bazel uploads, to fill the fake Celesto."""
 
     def __init__(self) -> None:
-        self.rejected: set[str] = set()
-        self.requests: list[tuple[str, str, str]] = []  # method, path, token
-        gateway = self
+        self.objects: dict[tuple[str, str], bytes] = {}
+        cache = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-            def _answer(self) -> None:
-                token = self.headers.get("Authorization", "").removeprefix("Bearer ")
-                gateway.requests.append((self.command, self.path, token))
-                length = int(self.headers.get("Content-Length", "0"))
-                if length:
-                    self.rfile.read(length)
-                if not token or token in gateway.rejected:
-                    self.send_response(401)
-                    self.send_header("WWW-Authenticate", 'Bearer error="invalid_token"')
-                else:
-                    self.send_response(404 if self.command == "GET" else 200)
+            def _key(self) -> tuple[str, str]:
+                area, _slash, hash_ = self.path.strip("/").partition("/")
+                return area, hash_
+
+            def do_GET(self) -> None:  # noqa: N802
+                data = cache.objects.get(self._key())
+                self.send_response(404 if data is None else 200)
+                self.send_header("Content-Length", str(len(data or b"")))
+                self.end_headers()
+                self.wfile.write(data or b"")
+
+            def do_PUT(self) -> None:  # noqa: N802
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                cache.objects[self._key()] = body
+                self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-            do_GET = do_PUT = _answer  # noqa: N815
-
+        ThreadingHTTPServer.request_queue_size = 256
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
-@pytest.fixture
-def gateway() -> Iterator[StubGateway]:
-    server = StubGateway()
-    yield server
-    server.server.shutdown()
-    server.server.server_close()
-
-
 @pytest.mark.skipif(
     not os.environ.get("CELESTO_TEST_REAL_BAZEL") or os.name == "nt",
-    reason="runs a real Bazel build; set CELESTO_TEST_REAL_BAZEL=1 with bazel on PATH",
+    reason="runs real Bazel builds; set CELESTO_TEST_REAL_BAZEL=1 with bazel on PATH",
 )
-def test_real_bazel_asks_again_after_a_rejected_token(
-    stub: StubCelesto, gateway: StubGateway, tmp_path: Path
-) -> None:
-    """Bazel runs the helper again after the cache's 401 and retries with the new token."""
-    bazel_binary = shutil.which("bazel")
+def test_real_bazel_reads_the_cache_through_the_local_proxy(tmp_path: Path, port: int) -> None:
+    """A clean build is all remote cache hits, read through the proxy the helper starts.
+
+    The first build fills a plain cache; its objects become the fake Celesto's.
+    The second build uses the lines 'celesto bazel setup' writes, at --jobs=200.
+    Set CELESTO_TEST_BAZEL_DISTDIR to a --distdir for Bazel's own dependencies.
+    """
+    from tests.cli._bazel_fakes import FakeCelesto
+
+    bazel_binary = shutil.which("bazelisk") or shutil.which("bazel")
     assert bazel_binary, "bazel is not on PATH"
     home = tmp_path / "home"
-    _saved_login(home, stub)
-    original_user_token = stub.user_token
-    issued_cache_tokens: list[str] = []
-
-    def reject_the_first_token(authorization: str, body: str) -> tuple[int, dict[str, Any]]:
-        status, payload = original_user_token(authorization, body)
-        issued_cache_tokens.append(payload["token"])
-        if len(issued_cache_tokens) == 1:
-            gateway.rejected.add(payload["token"])
-        return status, payload
-
-    stub.user_token = reject_the_first_token  # type: ignore[method-assign]
-    helper = tmp_path / "helper"
-    helper.write_text(
-        "#!/bin/sh\n"
-        f"HOME={shlex.quote(str(home))} CELESTO_API_KEY= CELESTO_BAZEL_CACHE_URL={gateway.url} "
-        f"exec {shlex.quote(sys.executable)} -c "
-        '"from celesto.cli.bazel import credential_helper_main; '
-        'raise SystemExit(credential_helper_main())" "$@"\n'
-    )
-    helper.chmod(0o755)
     workspace = tmp_path / "ws"
     workspace.mkdir()
     (workspace / "MODULE.bazel").write_text("")
-    (workspace / "BUILD").write_text(
-        'genrule(name = "hello", outs = ["hello.txt"], cmd = "echo hi > $@")\n'
+    small = [f"s{n}" for n in range(60)]
+    rules = [
+        f'genrule(name = "{name}", outs = ["{name}.txt"], cmd = "echo {name} > $@")'
+        for name in small
+    ]
+    # Bigger than one 16 MiB range, so the proxy reads it in parallel pieces.
+    rules.append(
+        'genrule(name = "big", outs = ["big.bin"], '
+        'cmd = "head -c 40000000 /dev/zero | tr \\"\\\\0\\" x > $@")'
     )
+    rules.append(
+        'genrule(name = "top", srcs = [' + ", ".join(f'":{n}"' for n in small) + "], "
+        'outs = ["top.txt"], cmd = "cat $(SRCS) > $@")'
+    )
+    (workspace / "BUILD").write_text("\n".join(rules) + "\n")
+    distdir = os.environ.get("CELESTO_TEST_BAZEL_DISTDIR")
+    extra = [f"--distdir={distdir}"] if distdir else []
     output_base = tmp_path / "output_base"
-    try:
-        completed = subprocess.run(
-            [
-                bazel_binary,
-                # The developer's own rc files could turn remote reads off.
-                "--ignore_all_rc_files",
-                f"--output_base={output_base}",
-                "build",
-                "//:hello",
-                f"--remote_cache={gateway.url}/CelestoAI/celesto",
-                f"--credential_helper=127.0.0.1={helper}",
-                "--credential_helper_timeout=30s",
-                "--noremote_upload_local_results",
-            ],
+    startup = [bazel_binary, "--ignore_all_rc_files", f"--output_base={output_base}"]
+
+    def build(*flags: str) -> subprocess.CompletedProcess[str]:
+        subprocess.run([*startup, "clean"], cwd=workspace, capture_output=True, check=False)
+        return subprocess.run(
+            [*startup, "build", "//:top", "//:big", *extra, *flags],
             cwd=workspace,
             capture_output=True,
             text=True,
-            timeout=600,
-            check=False,
-        )
-    finally:
-        subprocess.run(
-            [bazel_binary, "--ignore_all_rc_files", f"--output_base={output_base}", "shutdown"],
-            cwd=workspace,
-            capture_output=True,
-            timeout=120,
+            timeout=900,
             check=False,
         )
 
-    assert completed.returncode == 0, completed.stderr[-2000:]
-    assert len(issued_cache_tokens) == 2
-    first, second = gateway.requests[:2]
-    # The same lookup, first with the token the cache refused, then with the new one.
-    assert first[0] == second[0] == "GET"
-    assert first[1] == second[1]
-    assert first[1].startswith("/CelestoAI/celesto/ac/")
-    assert (first[2], second[2]) == tuple(issued_cache_tokens)
+    writable = WritableCache()
+    fake = FakeCelesto()
+    try:
+        filled = build(f"--remote_cache={writable.url}", "--remote_upload_local_results")
+        assert filled.returncode == 0, filled.stderr[-3000:]
+        fake.objects = dict(writable.objects)
+        home.mkdir(exist_ok=True)
+        (home / ".celesto").mkdir(exist_ok=True)
+        (home / ".celesto" / "credentials").write_text(
+            json.dumps({"api_key": API_KEY, "email": "", "base_url": fake.base_url})
+        )
+        helper = tmp_path / "helper"
+        helper.write_text(
+            "#!/bin/sh\n"
+            f"HOME={shlex.quote(str(home))} CELESTO_API_KEY= "
+            f"exec {shlex.quote(sys.executable)} -c "
+            '"from celesto.cli.bazel import credential_helper_main; '
+            'raise SystemExit(credential_helper_main())" "$@"\n'
+        )
+        helper.chmod(0o755)
+        lines = bazel.bazelrc_lines(REPO, port=port, helper=str(helper))
+        flags = [line.removeprefix("build ") for line in lines]
+        completed = build(*flags, "--jobs=200")
+    finally:
+        subprocess.run([*startup, "shutdown"], cwd=workspace, capture_output=True, check=False)
+        writable.server.shutdown()
+        fake.close()
+
+    assert completed.returncode == 0, completed.stderr[-3000:]
+    actions = len(small) + 2
+    assert f"{actions} remote cache hit" in completed.stderr, completed.stderr[-3000:]
+    assert "Remote Cache:" not in completed.stderr, completed.stderr[-3000:]
+    assert fake.trades == [REPO]
+    big = workspace / "bazel-bin" / "big.bin"
+    assert big.stat().st_size == 40_000_000
+    big_ranges = [rng for _entry, rng in fake.ranges if rng.startswith("bytes=16777216-")]
+    assert big_ranges, "the big output was not read in ranges"
