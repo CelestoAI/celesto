@@ -322,10 +322,10 @@ class CacheClient:
             limits=httpx.Limits(max_connections=256, max_keepalive_connections=64),
         )
         self._lock = threading.Lock()
-        # Keyed by (login, repository): a new login never reuses an old login's token.
-        self._tokens: dict[tuple[str, str], _Token] = {}
-        self._token_locks: dict[tuple[str, str], threading.Lock] = {}
-        self._failed: dict[tuple[str, str], float] = {}
+        # Keyed by (API key, API URL, repository): a new login never reuses an old login's token.
+        self._tokens: dict[tuple[str, str, str], _Token] = {}
+        self._token_locks: dict[tuple[str, str, str], threading.Lock] = {}
+        self._failed: dict[tuple[str, str, str], float] = {}
 
     def close(self) -> None:
         self.http.close()
@@ -345,7 +345,7 @@ class CacheClient:
             api_key, base_url = bazel.celesto_api_key()
         except bazel.BazelError as exc:
             raise Miss(str(exc)) from None
-        key = (hashlib.sha256(f"{api_key}\n{base_url}".encode()).hexdigest(), repository)
+        key = (api_key, base_url, repository)
         with self._lock:
             lock = self._token_locks.setdefault(key, threading.Lock())
         with lock:

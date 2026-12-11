@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import hmac
 import json
@@ -418,9 +419,17 @@ def login_fingerprint(secret: str) -> str:
         key, base_url = celesto_api_key()
     except BazelError:
         return ""
-    return hmac.new(
-        secret.encode(), f"login\n{key}\n{base_url}".encode(), hashlib.sha256
-    ).hexdigest()
+    return _derive_fingerprint(secret, key, base_url)
+
+
+@functools.lru_cache(maxsize=8)
+def _derive_fingerprint(secret: str, key: str, base_url: str) -> str:
+    # A key derivation function, salted with the secret: nothing in the health
+    # check's answer helps recover the API key. Cached, since both the helper
+    # and every health check ask.
+    return hashlib.pbkdf2_hmac(
+        "sha256", f"{key}\n{base_url}".encode(), f"celesto-login\n{secret}".encode(), 100_000
+    ).hex()
 
 
 def proxy_pid(port: int, secret: str, *, timeout: float = 1.0) -> int | None:
