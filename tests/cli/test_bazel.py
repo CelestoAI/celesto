@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import html
 import io
 import json
 import os
@@ -82,6 +84,7 @@ class StubCelesto:
         # Lose the next token response: "before_commit" or "after_commit" the rotation.
         self.lose_token_response: str | None = None
         self.trade_delay = 0.0
+        self.drip_seconds = 0.0
         self.counter = 0
         stub = self
 
@@ -133,7 +136,13 @@ class StubCelesto:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                if not stub.drip_seconds:
+                    self.wfile.write(data)
+                    return
+                for byte in data:  # a slow server: one byte at a time
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    time.sleep(stub.drip_seconds)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -282,8 +291,16 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv(bazel.CACHE_URL_ENV, raising=False)
 
 
-def _browser(monkeypatch: pytest.MonkeyPatch, visits: list[httpx.Response] | None = None) -> None:
-    """A browser that approves the consent page at once."""
+def _browser(
+    monkeypatch: pytest.MonkeyPatch, visits: list[httpx.Response] | None = None
+) -> list[threading.Thread]:
+    """A browser that approves the consent page at once.
+
+    Returns its worker threads: join them before reading ``visits``, since
+    the CLI finishes once the callback arrives, maybe before the browser
+    has read the reply.
+    """
+    workers: list[threading.Thread] = []
 
     def open_url(url: str) -> bool:
         def visit() -> None:
@@ -291,10 +308,19 @@ def _browser(monkeypatch: pytest.MonkeyPatch, visits: list[httpx.Response] | Non
             if visits is not None:
                 visits.append(response)
 
-        threading.Thread(target=visit, daemon=True).start()
+        worker = threading.Thread(target=visit, daemon=True)
+        workers.append(worker)
+        worker.start()
         return True
 
     monkeypatch.setattr(webbrowser, "open", open_url)
+    return workers
+
+
+def _join(workers: list[threading.Thread]) -> None:
+    for worker in workers:
+        worker.join(timeout=10)
+        assert not worker.is_alive()
 
 
 def _login(stub: StubCelesto) -> None:
@@ -333,7 +359,7 @@ def test_login_runs_pkce_on_a_loopback_redirect_and_stores_tokens_0600(
     monkeypatch: pytest.MonkeyPatch, stub: StubCelesto, capsys: pytest.CaptureFixture[str]
 ) -> None:
     visits: list[httpx.Response] = []
-    _browser(monkeypatch, visits)
+    workers = _browser(monkeypatch, visits)
 
     assert main(["bazel", "login", "--base-url", stub.base_url, "--json"]) == 0
 
@@ -348,6 +374,7 @@ def test_login_runs_pkce_on_a_loopback_redirect_and_stores_tokens_0600(
     assert exchange["grant_type"] == "authorization_code"
     assert exchange["redirect_uri"] == request["redirect_uri"]
     assert 43 <= len(exchange["code_verifier"]) <= 128
+    _join(workers)
     assert visits[0].status_code == 200
 
     login = _bazel_store.read_json(_bazel_store.login_path())
@@ -364,6 +391,7 @@ def test_login_waits_past_a_redirect_with_the_wrong_state(
     monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
 ) -> None:
     statuses: list[int] = []
+    workers: list[threading.Thread] = []
 
     def open_url(url: str) -> bool:
         redirect_uri = parse_qs(urlsplit(url).query)["redirect_uri"][0]
@@ -373,12 +401,14 @@ def test_login_waits_past_a_redirect_with_the_wrong_state(
             statuses.append(forged.status_code)
             statuses.append(httpx.get(url, follow_redirects=True, timeout=10).status_code)
 
-        threading.Thread(target=visit, daemon=True).start()
+        workers.append(threading.Thread(target=visit, daemon=True))
+        workers[-1].start()
         return True
 
     monkeypatch.setattr(webbrowser, "open", open_url)
 
     assert main(["bazel", "login", "--base-url", stub.base_url, "--json"]) == 0
+    _join(workers)
     assert statuses == [404, 200]
     assert [form["code"] for form in stub.token_forms] != ["stolen"]
 
@@ -400,9 +430,9 @@ def test_login_reports_a_cancelled_consent(
 def test_login_times_out_without_a_redirect(
     monkeypatch: pytest.MonkeyPatch, stub: StubCelesto, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(webbrowser, "open", lambda url: False)
-
-    code = bazel.run_login(base_url=stub.base_url, open_browser=True, timeout=0.2, json_output=True)
+    code = bazel.run_login(
+        base_url=stub.base_url, open_browser=False, timeout=0.2, json_output=True
+    )
 
     assert code == 1
     captured = capsys.readouterr()
@@ -467,6 +497,83 @@ def test_login_and_logout_report_a_broken_store(
     assert error["code"] == "credentials_store_error"
     assert "celesto bazel login" in error["message"]
     assert opened == []
+
+
+def test_login_finishes_when_the_browser_hangs_up_before_the_reply(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
+) -> None:
+    def reply_fails(text: str, quote: bool = True) -> str:
+        raise ConnectionResetError("the browser closed the connection")
+
+    def open_url(url: str) -> bool:
+        # The reply never comes: this browser hung up.
+        with contextlib.suppress(httpx.HTTPError):
+            httpx.get(url, follow_redirects=True, timeout=10)
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", open_url)
+    monkeypatch.setattr(html, "escape", reply_fails)
+    codes: list[int] = []
+    login = threading.Thread(
+        target=lambda: codes.append(
+            bazel.run_login(base_url=stub.base_url, open_browser=True, timeout=5, json_output=True)
+        ),
+        daemon=True,
+    )
+    login.start()
+    login.join(timeout=20)
+
+    assert codes == [0]
+
+
+def test_login_does_not_wait_for_a_browser_that_blocks(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
+) -> None:
+    """On Unix, webbrowser.open() can hold until a text-mode browser exits."""
+    release = threading.Event()
+
+    def open_url(url: str) -> bool:
+        threading.Thread(
+            target=lambda: httpx.get(url, follow_redirects=True, timeout=10), daemon=True
+        ).start()
+        release.wait(30)
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", open_url)
+    codes: list[int] = []
+    login = threading.Thread(
+        target=lambda: codes.append(
+            bazel.run_login(base_url=stub.base_url, open_browser=True, timeout=5, json_output=True)
+        ),
+        daemon=True,
+    )
+    try:
+        login.start()
+        login.join(timeout=20)
+        assert codes == [0]
+    finally:
+        release.set()
+
+
+def test_login_checks_where_it_will_save_before_opening_the_browser(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _bazel_store.login_path().mkdir(parents=True)
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+
+    assert main(["bazel", "login", "--json"]) == 1
+
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "credentials_store_error"
+    assert opened == []
+
+
+@pytest.mark.parametrize("base_url", ["https://[bad", "https://api.celesto.ai:99999"])
+def test_login_reports_a_malformed_base_url(
+    base_url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["bazel", "login", "--base-url", base_url, "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_configuration"
 
 
 def test_login_refuses_remote_plaintext_http(capsys: pytest.CaptureFixture[str]) -> None:
@@ -654,6 +761,31 @@ def test_a_refresh_lost_after_celesto_rotated_it_ends_in_a_clear_login_error(
     assert (code, out) == (1, "")
     assert "Run 'celesto bazel login'" in err
     assert stub.revoked_login is True
+
+
+def test_helper_gives_up_on_an_answer_sent_slowly(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
+) -> None:
+    """httpx limits each read, not the whole call; the helper must stop at its budget."""
+    monkeypatch.setattr(bazel, "HELPER_BUDGET", 1.0, raising=False)
+    _login(stub)
+    stub.drip_seconds = 0.1
+
+    started = time.monotonic()
+    code, out, err = _helper()
+
+    assert time.monotonic() - started < 2.0
+    assert (code, out) == (1, "")
+    assert "took too long" in err
+
+
+def test_helper_reports_a_malformed_uri(stub: StubCelesto) -> None:
+    _login(stub)
+
+    code, out, err = _helper("https://[bazel.celesto.ai/o/r/cas/x")
+
+    assert (code, out) == (1, "")
+    assert "not valid" in err
 
 
 def test_concurrent_helpers_use_a_refresh_token_only_once(stub: StubCelesto, clock: Clock) -> None:
@@ -890,6 +1022,7 @@ def test_repository_from_cache_uri_rejects(uri: str) -> None:
         ("https://github.com/CelestoAI", None),
         ("https://github.com/CelestoAI/celesto/tree/main", None),
         ("/srv/git/celesto.git", None),
+        ("https://[bad/owner/repo.git", None),
         ("", None),
     ],
 )
@@ -1010,6 +1143,58 @@ def test_setup_rejects_a_bad_repo_name(capsys: pytest.CaptureFixture[str]) -> No
 def test_setup_file_needs_write(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["bazel", "setup", "--file", "x.bazelrc", "--json"]) == 2
     assert "--file needs --write" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "value", ["https://[bad", "https://cache.example.test/proxy", "https://cache.example.test:0x"]
+)
+def test_setup_reports_a_bad_cache_url_override(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    monkeypatch.setenv(bazel.CACHE_URL_ENV, value)
+
+    assert main(["bazel", "setup", "--repo", "o/r", "--json"]) == 1
+
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "invalid_configuration"
+    assert bazel.CACHE_URL_ENV in error["message"]
+
+
+def test_setup_write_keeps_the_file_when_the_write_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "user.bazelrc"
+    target.write_text("build --config=mine\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
+
+    def fail(*args: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "replace", fail)
+
+    assert main(["bazel", "setup", "--repo", "o/r", "--write", "--json"]) == 1
+
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "write_failed"
+    assert target.read_text() == "build --config=mine\n"
+    assert [path.name for path in tmp_path.iterdir()] == ["user.bazelrc"]
+
+
+def test_setup_write_follows_a_symlinked_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = tmp_path / "dotfiles" / "user.bazelrc"
+    real.parent.mkdir()
+    real.write_text("")
+    (tmp_path / "user.bazelrc").symlink_to(real)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
+
+    assert main(["bazel", "setup", "--repo", "o/r", "--write", "--json"]) == 0
+
+    capsys.readouterr()
+    assert (tmp_path / "user.bazelrc").is_symlink()
+    assert bazel.BLOCK_BEGIN in real.read_text()
 
 
 def test_setup_uses_the_cache_url_override(

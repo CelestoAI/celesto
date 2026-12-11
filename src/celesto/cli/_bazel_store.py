@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import time
 from collections.abc import Iterator
@@ -106,9 +107,15 @@ def locked(timeout: float | None = None) -> Iterator[None]:
             os.write(fd, b"0")
         deadline = None if timeout is None else time.monotonic() + timeout
         while not _try_lock(fd):
-            if deadline is not None and time.monotonic() >= deadline:
+            if deadline is None:
+                time.sleep(0.02)
+                continue
+            left = deadline - time.monotonic()
+            if left <= 0:
                 raise LockTimeoutError
-            time.sleep(0.02)
+            time.sleep(min(0.02, left))
+            if time.monotonic() >= deadline:
+                raise LockTimeoutError
         try:
             yield
         finally:
@@ -129,15 +136,36 @@ def read_json(path: Path) -> dict[str, Any] | None:
 def write_json(path: Path, data: dict[str, Any]) -> None:
     """Replace ``path`` with ``data``, created at 0600."""
     _ensure_dir()
+    replace_text(path, json.dumps(data, indent=2), mode=0o600)
+
+
+def replace_text(path: Path, text: str, *, mode: int | None = None) -> None:
+    """Replace ``path`` atomically, so a failed write leaves the old file whole.
+
+    The new file gets ``mode``, or else the old file's mode (0644 for a new one).
+    """
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            mode = 0o644
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
-        if os.name != "nt":
-            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2)
+            if os.name != "nt":
+                os.fchmod(handle.fileno(), mode)
+            handle.write(text)
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def check_writable(path: Path) -> None:
+    """Raise OSError if ``path`` exists and is not a regular file that can be replaced."""
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise OSError(f"{path} must be a regular file.")
+    if not os.access(path.parent, os.W_OK | os.X_OK):
+        raise PermissionError(f"Cannot write to {path.parent}.")
 
 
 def delete(path: Path) -> bool:

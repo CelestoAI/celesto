@@ -106,17 +106,45 @@ class _Budget:
     def remaining(self) -> float:
         return self.deadline - time.monotonic()
 
-    def timeout(self, minimum: float = 0.0) -> httpx.Timeout:
-        """An httpx timeout that ends the call within the budget; raise if too little is left."""
+    def require(self, minimum: float = 0.1) -> float:
+        """The seconds left, or raise if fewer than ``minimum`` are."""
         left = self.remaining()
-        if left <= max(minimum, 0.1):
-            raise BazelError(
-                "helper_timeout",
-                "Getting a Bazel cache token took too long. Check your connection; "
-                "Bazel asks again on the next build.",
-            )
-        # httpx applies each limit to each phase; connect plus read stays within ``left``.
-        return httpx.Timeout(left / 2)
+        if left <= minimum:
+            raise _helper_timeout()
+        return left
+
+    def post(self, client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
+        """POST, ending within the budget even if the server sends its answer slowly.
+
+        httpx limits each phase and each read, not the whole call, so the call
+        runs on a worker thread that is abandoned at the deadline. A lost
+        refresh answer is handled like any other (see ``_refresh``).
+        """
+        left = self.require()
+        outcome: list[httpx.Response | BaseException] = []
+
+        def call() -> None:
+            try:
+                outcome.append(client.post(url, timeout=httpx.Timeout(left), **kwargs))
+            except BaseException as exc:  # handed to the caller below
+                outcome.append(exc)
+
+        worker = threading.Thread(target=call, daemon=True)
+        worker.start()
+        worker.join(left)
+        if not outcome:
+            raise _helper_timeout()
+        if isinstance(outcome[0], BaseException):
+            raise outcome[0]
+        return outcome[0]
+
+
+def _helper_timeout() -> BazelError:
+    return BazelError(
+        "helper_timeout",
+        "Getting a Bazel cache token took too long. Check your connection; "
+        "Bazel asks again on the next build.",
+    )
 
 
 class BazelError(Exception):
@@ -193,8 +221,11 @@ def repository_from_git_remote(url: str) -> str | None:
     """Return ``owner/repo`` for a GitHub remote URL (HTTPS, SSH or scp-like), else None."""
     url = url.strip()
     if "://" in url:
-        parsed = urlsplit(url)
-        host, path = parsed.hostname or "", parsed.path
+        try:
+            parsed = urlsplit(url)
+            host, path = parsed.hostname or "", parsed.path
+        except ValueError:
+            return None
     elif match := _SCP_REMOTE.match(url):
         host, path = match["host"], match["path"]
     else:
@@ -209,27 +240,38 @@ def repository_from_git_remote(url: str) -> str | None:
 
 def _check_base_url(base_url: str) -> str:
     base_url = base_url.rstrip("/")
-    parsed = urlsplit(base_url)
+    invalid = BazelError(
+        "invalid_configuration",
+        "The Celesto API URL must use HTTPS; plain HTTP is only allowed for localhost.",
+    )
+    try:
+        parsed = urlsplit(base_url)
+        _ = parsed.port  # raises for a port that is not a number in range
+    except ValueError:
+        raise invalid from None
     local_http = parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
     if not parsed.hostname or (parsed.scheme != "https" and not local_http):
-        raise BazelError(
-            "invalid_configuration",
-            "The Celesto API URL must use HTTPS; plain HTTP is only allowed for localhost.",
-        )
+        raise invalid
     return base_url
 
 
 def cache_url() -> str:
     """The cache's base URL: ``$CELESTO_BAZEL_CACHE_URL`` or ``https://bazel.celesto.ai``."""
     value = os.environ.get(CACHE_URL_ENV, "").strip() or DEFAULT_CACHE_URL
+    invalid = BazelError(
+        "invalid_configuration",
+        f"{CACHE_URL_ENV} must be an HTTPS URL with no path, such as {DEFAULT_CACHE_URL}. "
+        "Unset it to use the default.",
+    )
     try:
-        return _check_base_url(value)
+        base = _check_base_url(value)
     except BazelError:
-        raise BazelError(
-            "invalid_configuration",
-            f"{CACHE_URL_ENV} must be an HTTPS URL such as {DEFAULT_CACHE_URL}. "
-            f"Unset it to use the default.",
-        ) from None
+        raise invalid from None
+    # The repository is the first two path segments, so the cache must be served at the root.
+    parts = urlsplit(base)
+    if parts.path or parts.query or parts.fragment:
+        raise invalid
+    return base
 
 
 def resource_url(base_url: str) -> str:
@@ -257,13 +299,15 @@ def _token_call(
     base_url: str,
     form: dict[str, str],
     *,
-    timeout: httpx.Timeout | None = None,
+    budget: _Budget | None = None,
 ) -> dict[str, Any]:
     """POST the token endpoint and return the stored login it yields."""
+    url = f"{base_url}/oauth/token"
     try:
-        response = client.post(
-            f"{base_url}/oauth/token", data=form, timeout=timeout or HTTP_TIMEOUT
-        )
+        if budget is None:
+            response = client.post(url, data=form)
+        else:
+            response = budget.post(client, url, data=form)
     except httpx.TransportError as exc:
         raise _transport_error(exc) from None
     if response.status_code == 400:
@@ -326,6 +370,7 @@ class _Callback:
         self.state = state
         self.result: dict[str, str] | None = None
         self.done = threading.Event()
+        self.lock = threading.Lock()
 
 
 def _callback_handler(callback: _Callback) -> type[BaseHTTPRequestHandler]:
@@ -343,17 +388,21 @@ def _callback_handler(callback: _Callback) -> type[BaseHTTPRequestHandler]:
                 # Not our redirect (a favicon, a stale tab, or someone else's state).
                 self._reply(404, "This is not the Celesto sign-in you started.")
                 return
-            if callback.done.is_set():
+            # The first matching redirect wins, and the login goes on even if
+            # the browser hangs up before it reads the reply.
+            with callback.lock:
+                first = not callback.done.is_set()
+                if first:
+                    callback.result = query
+                    callback.done.set()
+            if not first:
                 self._reply(409, "This sign-in has already finished. You can close this tab.")
-                return
-            callback.result = query
-            if "code" in query:
+            elif "code" in query:
                 self._reply(
                     200, "You are signed in. You can close this tab and return to the terminal."
                 )
             else:
                 self._reply(400, "Sign-in did not finish. Return to the terminal for details.")
-            callback.done.set()
 
         def _reply(self, status: int, message: str) -> None:
             body = (
@@ -410,13 +459,19 @@ def _browser_login(
             "to your organization's Bazel cache.",
             file=notice,
         )
-        opened = open_browser and webbrowser.open(authorize_url)
         print(
-            ("If your browser did not open, visit:" if opened else "Open this URL to sign in:")
+            (
+                "If your browser does not open, visit:"
+                if open_browser
+                else "Open this URL to sign in:"
+            )
             + f"\n\n  {authorize_url}\n",
             file=notice,
             flush=True,
         )
+        if open_browser:
+            # On Unix a text-mode browser can hold webbrowser.open() until it exits.
+            threading.Thread(target=webbrowser.open, args=(authorize_url,), daemon=True).start()
         if not callback.done.wait(timeout):
             raise BazelError(
                 "login_timeout",
@@ -486,7 +541,7 @@ def _refresh(client: httpx.Client, login: dict[str, Any], budget: _Budget) -> di
     to retry, without leaving the grant's unreceived refresh token alive.
     """
     base_url = _check_base_url(login["base_url"])
-    timeout = budget.timeout(minimum=REFRESH_MIN_BUDGET)
+    budget.require(REFRESH_MIN_BUDGET)
     fresh = _token_call(
         client,
         base_url,
@@ -496,7 +551,7 @@ def _refresh(client: httpx.Client, login: dict[str, Any], budget: _Budget) -> di
             "client_id": CLIENT_ID,
             "resource": login["resource"],
         },
-        timeout=timeout,
+        budget=budget,
     )
     # The old refresh token is spent; losing the new one would end the login.
     store.write_json(store.login_path(), fresh)
@@ -545,11 +600,11 @@ def _trade(
     """Trade the OAuth access token for a cache token for ``repository``."""
     base_url = _check_base_url(login["base_url"])
     try:
-        response = client.post(
+        response = budget.post(
+            client,
             f"{base_url}/v1/ci-cache/bazel/user-token",
             json={"repository": repository},
             headers={"Authorization": f"Bearer {login['access_token']}"},
-            timeout=budget.timeout(),
         )
     except httpx.TransportError as exc:
         raise _transport_error(exc) from None
@@ -616,17 +671,12 @@ def _rfc3339(timestamp: float) -> str:
     return datetime.fromtimestamp(int(timestamp), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _same_origin(uri: str, base: str) -> bool:
-    def origin(url: str) -> tuple[str, str, int | None]:
-        parts = urlsplit(url)
-        scheme = parts.scheme.lower()
-        default = {"https": 443, "http": 80}.get(scheme)
-        return scheme, (parts.hostname or "").lower(), parts.port or default
-
-    try:
-        return origin(uri) == origin(base)
-    except ValueError:
-        return False
+def _origin(url: str) -> tuple[str, str, int | None]:
+    """Scheme, host and port of ``url``; raises ValueError for a URL that does not parse."""
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    default = {"https": 443, "http": 80}.get(scheme)
+    return scheme, (parts.hostname or "").lower(), parts.port or default
 
 
 def run_credential_helper(
@@ -666,12 +716,20 @@ def run_credential_helper(
                 "on standard input. Bazel sends this; run the helper through Bazel.",
             )
         base = cache_url()
-        if not _same_origin(uri, base):
+        try:
+            requested = _origin(uri)
+        except ValueError:
+            raise BazelError(
+                "invalid_request",
+                "Bazel asked for credentials for a URL that is not valid. "
+                "Check --remote_cache; 'celesto bazel setup' prints the right lines.",
+            ) from None
+        if requested != _origin(base):
             # A helper configured without a scope is asked about every host.
             # Never send a cache token there; let Bazel go on without one.
             print(
-                f"{prefix}Not sending a Celesto token to {urlsplit(uri).hostname or 'that URL'}. "
-                f"Scope the helper with --credential_helper={urlsplit(base).hostname}=...",
+                f"{prefix}Not sending a Celesto token to {requested[1] or 'that URL'}. "
+                f"Scope the helper with --credential_helper={_origin(base)[1]}=...",
                 file=stderr,
             )
             stdout.write(json.dumps({"headers": {}}) + "\n")
@@ -741,7 +799,7 @@ def run_login(*, base_url: str, open_browser: bool, timeout: float, json_output:
         base_url = _check_base_url(base_url)
         # Find a broken store before the browser, not after.
         with store.locked():
-            pass
+            store.check_writable(store.login_path())
         login = _browser_login(
             base_url, open_browser=open_browser, timeout=timeout, notice=sys.stderr
         )
@@ -885,6 +943,7 @@ def bazelrc_lines(repository: str, *, base: str, helper: str) -> list[str]:
 
 
 def _write_block(path: Path, lines: list[str]) -> None:
+    path = path.resolve()  # write through a symbolic link rather than replace it
     block = "\n".join([BLOCK_BEGIN, *lines, BLOCK_END]) + "\n"
     try:
         existing = path.read_text(encoding="utf-8")
@@ -900,7 +959,7 @@ def _write_block(path: Path, lines: list[str]) -> None:
             else ("\n" if existing.endswith("\n") else "\n\n")
         )
         updated = existing + separator + block
-    path.write_text(updated, encoding="utf-8")
+    store.replace_text(path, updated)
 
 
 def run_setup(*, repository: str | None, write: bool, file: str | None, json_output: bool) -> int:
