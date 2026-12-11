@@ -24,7 +24,7 @@ straight from storage. Bazel never sees the API key or a cache token.
 
 ``credential-helper`` implements Bazel's credential helper protocol for that
 proxy: it makes sure the proxy is running (starting it if not) and answers
-with the per-user secret the proxy requires, so other users of a shared
+with a login-specific credential the proxy requires, so other users of a shared
 machine cannot read through it. Bazel fails the whole build when a helper
 fails, so every problem is a warning on stderr and an answer with no
 headers; the proxy then refuses Bazel, and Bazel builds without the cache.
@@ -68,8 +68,6 @@ DEFAULT_BASE_URL = "https://api.celesto.ai"
 PROXY_HOST = "127.0.0.1"
 HELPER_EXECUTABLE = "celesto-bazel-credential-helper"
 
-# Bazel asks the helper again after this, which restarts a proxy that went idle.
-HELPER_ANSWER_SECONDS = 600
 # Everything one helper run does, starting the proxy included. Bazel kills a
 # helper after --credential_helper_timeout (10 s by default).
 HELPER_BUDGET = 7.0
@@ -238,13 +236,16 @@ def http_client(**kwargs: Any) -> httpx.Client:
     through SystemConfiguration, which can hang a background process.
     """
     limits = kwargs.get("limits", httpx.Limits())
+    verify = httpx.create_ssl_context(trust_env=True)
     mounts: dict[str, httpx.HTTPTransport | None] = {}
     proxies = urllib.request.getproxies_environment()
     for scheme in ("http", "https", "all"):
         url = proxies.get(scheme)
         if url:
             proxy = url if "://" in url else f"http://{url}"
-            mounts[f"{scheme}://"] = httpx.HTTPTransport(proxy=proxy, limits=limits)
+            mounts[f"{scheme}://"] = httpx.HTTPTransport(
+                proxy=proxy, limits=limits, verify=verify, trust_env=False
+            )
     if mounts:
         for host in proxies.get("no", "").split(","):
             host = host.strip()
@@ -254,7 +255,7 @@ def http_client(**kwargs: Any) -> httpx.Client:
             if host:
                 pattern = f"all://*{host}" if host.startswith(".") else f"all://{host}"
                 mounts[pattern] = None
-    return httpx.Client(trust_env=False, mounts=mounts, **kwargs)
+    return httpx.Client(trust_env=False, verify=verify, mounts=mounts, **kwargs)
 
 
 def celesto_api_key() -> tuple[str, str]:
@@ -313,13 +314,15 @@ def _error_code(response: httpx.Response) -> str | None:
     return code if isinstance(code, str) else None
 
 
-def cache_token(repository: str, budget: _Budget | None = None) -> dict[str, Any]:
+def cache_token(
+    repository: str, budget: _Budget | None = None, *, login: tuple[str, str] | None = None
+) -> dict[str, Any]:
     """Trade the API key for a new ``{"token", "expires_at"}`` for ``repository``.
 
     Always a new token; see the module docstring for why nothing is cached here.
     """
     budget = budget or _Budget(HELPER_BUDGET)
-    api_key, base_url = celesto_api_key()
+    api_key, base_url = login or celesto_api_key()
     with http_client(follow_redirects=False) as client:
         try:
             response = budget.post(
@@ -407,6 +410,12 @@ def _port_taken(port: int) -> BazelError:
         f"Another program is using 127.0.0.1:{port}, so the Celesto Bazel cache proxy cannot "
         "run there. Pick a free port with 'celesto bazel setup --port PORT --write'.",
     )
+
+
+def cache_credential(secret: str, fingerprint: str) -> str:
+    # The public health endpoint signs arbitrary UTF-8 nonces. Keep these
+    # messages outside that domain, even for an empty (logged out) login.
+    return hmac.digest(secret.encode(), b"\xffcache:" + fingerprint.encode(), "sha256").hex()
 
 
 def login_fingerprint(secret: str) -> str:
@@ -577,7 +586,7 @@ def _spawn_proxy(port: int) -> None:
 
 
 def ensure_proxy(port: int, budget: _Budget) -> tuple[str, int]:
-    """Start this user's proxy on ``port`` if it is not running. Returns ``(secret, pid)``.
+    """Start this user's proxy on ``port`` if it is not running. Returns ``(credential, pid)``.
 
     A running proxy that would read the cache with another login (another
     ``CELESTO_API_KEY``) is replaced by one started with this process's login.
@@ -590,15 +599,16 @@ def ensure_proxy(port: int, budget: _Budget) -> tuple[str, int]:
         raise _proxy_dir_error(exc) from None
     assert secret is not None
     mine = login_fingerprint(secret)
+    credential = cache_credential(secret, mine)
     health = _patient_health(port, secret, budget)
     if health is not None and hmac.compare_digest(health[1], mine):
-        return secret, health[0]
+        return credential, health[0]
     try:
         with _start_lock(port, budget):
             health = _patient_health(port, secret, budget)
             if health is not None:
                 if hmac.compare_digest(health[1], mine):
-                    return secret, health[0]
+                    return credential, health[0]
                 _stop_proxy(port, secret, health[0], seconds=max(budget.remaining() - 1, 0.5))
             _spawn_proxy(port)
             while True:
@@ -613,7 +623,7 @@ def ensure_proxy(port: int, budget: _Budget) -> tuple[str, int]:
                         raise
                     continue  # still starting up
                 if pid is not None:
-                    return secret, pid
+                    return credential, pid
     except OSError as exc:
         raise _proxy_dir_error(exc) from None
     raise BazelError(
@@ -658,8 +668,9 @@ def run_credential_helper(
 
     def answer(headers: dict[str, list[str]]) -> int:
         body: dict[str, Any] = {"headers": headers}
-        if headers:
-            body["expires"] = _rfc3339(_now() + HELPER_ANSWER_SECONDS)
+        # Bazel caches even empty answers by URI across builds. Each build
+        # must check the listener and the current login again.
+        body["expires"] = _rfc3339(_now())
         stdout.write(json.dumps(body) + "\n")
         stdout.flush()
         return 0
@@ -696,11 +707,11 @@ def run_credential_helper(
         )
         return answer({})
     try:
-        secret, _pid = ensure_proxy(port, budget)
+        credential, _pid = ensure_proxy(port, budget)
     except BazelError as exc:
         print(f"{prefix}{exc} Building without the Celesto cache.", file=stderr)
         return answer({})
-    return answer({"Authorization": [f"Bearer {secret}"]})
+    return answer({"Authorization": [f"Bearer {credential}"]})
 
 
 def credential_helper_main(argv: list[str] | None = None) -> int:
@@ -759,7 +770,7 @@ def run_start(*, port: int, json_output: bool) -> int:
     """Handle ``celesto bazel start``."""
     command = "bazel.start"
     try:
-        _secret, pid = ensure_proxy(port, _Budget(15.0))
+        _credential, pid = ensure_proxy(port, _Budget(15.0))
     except BazelError as exc:
         return _fail(command, exc, json_output=json_output)
     if json_output:

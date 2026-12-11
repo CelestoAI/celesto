@@ -31,8 +31,8 @@ from typing import Any
 import httpx
 import pytest
 
-from celesto.cli import _credentials, bazel_proxy
-from tests.cli._bazel_fakes import API_KEY, Answer, FakeCelesto, action_result, sha
+from celesto.cli import _credentials, bazel, bazel_proxy
+from tests.cli._bazel_fakes import API_KEY, Answer, FakeCelesto, _field, action_result, digest, sha
 
 REPO = "CelestoAI/celesto"
 SECRET = secrets.token_urlsafe(32)
@@ -54,6 +54,10 @@ def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.delenv("CELESTO_API_KEY", raising=False)
 
 
+def _credential() -> str:
+    return bazel.cache_credential(SECRET, bazel.login_fingerprint(SECRET))
+
+
 class Running:
     def __init__(self, server: bazel_proxy.ProxyServer, thread: threading.Thread) -> None:
         self.server = server
@@ -61,6 +65,8 @@ class Running:
         self.url = f"http://127.0.0.1:{server.port}"
 
     def get(self, path: str, secret: str | None = SECRET) -> httpx.Response:
+        if secret == SECRET:
+            secret = _credential()
         headers = {"Authorization": f"Bearer {secret}"} if secret else {}
         return httpx.get(f"{self.url}{path}", headers=headers, timeout=30)
 
@@ -276,9 +282,10 @@ def test_downloads_bazel_hangs_up_on_give_their_slots_back(
 
     monkeypatch.setattr(bazel_proxy._Handler, "_send_head", hang_up)
 
-    while hang_ups > 0:
+    for remaining in reversed(range(hang_ups)):
         with contextlib.suppress(httpx.HTTPError):  # the proxy closes the connection
             proxy.get(_cas(hash_))
+        assert hang_ups == remaining
     response = proxy.get(_cas(hash_))
 
     assert (response.status_code, response.content) == (200, data)
@@ -298,9 +305,10 @@ def test_an_action_result_is_served_when_its_outputs_are_cached(
     outputs = [b"output one", b"output two"]
     for output in outputs:
         fake.add("cas", output)
-    fake.add("cas", b"a tree")
+    tree = _field(1, b"")
+    fake.add("cas", tree)
     fake.add("cas", b"stdout text")
-    result = action_result(outputs, tree=b"a tree", stdout=b"stdout text")
+    result = action_result(outputs, tree=tree, stdout=b"stdout text")
     hash_ = fake.add("ac", result)
 
     response = proxy.get(_ac(hash_))
@@ -308,8 +316,24 @@ def test_an_action_result_is_served_when_its_outputs_are_cached(
     assert (response.status_code, response.content) == (200, result)
     batch = [body for route, body in fake.calls if route == "bazel/batch-lookup"]
     assert batch == [
-        {"hashes": [sha(b"output one"), sha(b"output two"), sha(b"a tree"), sha(b"stdout text")]}
+        {"hashes": [sha(b"output one"), sha(b"output two"), sha(tree), sha(b"stdout text")]}
     ]
+
+
+@pytest.mark.parametrize("missing", [b"root", b"child", None])
+def test_tree_files_must_be_present(
+    proxy: Running, fake: FakeCelesto, missing: bytes | None
+) -> None:
+    tree = b""
+    for field, data in [(1, b"root"), (2, b"child"), (2, b"")]:
+        tree += _field(field, _field(1, _field(2, digest(data))))
+        if data and data != missing:
+            fake.add("cas", data)
+    fake.add("cas", tree)
+    result = action_result([], tree=tree)
+    response = proxy.get(_ac(fake.add("ac", result)))
+    assert response.status_code == (404 if missing else 200)
+    assert proxy.server.piece_slots._value == bazel_proxy.PIECES_IN_FLIGHT
 
 
 def test_an_action_result_with_an_evicted_output_is_a_miss(
@@ -442,7 +466,7 @@ def test_uploads_are_refused_without_reading_the_body(
     proxy: Running, headers: str, status: bytes
 ) -> None:
     """Someone sending a body slowly must not hold a thread or keep the proxy awake."""
-    answer = _raw_put(proxy.server.port, headers)
+    answer = _raw_put(proxy.server.port, headers.replace(SECRET, _credential()))
 
     assert status in answer.split(b"\r\n")[0]
     assert b"Connection: close" in answer
@@ -453,7 +477,7 @@ def test_uploads_are_refused(proxy: Running, fake: FakeCelesto) -> None:
 
     assert (
         httpx.put(
-            url, content=b"x" * 100, headers={"Authorization": f"Bearer {SECRET}"}
+            url, content=b"x" * 100, headers={"Authorization": f"Bearer {_credential()}"}
         ).status_code
         == 403
     )
@@ -544,3 +568,72 @@ def test_a_symlinked_folder_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(OSError, match="symbolic link"):
         bazel_proxy.load_secret(create=True)
+
+
+@pytest.mark.parametrize(
+    ("status", "size", "chunks", "expected"),
+    [(200, 8, [], None), (206, 8, [b"1234", b"5"], None), (200, 4, [b"1234"], b"1234")],
+)
+def test_storage_stops_reading_at_the_piece_limit(
+    proxy: Running,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    size: int,
+    chunks: list[bytes],
+    expected: bytes | None,
+) -> None:
+    def body() -> Iterator[bytes]:
+        yield from chunks
+        if expected is None:
+            pytest.fail("read past the piece limit")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, content=body())
+
+    client = proxy.server.client
+    download = bazel_proxy._Download(
+        {"sizeBytes": size, "entryId": 1, "url": "https://storage.example/object", "expiresIn": 60}
+    )
+    with httpx.Client(transport=httpx.MockTransport(respond)) as http:
+        monkeypatch.setattr(client, "http", http)
+        if expected is None:
+            with pytest.raises(bazel_proxy.Miss):
+                client.piece(REPO, download, 0, 3)
+        else:
+            assert client.piece(REPO, download, 0, 3) == expected
+
+
+def test_trade_uses_the_login_captured_before_the_lock(
+    proxy: Running, fake: FakeCelesto, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trade = bazel.cache_token
+
+    def switch_login(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        _credentials.write_credentials(api_key="celesto_sk_new", email="", base_url=fake.base_url)
+        return trade(*args, **kwargs)
+
+    monkeypatch.setattr(bazel, "cache_token", switch_login)
+    assert proxy.get(_cas(fake.add("cas", b"data"))).status_code == 200
+    assert fake.trade_keys == [API_KEY]
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_action_holds_a_slot_until_sent(
+    proxy: Running, fake: FakeCelesto, monkeypatch: pytest.MonkeyPatch, disconnect: bool
+) -> None:
+    slots = proxy.server.piece_slots
+    original = bazel_proxy._Handler._send_head
+    held = []
+
+    def send(handler: bazel_proxy._Handler, size: int) -> None:
+        held.append(bazel_proxy.PIECES_IN_FLIGHT - slots._value)
+        if disconnect:
+            raise BrokenPipeError
+        original(handler, size)
+
+    monkeypatch.setattr(bazel_proxy._Handler, "_send_head", send)
+    result = fake.add("ac", action_result([b""]))
+    with contextlib.suppress(httpx.HTTPError):
+        proxy.get(_ac(result))
+    assert held == [1]
+    assert slots._value == bazel_proxy.PIECES_IN_FLIGHT

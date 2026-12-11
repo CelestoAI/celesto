@@ -34,8 +34,8 @@ builds the action itself, and Bazel's circuit breaker, which counts errors,
 stays closed. Uploads are refused (403); ``celesto bazel setup`` turns them off.
 
 Other local users can reach 127.0.0.1, so every cache request must carry
-``Authorization: Bearer <secret>``, a random per-user secret stored 0600 in
-``~/.celesto/bazel/secret``. Bazel gets it from the credential helper, which
+a login-specific bearer credential derived from the private per-user secret
+in ``~/.celesto/bazel/secret``. Bazel gets it from the credential helper, which
 first checks that the program on the port is this proxy: ``/_celesto/health``
 answers an HMAC of a fresh nonce under the secret, which only the owner's proxy
 can compute. The proxy exits after 30 idle minutes.
@@ -46,7 +46,9 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import contextvars
 import faulthandler
+import functools
 import hashlib
 import hmac
 import json
@@ -234,7 +236,7 @@ def _needed(digest: dict[str, Any]) -> str | None:
     return str(hash_)
 
 
-def action_result_digests(data: bytes) -> list[str]:
+def action_result_digests(data: bytes, *, trees: set[str] | None = None) -> list[str]:
     """Hashes of every non-empty blob a REAPI ``ActionResult`` names.
 
     ``output_files[].digest`` (2.2), ``output_directories[].tree_digest``
@@ -261,10 +263,30 @@ def action_result_digests(data: bytes) -> list[str]:
             _merge_digest(nested, inner_value)
         if nested is not None and (needed := _needed(nested)):
             hashes.append(needed)
+            if field == 3 and trees is not None:
+                trees.add(needed)
     for field in (6, 8):
         if field in singles and (needed := _needed(singles[field])):
             hashes.append(needed)
     return hashes
+
+
+def _messages(data: bytes, *numbers: int) -> Iterator[bytes]:
+    for field, wire, value in _fields(data):
+        if field in numbers:
+            if wire != 2 or not isinstance(value, bytes):
+                raise _UnusableError("tree field has the wrong type")
+            yield value
+
+
+def _tree_files(data: bytes) -> Iterator[str]:
+    for directory in _messages(data, 1, 2):  # Tree.root and Tree.children
+        for node in _messages(directory, 1):  # Directory.files
+            digest: dict[str, Any] = {}
+            for value in _messages(node, 2):
+                _merge_digest(digest, value)
+            if needed := _needed(digest):
+                yield needed
 
 
 # --- the cache API and storage ---------------------------------------------------------
@@ -311,6 +333,11 @@ class _Download:
         self.lock = threading.Lock()
 
 
+# Propagate the authorized login to range workers too, since a signed URL
+# refresh may need a new cache token after the saved login has changed.
+_request_login = contextvars.ContextVar[tuple[str, str] | None]("request_login", default=None)
+
+
 class CacheClient:
     """Calls the cache API and storage for the proxy, with one cache token per repository."""
 
@@ -345,6 +372,8 @@ class CacheClient:
             api_key, base_url = bazel.celesto_api_key()
         except bazel.BazelError as exc:
             raise Miss(str(exc)) from None
+        if (api_key, base_url) != _request_login.get():
+            raise Miss("login changed during request")
         key = (api_key, base_url, repository)
         with self._lock:
             lock = self._token_locks.setdefault(key, threading.Lock())
@@ -359,7 +388,9 @@ class CacheClient:
             if time.monotonic() < self._failed.get(key, 0.0):
                 raise Miss("cache token unavailable")
             try:
-                issued = bazel.cache_token(repository, bazel._Budget(LOOKUP_TIMEOUT * 2))
+                issued = bazel.cache_token(
+                    repository, bazel._Budget(LOOKUP_TIMEOUT * 2), login=(api_key, base_url)
+                )
             except bazel.BazelError as exc:
                 self._failed[key] = time.monotonic() + TOKEN_FAILURE_HOLD
                 log.warning("no cache token for %s: %s", repository, exc)
@@ -454,22 +485,29 @@ class CacheClient:
                 self._refresh_link(repository, download, url)
                 url = download.url
             try:
-                response = self.http.get(
+                with self.http.stream(
+                    "GET",
                     url,
-                    headers={"Range": f"bytes={start}-{end}"},
+                    headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"},
                     timeout=httpx.Timeout(STORAGE_TIMEOUT),
-                )
+                ) as response:
+                    status = response.status_code
+                    whole = start == 0 and end == download.size - 1
+                    if status == 206 or (status == 200 and whole):
+                        expected = end - start + 1
+                        data = bytearray()
+                        for chunk in response.iter_raw():
+                            if len(data) + len(chunk) > expected:
+                                raise Miss("storage answered too many bytes")
+                            data.extend(chunk)
+                        if len(data) != expected:
+                            raise Miss("storage answered the wrong number of bytes")
+                        return bytes(data)
+                    if status not in (400, 401, 403) or attempt:
+                        raise Miss(f"storage answered HTTP {status}")
             except httpx.HTTPError as exc:
                 raise Miss(f"storage read failed ({type(exc).__name__})") from None
-            if response.status_code in (400, 401, 403) and attempt == 0:
-                self._refresh_link(repository, download, url)
-                continue
-            whole = start == 0 and end == download.size - 1
-            if response.status_code == 206 or (response.status_code == 200 and whole):
-                if len(response.content) != end - start + 1:
-                    raise Miss("storage answered the wrong number of bytes")
-                return response.content
-            raise Miss(f"storage answered HTTP {response.status_code}")
+            self._refresh_link(repository, download, url)
         raise Miss("storage refused a fresh link")
 
 
@@ -571,9 +609,20 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _authorized(self) -> bool:
+    def _authorized(self, *, control: bool = False) -> bool:
+        from celesto.cli import bazel
+
         presented = self.headers.get("Authorization", "")
-        expected = f"Bearer {self.server.secret}"
+        secret = self.server.secret
+        if not control:
+            try:
+                login = bazel.celesto_api_key()
+            except bazel.BazelError:
+                login = None
+            _request_login.set(login)
+            fingerprint = bazel._derive_fingerprint(secret, *login) if login else ""
+            secret = bazel.cache_credential(secret, fingerprint)
+        expected = f"Bearer {secret}"
         if hmac.compare_digest(presented.encode(), expected.encode()):
             return True
         self._empty(401)
@@ -625,7 +674,7 @@ class _Handler(BaseHTTPRequestHandler):
             if urlsplit(self.path).path != STOP_PATH:
                 self._empty(404)
                 return
-            if self._authorized():
+            if self._authorized(control=True):
                 self._empty(200)
                 log.info("stop requested")
                 self.server.stop()
@@ -636,7 +685,8 @@ class _Handler(BaseHTTPRequestHandler):
             if download is None:
                 self._send_head(0)
             elif area == "ac":
-                self._serve_action_result(repository, download)
+                with self.server.piece_slots:
+                    self._serve_action_result(repository, download)
             else:
                 self._stream(repository, download)
         except Miss as exc:
@@ -657,13 +707,31 @@ class _Handler(BaseHTTPRequestHandler):
             raise Miss("action result too large to check")
         data = self.server.client.piece(repository, download, 0, download.size - 1)
         try:
-            hashes = action_result_digests(data)
+            trees: set[str] = set()
+            hashes = action_result_digests(data, trees=trees)
+            for tree in trees:
+                self._check_tree(repository, tree)
         except _UnusableError as exc:
             raise Miss(f"unusable action result: {exc}") from None
         if not self.server.client.all_present(repository, hashes):
             raise Miss("an output of the action result is no longer cached")
         self._send_head(len(data))
         self.wfile.write(data)
+
+    def _check_tree(self, repository: str, hash_: str) -> None:
+        client = self.server.client
+        tree = client.lookup(repository, "cas", hash_)
+        if tree is None or tree.size > PIECE_BYTES:
+            raise Miss("invalid or oversized output tree")
+        # Never wait for a second slot while holding the action result.
+        if not self.server.piece_slots.acquire(blocking=False):
+            raise Miss("no capacity to check output tree")
+        try:
+            data = client.piece(repository, tree, 0, tree.size - 1)
+            if not client.all_present(repository, list(_tree_files(data))):
+                raise Miss("a file in the output tree is no longer cached")
+        finally:
+            self.server.piece_slots.release()
 
     def _stream(self, repository: str, download: _Download) -> None:
         """Send the object, reading up to PARALLEL_PIECES ranges at once.
@@ -692,9 +760,8 @@ class _Handler(BaseHTTPRequestHandler):
                 if not slots.acquire(blocking=not window):
                     return
                 try:
-                    future = server.pieces.submit(
-                        client.piece, repository, download, *ranges[following]
-                    )
+                    read = functools.partial(client.piece, repository, download, *ranges[following])
+                    future = server.pieces.submit(contextvars.copy_context().run, read)
                 except BaseException:
                     slots.release()
                     raise

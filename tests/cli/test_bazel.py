@@ -360,15 +360,23 @@ def _secret() -> str:
     return secret
 
 
-def test_helper_starts_the_proxy_and_answers_with_its_secret(port: int, clock: Clock) -> None:
+def _cache_headers() -> dict[str, list[str]]:
+    secret = _secret()
+    credential = bazel.cache_credential(secret, bazel.login_fingerprint(secret))
+    return {"Authorization": [f"Bearer {credential}"]}
+
+
+def test_helper_starts_the_proxy_and_answers_with_a_login_credential(
+    port: int, clock: Clock
+) -> None:
     code, out, err = _helper(_proxy_uri(port))
 
     assert (code, err) == (0, "")
     assert out.count("\n") == 1
     secret = _secret()
     assert json.loads(out) == {
-        "headers": {"Authorization": [f"Bearer {secret}"]},
-        "expires": datetime.fromtimestamp(clock() + 600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "headers": _cache_headers(),
+        "expires": datetime.fromtimestamp(clock(), UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     pid = bazel.proxy_pid(port, secret)
     assert pid and pid != os.getpid()
@@ -383,7 +391,7 @@ def test_helper_replaces_a_proxy_started_with_another_api_key(
 ) -> None:
     """A build reads the cache with its own CELESTO_API_KEY, not the first build's."""
     monkeypatch.setenv("CELESTO_API_KEY", "celesto_sk_first")
-    assert _helper(_proxy_uri(port))[0] == 0
+    old = json.loads(_helper(_proxy_uri(port))[1])["headers"]["Authorization"][0]
     first = bazel.proxy_pid(port, _secret())
     assert _helper(_proxy_uri(port))[0] == 0
     assert bazel.proxy_pid(port, _secret()) == first
@@ -395,6 +403,15 @@ def test_helper_replaces_a_proxy_started_with_another_api_key(
     assert json.loads(out)["headers"]
     second = bazel.proxy_pid(port, _secret())
     assert second and second != first
+    assert (
+        httpx.get(_proxy_uri(port), headers={"Authorization": old}, trust_env=False).status_code
+        == 401
+    )
+    current = json.loads(out)["headers"]["Authorization"][0]
+    assert (
+        httpx.get(_proxy_uri(port), headers={"Authorization": current}, trust_env=False).status_code
+        == 404
+    )
 
 
 def test_helper_keeps_the_proxy_when_the_saved_login_changes(stub: StubCelesto, port: int) -> None:
@@ -450,6 +467,27 @@ def test_api_and_storage_calls_take_proxies_from_the_environment(
     assert mounts["all://*.internal.example"] is None
 
 
+def test_custom_ca_is_used_for_direct_and_proxied_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import ssl
+
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("https_proxy", "http://proxy.example:3128")
+    monkeypatch.setenv("no_proxy", "localhost")
+    with bazel.http_client() as client:
+        assert isinstance(client._transport, httpx.HTTPTransport)
+        direct = client._transport._pool._ssl_context
+        mounted = client._transport_for_url(httpx.URL("https://example.org"))
+        assert mounted is not client._transport
+        assert isinstance(mounted, httpx.HTTPTransport)
+        assert mounted._pool._ssl_context is direct
+        assert direct is not None
+        assert direct.verify_mode == ssl.CERT_REQUIRED
+        assert direct.get_ca_certs() == []
+
+
 def test_helpers_asked_at_once_start_one_proxy(port: int) -> None:
     results: list[tuple[int, str, str]] = []
     threads = [
@@ -460,10 +498,7 @@ def test_helpers_asked_at_once_start_one_proxy(port: int) -> None:
     for thread in threads:
         thread.join(timeout=30)
 
-    secret = _secret()
-    assert [json.loads(out)["headers"] for _code, out, _err in results] == [
-        {"Authorization": [f"Bearer {secret}"]}
-    ] * 6
+    assert [json.loads(out)["headers"] for _code, out, _err in results] == [_cache_headers()] * 6
     log = (bazel_proxy.BAZEL_DIR / "serve.log").read_text()
     assert log.count("serving the Celesto Bazel cache") == 1
 
@@ -492,7 +527,7 @@ def test_helper_never_sends_the_secret_to_another_program_on_the_port() -> None:
         server.shutdown()
         server.server_close()
 
-    assert (code, json.loads(out)) == (0, {"headers": {}})
+    assert (code, json.loads(out)["headers"]) == (0, {})
     assert "Another program is using 127.0.0.1:" in err
     assert "celesto bazel setup --port PORT --write" in err
     assert seen and all(value == "" for value in seen)
@@ -537,7 +572,7 @@ def test_helper_waits_for_a_proxy_slow_to_answer(port: int) -> None:
         server.server_close()
 
     assert (code, err) == (0, "")
-    assert json.loads(out)["headers"] == {"Authorization": [f"Bearer {secret}"]}
+    assert json.loads(out)["headers"] == _cache_headers()
     assert len(answered) >= 2
 
 
@@ -550,7 +585,7 @@ def test_helper_never_fails_the_build_when_the_proxy_cannot_start(
 
     code, out, err = _helper(_proxy_uri(port))
 
-    assert (code, json.loads(out)) == (0, {"headers": {}})
+    assert (code, json.loads(out)["headers"]) == (0, {})
     assert "did not start" in err
     assert f"celesto bazel serve --port {port}" in err
     assert "Building without the Celesto cache." in err
@@ -563,7 +598,7 @@ def test_helper_never_fails_the_build_when_its_folder_is_broken(tmp_path: Path, 
 
     code, out, err = _helper(_proxy_uri(port))
 
-    assert (code, json.loads(out)) == (0, {"headers": {}})
+    assert (code, json.loads(out)["headers"]) == (0, {})
     assert "Make it a folder you own" in err
 
 
@@ -578,7 +613,7 @@ def test_helper_never_fails_the_build_when_its_folder_is_broken(tmp_path: Path, 
 def test_helper_sends_no_secret_to_other_urls(uri: str) -> None:
     code, out, err = _helper(uri)
 
-    assert (code, json.loads(out)) == (0, {"headers": {}})
+    assert (code, json.loads(out)["headers"]) == (0, {})
     assert "Not sending the Celesto cache secret" in err
     assert not bazel_proxy.secret_path().exists()
 
@@ -622,7 +657,7 @@ def test_helper_executable_prints_only_the_response(port: int, tmp_path: Path) -
         )
         assert completed.returncode == 0, completed.stderr
         assert completed.stderr == ""
-        assert json.loads(completed.stdout)["headers"] == {"Authorization": [f"Bearer {_secret()}"]}
+        assert json.loads(completed.stdout)["headers"] == _cache_headers()
 
 
 def test_start_status_and_stop(port: int, capsys: pytest.CaptureFixture[str]) -> None:

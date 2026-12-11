@@ -122,9 +122,9 @@ Run `celesto bazel setup` without `--write` to print the lines instead. If your 
 
 ### How the proxy works
 
-When Bazel starts a build, it runs the credential helper. The helper starts the proxy if it is not running, and gives Bazel a random secret that only you can read (`~/.celesto/bazel/secret`). The proxy answers only requests that carry that secret.
+When Bazel starts a build, it runs the credential helper. The helper starts the proxy if it is not running, and gives Bazel a credential tied to your current login. The helper derives it from a private secret in `~/.celesto/bazel/secret`. The proxy rejects credentials from a different login.
 
-For each object Bazel asks for, the proxy uses the API key from `celesto auth login` (or `CELESTO_API_KEY`) to get a short-lived, read-only cache token, asks Celesto where the object is, and streams it from storage. Large objects are downloaded in parallel pieces. The key needs the dashboard's default permissions or `ci:read`; a key limited to computers is refused. The proxy reads your saved login on every request, so a new `celesto auth login` or a logout applies at once. If a build sets a different `CELESTO_API_KEY`, the helper restarts the proxy with that key.
+For each object Bazel asks for, the proxy uses the API key from `celesto auth login` (or `CELESTO_API_KEY`) to get a short-lived, read-only cache token, asks Celesto where the object is, and streams it from storage. Large objects are downloaded in parallel pieces. The key needs the dashboard's default permissions or `ci:read`; a key limited to computers is refused. The proxy reads your saved login on every request, so a new `celesto auth login` or a logout applies at once. If a build sets a different `CELESTO_API_KEY`, the helper restarts the proxy with that key. Helper answers expire immediately so Bazel checks again on the next build. If Bazel still has an answer cached from an older helper, run `bazel shutdown` before building with the new login.
 
 The cache never stops a build. When you are not logged in, Celesto cannot be reached, or an object is missing, Bazel builds that step on your laptop.
 
@@ -134,7 +134,7 @@ Bazel prints this warning on every build, because the proxy listens on plain HTT
 WARNING: Credentials are transmitted in plaintext to http://127.0.0.1:20501/...
 ```
 
-The connection never leaves your laptop, and the secret it carries only reads the cache through your own login.
+The connection never leaves your laptop, and the credential it carries only reads the cache through your own login.
 
 ### Manage the proxy
 
