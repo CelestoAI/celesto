@@ -693,10 +693,27 @@ def test_setup_uses_the_cache_url_override(
 
     assert main(["bazel", "setup", "--repo", "o/r"]) == 0
 
-    assert capsys.readouterr().out.splitlines()[:2] == [
+    captured = capsys.readouterr()
+    assert captured.out.splitlines()[:2] == [
         "build --remote_cache=https://bazel.staging.celesto.ai/o/r",
         "build --credential_helper=bazel.staging.celesto.ai=/bin/helper",
     ]
+    assert (
+        f"keep {bazel.CACHE_URL_ENV}=https://bazel.staging.celesto.ai set whenever you build"
+        in captured.err
+    )
+
+
+def test_setup_says_nothing_about_the_override_when_it_is_unset(
+    stub: StubCelesto, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _login(stub)
+    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
+
+    assert main(["bazel", "setup", "--repo", "o/r", "--json"]) == 0
+
+    notes = json.loads(capsys.readouterr().out)["data"]["notes"]
+    assert not any(bazel.CACHE_URL_ENV in note for note in notes)
 
 
 # --- real Bazel ------------------------------------------------------------------------

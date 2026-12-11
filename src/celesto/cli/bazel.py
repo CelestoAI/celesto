@@ -628,6 +628,12 @@ def run_setup(*, repository: str | None, write: bool, file: str | None, json_out
         api_login()
     except BazelError as exc:
         notes.append(str(exc))
+    if os.environ.get(CACHE_URL_ENV, "").strip():
+        notes.append(
+            f"{CACHE_URL_ENV} is set, so these lines use {base}. The helper reads it too: "
+            f"keep {CACHE_URL_ENV}={base} set whenever you build, or the helper sends no "
+            "token to this cache."
+        )
 
     target: Path | None = None
     if write:
