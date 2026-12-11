@@ -50,6 +50,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -228,6 +229,33 @@ def _check_base_url(base_url: str) -> str:
 # --- the API key ---------------------------------------------------------------
 
 
+def http_client(**kwargs: Any) -> httpx.Client:
+    """An httpx client for Celesto and storage that takes proxies from the environment only.
+
+    ``HTTPS_PROXY``, ``HTTP_PROXY``, ``ALL_PROXY`` and ``NO_PROXY`` work as
+    usual. httpx's own lookup would also read macOS's system proxy settings
+    through SystemConfiguration, which can hang a background process.
+    """
+    limits = kwargs.get("limits", httpx.Limits())
+    mounts: dict[str, httpx.HTTPTransport | None] = {}
+    proxies = urllib.request.getproxies_environment()
+    for scheme in ("http", "https", "all"):
+        url = proxies.get(scheme)
+        if url:
+            proxy = url if "://" in url else f"http://{url}"
+            mounts[f"{scheme}://"] = httpx.HTTPTransport(proxy=proxy, limits=limits)
+    if mounts:
+        for host in proxies.get("no", "").split(","):
+            host = host.strip()
+            if host == "*":
+                mounts = {}
+                break
+            if host:
+                pattern = f"all://*{host}" if host.startswith(".") else f"all://{host}"
+                mounts[pattern] = None
+    return httpx.Client(trust_env=False, mounts=mounts, **kwargs)
+
+
 def api_login() -> tuple[str, str]:
     """The API key and API base URL, found as the CLI's other cloud calls find them.
 
@@ -291,7 +319,7 @@ def cache_token(repository: str, budget: _Budget | None = None) -> dict[str, Any
     """
     budget = budget or _Budget(HELPER_BUDGET)
     api_key, base_url = api_login()
-    with httpx.Client(follow_redirects=False) as client:
+    with http_client(follow_redirects=False) as client:
         try:
             response = budget.post(
                 client,
@@ -413,6 +441,7 @@ def _proxy_health(port: int, secret: str, *, timeout: float = 1.0) -> tuple[int,
     try:
         response = httpx.get(
             f"http://{PROXY_HOST}:{port}{bazel_proxy.HEALTH_PATH}",
+            trust_env=False,  # never through a proxy, and no system proxy lookup
             params={"nonce": nonce},
             timeout=timeout,
         )
@@ -461,6 +490,7 @@ def _stop_proxy(port: int, secret: str, pid: int, *, seconds: float) -> None:
     with contextlib.suppress(httpx.HTTPError):
         httpx.post(
             f"http://{PROXY_HOST}:{port}{bazel_proxy.STOP_PATH}",
+            trust_env=False,
             headers={"Authorization": f"Bearer {secret}"},
             timeout=min(5.0, max(seconds, 0.1)),
         )

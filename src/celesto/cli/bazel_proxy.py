@@ -314,7 +314,9 @@ class CacheClient:
     """Calls the cache API and storage for the proxy, with one cache token per repository."""
 
     def __init__(self) -> None:
-        self.http = httpx.Client(
+        from celesto.cli import bazel
+
+        self.http = bazel.http_client(
             follow_redirects=False,
             limits=httpx.Limits(max_connections=256, max_keepalive_connections=64),
         )

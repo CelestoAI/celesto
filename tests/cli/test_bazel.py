@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
 from celesto.cli import _credentials, bazel, bazel_proxy
@@ -406,6 +407,47 @@ def test_helper_keeps_the_proxy_when_the_saved_login_changes(stub: StubCelesto, 
     assert _helper(_proxy_uri(port))[0] == 0
 
     assert bazel.proxy_pid(port, _secret()) == first
+
+
+def test_helper_never_sends_proxy_checks_through_an_http_proxy(
+    monkeypatch: pytest.MonkeyPatch, port: int
+) -> None:
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")  # nothing listens there
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    code, out, err = _helper(_proxy_uri(port))
+
+    assert (code, err) == (0, "")
+    assert json.loads(out)["headers"]
+
+
+def test_api_and_storage_calls_take_proxies_from_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert not bazel.http_client()._mounts
+
+    monkeypatch.setenv("HTTPS_PROXY", "proxy.corp.example:3128")
+    monkeypatch.setenv("NO_PROXY", "localhost,.internal.example")
+    mounts = {
+        pattern.pattern: transport for pattern, transport in bazel.http_client()._mounts.items()
+    }
+
+    assert isinstance(mounts["https://"], httpx.HTTPTransport)
+    assert mounts["all://localhost"] is None
+    assert mounts["all://*.internal.example"] is None
 
 
 def test_helpers_asked_at_once_start_one_proxy(port: int) -> None:
