@@ -65,7 +65,7 @@ def _before_command(*, json_output: bool = False, skip_update_notice: bool = Fal
         feature = "image"
     elif noun in {"setup", "doctor", "bridge"}:
         feature = "setup"
-    elif noun in {"auth", "ci", "update", "completion", "config", "server", "ui"}:
+    elif noun in {"auth", "bazel", "ci", "update", "completion", "config", "server", "ui"}:
         return
     else:
         feature = "setup"
@@ -282,6 +282,93 @@ def auth_logout(json_output: bool) -> Any:
     """Remove the locally stored API key."""
     _before_command(json_output=json_output)
     return _handlers()._run_auth_logout(_ns(json=json_output))
+
+
+@cli.group(context_settings=CONTEXT_SETTINGS)
+def bazel() -> None:
+    """Read your organization's Celesto Bazel cache from this machine."""
+
+
+@bazel.command("login")
+@click.option(
+    "--no-browser",
+    is_flag=True,
+    help="Print the sign-in URL instead of opening a browser.",
+)
+@click.option(
+    "--timeout",
+    type=click.IntRange(10, 3600),
+    default=300,
+    show_default=True,
+    help="Seconds to wait for the browser sign-in.",
+)
+@click.option(
+    "--base-url",
+    default="https://api.celesto.ai",
+    show_default=True,
+    hidden=True,
+    help="Celesto Cloud API base URL.",
+)
+@json_option
+def bazel_login(no_browser: bool, timeout: int, base_url: str, json_output: bool) -> Any:
+    """Sign in through your browser for read-only cache access (no API key)."""
+    _before_command(json_output=json_output)
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_login(
+        base_url=base_url, open_browser=not no_browser, timeout=timeout, json_output=json_output
+    )
+
+
+@bazel.command("logout")
+@json_option
+def bazel_logout(json_output: bool) -> Any:
+    """Revoke the cache login and delete it from this machine."""
+    _before_command(json_output=json_output)
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_logout(json_output=json_output)
+
+
+@bazel.command("setup")
+@click.option(
+    "--repo",
+    "repository",
+    default=None,
+    metavar="OWNER/REPO",
+    help="GitHub repository whose cache to read. Defaults to the git remote.",
+)
+@click.option(
+    "--write",
+    is_flag=True,
+    help="Save the lines to user.bazelrc in the workspace instead of printing them.",
+)
+@click.option(
+    "--file",
+    default=None,
+    metavar="PATH",
+    help="With --write, the file to save the lines to.",
+)
+@json_option
+def bazel_setup(repository: str | None, write: bool, file: str | None, json_output: bool) -> Any:
+    """Print, or save, the .bazelrc lines that use the cache."""
+    _before_command(json_output=json_output)
+    if file is not None and not write:
+        raise click.UsageError("--file needs --write.")
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_setup(
+        repository=repository, write=write, file=file, json_output=json_output
+    )
+
+
+@bazel.command("credential-helper")
+@click.argument("action")
+def bazel_credential_helper(action: str) -> Any:
+    """Give Bazel a cache token (Bazel runs this; see 'celesto bazel setup')."""
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_credential_helper(action)
 
 
 @cli.group(context_settings=CONTEXT_SETTINGS)

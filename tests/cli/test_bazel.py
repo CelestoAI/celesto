@@ -1,0 +1,850 @@
+# Copyright 2026 Celesto AI
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""`celesto bazel login/logout/setup/credential-helper` against a stub Celesto."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+import webbrowser
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import httpx
+import pytest
+
+from celesto.cli import _bazel_store, _credentials, bazel
+from celesto.cli.main import main
+
+SHA = "a" * 64
+CACHE_URI = f"https://bazel.celesto.ai/CelestoAI/celesto/cas/{SHA}"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1_800_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class StubCelesto:
+    """Celesto's OAuth server and user-token route, as far as the CLI sees them.
+
+    Mirrors the backend's rules: S256 PKCE, loopback ``/callback`` redirects,
+    the CI cache resource and scope only, refresh rotation that revokes the
+    login when a refresh token is used twice, and one-hour tokens.
+    """
+
+    def __init__(self, clock: Clock) -> None:
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.deny = False
+        self.authorize_requests: list[dict[str, str]] = []
+        self.token_forms: list[dict[str, str]] = []
+        self.codes: dict[str, dict[str, str]] = {}
+        self.access: dict[str, float] = {}
+        self.refresh: dict[str, bool] = {}  # token -> already used
+        self.revoked_login = False
+        self.revoked_tokens: list[str] = []
+        self.trades: list[tuple[str, str]] = []
+        self.refused_repositories: set[str] = set()
+        self.counter = 0
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlsplit(self.path)
+                if parsed.path != "/oauth/authorize":
+                    return self._json(404, {})
+                query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+                location = stub.authorize(query)
+                if location is None:
+                    return self._json(400, {"error": "invalid_request"})
+                self.send_response(302)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+                path = urlsplit(self.path).path
+                if path in {"/oauth/token", "/oauth/revoke"}:
+                    if self.headers.get("Content-Type", "").split(";")[0] != (
+                        "application/x-www-form-urlencoded"
+                    ):
+                        return self._json(400, {"error": "invalid_request"})
+                    form = {key: values[0] for key, values in parse_qs(body).items()}
+                    if path == "/oauth/revoke":
+                        stub.revoke(form)
+                        return self._json(200, {})
+                    status, payload = stub.token(form)
+                    return self._json(status, payload)
+                if path == "/v1/ci-cache/bazel/user-token":
+                    status, payload = stub.user_token(self.headers.get("Authorization", ""), body)
+                    return self._json(status, payload)
+                return self._json(404, {})
+
+            def _json(self, status: int, payload: dict[str, Any]) -> None:
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def _next(self, prefix: str) -> str:
+        self.counter += 1
+        return f"{prefix}{self.counter}"
+
+    def authorize(self, query: dict[str, str]) -> str | None:
+        self.authorize_requests.append(query)
+        redirect = urlsplit(query.get("redirect_uri", ""))
+        if (
+            query.get("client_id") != "celesto-cli"
+            or redirect.scheme != "http"
+            or redirect.hostname != "127.0.0.1"
+            or redirect.path != "/callback"
+            or not redirect.port
+        ):
+            return None
+        state = query["state"]
+        if (
+            query.get("response_type") != "code"
+            or query.get("code_challenge_method") != "S256"
+            or len(query.get("code_challenge", "")) != 43
+            or query.get("resource") != f"{self.base_url}/v1/ci-cache"
+            or query.get("scope") != "ci_cache:read"
+            or not state
+        ):
+            return (
+                f"{query['redirect_uri']}?{urlencode({'error': 'invalid_request', 'state': state})}"
+            )
+        if self.deny:
+            return (
+                f"{query['redirect_uri']}?{urlencode({'error': 'access_denied', 'state': state})}"
+            )
+        code = self._next("code-")
+        self.codes[code] = query
+        return f"{query['redirect_uri']}?{urlencode({'code': code, 'state': state})}"
+
+    def issue(self) -> dict[str, Any]:
+        access, refresh = self._next("cel_oat_"), self._next("cel_ort_")
+        self.access[access] = self.clock() + 3600
+        self.refresh[refresh] = False
+        return {
+            "access_token": access,
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": refresh,
+            "scope": "ci_cache:read",
+        }
+
+    def token(self, form: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        with self.lock:
+            self.token_forms.append(form)
+            if form.get("grant_type") == "authorization_code":
+                request = self.codes.pop(form.get("code", ""), None)
+                verifier = form.get("code_verifier", "")
+                challenge = (
+                    base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+                    .rstrip(b"=")
+                    .decode()
+                )
+                if (
+                    request is None
+                    or any(
+                        form.get(key) != request[key]
+                        for key in ("client_id", "redirect_uri", "resource")
+                    )
+                    or challenge != request["code_challenge"]
+                ):
+                    return 400, {"error": "invalid_grant"}
+                return 200, self.issue()
+            if form.get("grant_type") == "refresh_token":
+                token = form.get("refresh_token", "")
+                if (
+                    form.get("client_id") != "celesto-cli"
+                    or form.get("resource") != f"{self.base_url}/v1/ci-cache"
+                    or token not in self.refresh
+                ):
+                    return 400, {"error": "invalid_grant"}
+                if self.refresh[token]:
+                    self.revoked_login = True
+                    return 400, {"error": "invalid_grant"}
+                if self.revoked_login:
+                    return 400, {"error": "invalid_grant"}
+                self.refresh[token] = True
+                return 200, self.issue()
+            return 400, {"error": "unsupported_grant_type"}
+
+    def revoke(self, form: dict[str, str]) -> None:
+        self.revoked_tokens.append(form.get("token", ""))
+        if form.get("token") in self.refresh:
+            self.revoked_login = True
+
+    def user_token(self, authorization: str, body: str) -> tuple[int, dict[str, Any]]:
+        with self.lock:
+            token = authorization.removeprefix("Bearer ")
+            expires = self.access.get(token)
+            if self.revoked_login or expires is None or expires <= self.clock():
+                return 401, {"detail": "Invalid or expired token"}
+            repository = json.loads(body)["repository"]
+            self.trades.append((token, repository))
+            if repository.lower() in self.refused_repositories:
+                return 403, {"detail": "refused"}
+            expires_at = datetime.fromtimestamp(self.clock() + 3600, UTC)
+            return 200, {
+                "token": self._next("cache-"),
+                "level": "read",
+                "repository": repository,
+                "expiresAt": expires_at.isoformat(),
+                "expiresIn": 3600,
+            }
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    value = Clock()
+    monkeypatch.setattr(bazel, "_now", value)
+    return value
+
+
+@pytest.fixture
+def stub(clock: Clock) -> Iterator[StubCelesto]:
+    server = StubCelesto(clock)
+    yield server
+    server.server.shutdown()
+    server.server.server_close()
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr("celesto.cli.commands.app._before_command", lambda **kwargs: None)
+    monkeypatch.setattr(_bazel_store, "BAZEL_DIR", tmp_path / "home" / ".celesto" / "bazel")
+    monkeypatch.setattr(
+        _credentials, "CREDENTIALS_PATH", tmp_path / "home" / ".celesto" / "credentials"
+    )
+    monkeypatch.delenv(bazel.CACHE_URL_ENV, raising=False)
+
+
+def _browser(monkeypatch: pytest.MonkeyPatch, visits: list[httpx.Response] | None = None) -> None:
+    """A browser that approves the consent page at once."""
+
+    def open_url(url: str) -> bool:
+        def visit() -> None:
+            response = httpx.get(url, follow_redirects=True, timeout=10)
+            if visits is not None:
+                visits.append(response)
+
+        threading.Thread(target=visit, daemon=True).start()
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", open_url)
+
+
+def _login(stub: StubCelesto) -> None:
+    issued = stub.issue()
+    _bazel_store.write_json(
+        _bazel_store.login_path(),
+        {
+            "base_url": stub.base_url,
+            "client_id": "celesto-cli",
+            "resource": f"{stub.base_url}/v1/ci-cache",
+            "scope": "ci_cache:read",
+            "access_token": issued["access_token"],
+            "access_expires_at": stub.clock() + 3600,
+            "refresh_token": issued["refresh_token"],
+        },
+    )
+
+
+def _helper(
+    uri: str = CACHE_URI, *, action: str = "get", raw: str | None = None
+) -> tuple[int, str, str]:
+    stdout, stderr = io.StringIO(), io.StringIO()
+    stdin = io.StringIO(raw if raw is not None else json.dumps({"uri": uri}))
+    code = bazel.run_credential_helper(action, stdin=stdin, stdout=stdout, stderr=stderr)
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+# --- login / logout ------------------------------------------------------------
+
+
+def test_login_runs_pkce_on_a_loopback_redirect_and_stores_tokens_0600(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto, capsys: pytest.CaptureFixture[str]
+) -> None:
+    visits: list[httpx.Response] = []
+    _browser(monkeypatch, visits)
+
+    assert main(["bazel", "login", "--base-url", stub.base_url, "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["scope"] == "ci_cache:read"
+    [request] = stub.authorize_requests
+    redirect = urlsplit(request["redirect_uri"])
+    assert (redirect.scheme, redirect.hostname, redirect.path) == ("http", "127.0.0.1", "/callback")
+    assert request["code_challenge_method"] == "S256"
+    exchange = stub.token_forms[0]
+    assert exchange["grant_type"] == "authorization_code"
+    assert exchange["redirect_uri"] == request["redirect_uri"]
+    assert 43 <= len(exchange["code_verifier"]) <= 128
+    assert visits[0].status_code == 200
+
+    login = _bazel_store.read_json(_bazel_store.login_path())
+    assert login is not None
+    assert login["refresh_token"].startswith("cel_ort_")
+    assert login["access_token"].startswith("cel_oat_")
+    assert _mode(_bazel_store.login_path()) == 0o600
+    assert _mode(_bazel_store.BAZEL_DIR) == 0o700
+    # The API key file is a different file and is not created by this login.
+    assert not _credentials.CREDENTIALS_PATH.exists()
+
+
+def test_login_waits_past_a_redirect_with_the_wrong_state(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto
+) -> None:
+    statuses: list[int] = []
+
+    def open_url(url: str) -> bool:
+        redirect_uri = parse_qs(urlsplit(url).query)["redirect_uri"][0]
+
+        def visit() -> None:
+            forged = httpx.get(f"{redirect_uri}?code=stolen&state=wrong", timeout=10)
+            statuses.append(forged.status_code)
+            statuses.append(httpx.get(url, follow_redirects=True, timeout=10).status_code)
+
+        threading.Thread(target=visit, daemon=True).start()
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", open_url)
+
+    assert main(["bazel", "login", "--base-url", stub.base_url, "--json"]) == 0
+    assert statuses == [404, 200]
+    assert [form["code"] for form in stub.token_forms] != ["stolen"]
+
+
+def test_login_reports_a_cancelled_consent(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stub.deny = True
+    _browser(monkeypatch)
+
+    assert main(["bazel", "login", "--base-url", stub.base_url, "--json"]) == 1
+
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "login_cancelled"
+    assert "celesto bazel login" in error["message"]
+    assert _bazel_store.read_json(_bazel_store.login_path()) is None
+
+
+def test_login_times_out_without_a_redirect(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(webbrowser, "open", lambda url: False)
+
+    code = bazel.run_login(base_url=stub.base_url, open_browser=True, timeout=0.2, json_output=True)
+
+    assert code == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["error"]["code"] == "login_timeout"
+    assert "Open this URL to sign in" in captured.err
+
+
+def test_login_refuses_remote_plaintext_http(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["bazel", "login", "--base-url", "http://example.com", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_configuration"
+
+
+def test_logout_revokes_the_refresh_token_and_deletes_local_files(
+    stub: StubCelesto, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _login(stub)
+    refresh = _bazel_store.read_json(_bazel_store.login_path())["refresh_token"]  # type: ignore[index]
+    assert _helper()[0] == 0
+    assert _bazel_store.tokens_path().exists()
+
+    assert main(["bazel", "logout", "--json"]) == 0
+
+    data = json.loads(capsys.readouterr().out)["data"]
+    assert data["removed"] is True and data["revoked"] is True
+    assert stub.revoked_tokens == [refresh]
+    assert not _bazel_store.login_path().exists()
+    assert not _bazel_store.tokens_path().exists()
+
+    assert main(["bazel", "logout", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["message"] == "Already logged out."
+
+
+def test_logout_still_deletes_the_login_when_celesto_is_unreachable(
+    stub: StubCelesto, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _login(stub)
+    login = _bazel_store.read_json(_bazel_store.login_path())
+    assert login is not None
+    login["base_url"] = "http://127.0.0.1:9"
+    _bazel_store.write_json(_bazel_store.login_path(), login)
+
+    assert main(["bazel", "logout"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Logged out" in captured.out
+    assert "connected apps" in captured.err
+    assert not _bazel_store.login_path().exists()
+
+
+def test_api_key_login_and_bazel_login_do_not_touch_each_other(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        "celesto.cli.main._fetch_authenticated_email", lambda base_url, api_key: "dev@example.com"
+    )
+    _login(stub)
+
+    assert main(["auth", "login", "--api-key", "celesto_sk_test", "--json"]) == 0
+    assert _credentials.read_api_key() == "celesto_sk_test"
+    assert _mode(_credentials.CREDENTIALS_PATH) == 0o600
+    assert _bazel_store.read_json(_bazel_store.login_path()) is not None
+
+    assert main(["auth", "logout", "--json"]) == 0
+    assert _bazel_store.read_json(_bazel_store.login_path()) is not None
+
+    assert main(["auth", "login", "--api-key", "celesto_sk_test", "--json"]) == 0
+    assert main(["bazel", "logout", "--json"]) == 0
+    assert _credentials.read_api_key() == "celesto_sk_test"
+    capsys.readouterr()
+
+
+# --- credential helper -----------------------------------------------------------
+
+
+def test_helper_answers_bazels_protocol(stub: StubCelesto, clock: Clock) -> None:
+    _login(stub)
+
+    code, out, err = _helper()
+
+    assert (code, err) == (0, "")
+    assert out.count("\n") == 1
+    response = json.loads(out)
+    assert response == {
+        "headers": {"Authorization": ["Bearer cache-3"]},
+        "expires": datetime.fromtimestamp(clock() + 3600 - 60, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    assert stub.trades[0][1] == "CelestoAI/celesto"
+    assert _mode(_bazel_store.tokens_path()) == 0o600
+
+
+def test_helper_reuses_a_cache_token_per_repository(stub: StubCelesto, clock: Clock) -> None:
+    _login(stub)
+
+    first = json.loads(_helper()[1])
+    clock.now += 600
+    again = json.loads(_helper(f"https://bazel.celesto.ai/celestoai/CELESTO/ac/{SHA}")[1])
+    other = json.loads(_helper(f"https://bazel.celesto.ai/CelestoAI/other/ac/{SHA}")[1])
+
+    assert again == first
+    assert other["headers"] != first["headers"]
+    assert [repository for _token, repository in stub.trades] == [
+        "CelestoAI/celesto",
+        "CelestoAI/other",
+    ]
+
+
+def test_helper_trades_again_shortly_before_the_cache_token_expires(
+    stub: StubCelesto, clock: Clock
+) -> None:
+    _login(stub)
+    first = json.loads(_helper()[1])
+
+    clock.now += 3600 - 299
+    second = json.loads(_helper()[1])
+
+    assert second["headers"] != first["headers"]
+    assert len(stub.trades) == 2
+
+
+def test_helper_refreshes_an_expired_access_token_and_rotates_it(
+    stub: StubCelesto, clock: Clock
+) -> None:
+    _login(stub)
+    before = _bazel_store.read_json(_bazel_store.login_path())
+    assert before is not None
+
+    clock.now += 4000
+    code, out, err = _helper()
+
+    assert (code, err) == (0, "")
+    after = _bazel_store.read_json(_bazel_store.login_path())
+    assert after is not None
+    assert after["refresh_token"] != before["refresh_token"]
+    assert stub.refresh[before["refresh_token"]] is True
+    assert stub.trades[-1][0] == after["access_token"]
+    assert [form["grant_type"] for form in stub.token_forms] == ["refresh_token"]
+
+
+def test_helper_refreshes_once_when_the_access_token_is_refused_early(stub: StubCelesto) -> None:
+    _login(stub)
+    stub.access.clear()  # Celesto no longer accepts the stored access token.
+
+    code, out, _err = _helper()
+
+    assert code == 0
+    assert json.loads(out)["headers"]["Authorization"][0].startswith("Bearer cache-")
+    assert len(stub.token_forms) == 1
+
+
+def test_concurrent_helpers_use_a_refresh_token_only_once(stub: StubCelesto, clock: Clock) -> None:
+    _login(stub)
+    clock.now += 4000
+    results: list[int] = []
+
+    def run() -> None:
+        results.append(_helper()[0])
+
+    threads = [threading.Thread(target=run) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert results == [0] * 6
+    assert stub.revoked_login is False
+    assert len(stub.token_forms) == 1
+    assert len(stub.trades) == 1
+
+
+def test_helper_reports_a_revoked_login_on_stderr_only(stub: StubCelesto, clock: Clock) -> None:
+    _login(stub)
+    stub.revoked_login = True
+    clock.now += 4000
+
+    code, out, err = _helper()
+
+    assert (code, out) == (1, "")
+    assert "celesto bazel login" in err
+
+
+def test_helper_without_a_login(stub: StubCelesto) -> None:
+    code, out, err = _helper()
+    assert (code, out) == (1, "")
+    assert "Run 'celesto bazel login'" in err
+
+
+def test_helper_reports_a_refused_repository(stub: StubCelesto) -> None:
+    _login(stub)
+    stub.refused_repositories.add("celestoai/celesto")
+
+    code, out, err = _helper()
+
+    assert (code, out) == (1, "")
+    assert "refused Bazel cache access for CelestoAI/celesto" in err
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["", "not json", "[]", '{"uri": 3}', json.dumps({"uri": "https://bazel.celesto.ai/"})],
+)
+def test_helper_rejects_bad_requests(raw: str) -> None:
+    code, out, err = _helper(raw=raw)
+    assert (code, out) == (1, "")
+    assert err
+
+
+def test_helper_rejects_other_commands() -> None:
+    code, out, err = _helper(action="store")
+    assert (code, out) == (2, "")
+    assert "'get'" in err
+
+
+def test_helper_accepts_the_cache_host_with_an_explicit_port(stub: StubCelesto) -> None:
+    _login(stub)
+    code, out, _err = _helper(f"https://BAZEL.celesto.ai:443/CelestoAI/celesto/cas/{SHA}")
+    assert code == 0
+    assert json.loads(out)["headers"]["Authorization"][0].startswith("Bearer cache-")
+
+
+def test_login_replaces_and_revokes_an_earlier_login(
+    monkeypatch: pytest.MonkeyPatch, stub: StubCelesto, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _login(stub)
+    old = _bazel_store.read_json(_bazel_store.login_path())
+    assert old is not None
+    assert _helper()[0] == 0
+    _browser(monkeypatch)
+
+    assert main(["bazel", "login", "--base-url", stub.base_url, "--json"]) == 0
+
+    capsys.readouterr()
+    new = _bazel_store.read_json(_bazel_store.login_path())
+    assert new is not None and new["refresh_token"] != old["refresh_token"]
+    assert stub.revoked_tokens == [old["refresh_token"]]
+    assert not _bazel_store.tokens_path().exists()
+
+
+def test_helper_sends_no_token_to_other_hosts(stub: StubCelesto) -> None:
+    _login(stub)
+
+    code, out, err = _helper("https://github.com/bazelbuild/bazel/archive/x.tar.gz")
+
+    assert code == 0
+    assert json.loads(out) == {"headers": {}}
+    assert "github.com" in err
+    assert stub.trades == []
+
+
+def test_helper_executable_prints_only_the_response(stub: StubCelesto, tmp_path: Path) -> None:
+    """The installed entry point and the click command write nothing else to stdout."""
+    home = tmp_path / "subprocess-home"
+    bazel_dir = home / ".celesto" / "bazel"
+    issued = stub.issue()
+    bazel_dir.mkdir(parents=True)
+    (bazel_dir / "login.json").write_text(
+        json.dumps(
+            {
+                "base_url": stub.base_url,
+                "resource": f"{stub.base_url}/v1/ci-cache",
+                "access_token": issued["access_token"],
+                "access_expires_at": 4_000_000_000,
+                "refresh_token": issued["refresh_token"],
+            }
+        )
+    )
+    stub.access[issued["access_token"]] = 4_000_000_000
+    env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+    env.pop("PYTEST_CURRENT_TEST", None)
+    env.pop(bazel.CACHE_URL_ENV, None)
+    request = json.dumps({"uri": CACHE_URI})
+    for code in (
+        "from celesto.cli.bazel import credential_helper_main; "
+        "raise SystemExit(credential_helper_main())",
+        "import sys; from celesto.cli.main import main; "
+        "raise SystemExit(main(['bazel', 'credential-helper', *sys.argv[1:]]))",
+    ):
+        completed = subprocess.run(
+            [sys.executable, "-c", code, "get"],
+            input=request,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stderr == ""
+        response = json.loads(completed.stdout)
+        assert response["headers"]["Authorization"][0].startswith("Bearer cache-")
+
+
+# --- parsing -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("uri", "repository"),
+    [
+        (f"https://bazel.celesto.ai/CelestoAI/celesto/cas/{SHA}", "CelestoAI/celesto"),
+        (f"https://bazel.celesto.ai/o/r.js/ac/{SHA}", "o/r.js"),
+        ("https://bazel.celesto.ai/owner/my_repo-2", "owner/my_repo-2"),
+        ("https://bazel.celesto.ai/owner/repo/", "owner/repo"),
+    ],
+)
+def test_repository_from_cache_uri(uri: str, repository: str) -> None:
+    assert bazel.repository_from_cache_uri(uri) == repository
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://bazel.celesto.ai/",
+        "https://bazel.celesto.ai/owner",
+        "https://bazel.celesto.ai/../repo/cas/x",
+        "https://bazel.celesto.ai/own%20er/repo",
+        "https://bazel.celesto.ai/owner/re$po",
+    ],
+)
+def test_repository_from_cache_uri_rejects(uri: str) -> None:
+    with pytest.raises(bazel.BazelError):
+        bazel.repository_from_cache_uri(uri)
+
+
+@pytest.mark.parametrize(
+    ("url", "repository"),
+    [
+        ("git@github.com:CelestoAI/celesto.git", "CelestoAI/celesto"),
+        ("git@github.com:CelestoAI/celesto", "CelestoAI/celesto"),
+        ("https://github.com/CelestoAI/celesto.git", "CelestoAI/celesto"),
+        ("https://github.com/CelestoAI/celesto/", "CelestoAI/celesto"),
+        ("https://user:token@github.com/CelestoAI/celesto", "CelestoAI/celesto"),
+        ("ssh://git@github.com/CelestoAI/celesto.git", "CelestoAI/celesto"),
+        ("ssh://git@ssh.github.com:443/CelestoAI/celesto.git", "CelestoAI/celesto"),
+        ("https://gitlab.com/CelestoAI/celesto.git", None),
+        ("https://github.com/CelestoAI", None),
+        ("https://github.com/CelestoAI/celesto/tree/main", None),
+        ("/srv/git/celesto.git", None),
+        ("", None),
+    ],
+)
+def test_repository_from_git_remote(url: str, repository: str | None) -> None:
+    assert bazel.repository_from_git_remote(url) == repository
+
+
+# --- setup ---------------------------------------------------------------------------
+
+
+def _git_repo(path: Path, remote: str | None) -> Path:
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    if remote:
+        subprocess.run(["git", "remote", "add", "origin", remote], cwd=path, check=True)
+    (path / "MODULE.bazel").write_text("")
+    return path
+
+
+def test_setup_prints_lines_from_the_git_remote(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(_git_repo(tmp_path / "ws", "git@github.com:CelestoAI/celesto.git"))
+    monkeypatch.setattr(
+        bazel, "helper_path", lambda: "/opt/celesto/bin/celesto-bazel-credential-helper"
+    )
+
+    assert main(["bazel", "setup"]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == [
+        "build --remote_cache=https://bazel.celesto.ai/CelestoAI/celesto",
+        "build --credential_helper=bazel.celesto.ai="
+        "/opt/celesto/bin/celesto-bazel-credential-helper",
+        "build --noremote_upload_local_results",
+    ]
+    assert "celesto bazel login" in captured.err
+
+
+def test_setup_quotes_a_helper_path_with_spaces(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        bazel, "helper_path", lambda: "/Users/a b/bin/celesto-bazel-credential-helper"
+    )
+
+    assert main(["bazel", "setup", "--repo", "o/r", "--json"]) == 0
+
+    lines = json.loads(capsys.readouterr().out)["data"]["lines"]
+    assert (
+        lines[1] == 'build "--credential_helper=bazel.celesto.ai='
+        '/Users/a b/bin/celesto-bazel-credential-helper"'
+    )
+
+
+def test_setup_write_manages_one_block_in_user_bazelrc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = _git_repo(tmp_path / "ws", "https://github.com/CelestoAI/celesto")
+    (workspace / ".bazelrc").write_text("build --jobs=8\n")
+    (workspace / "pkg").mkdir()
+    monkeypatch.chdir(workspace / "pkg")
+    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
+    (workspace / "user.bazelrc").write_text("build --config=mine\n")
+
+    assert main(["bazel", "setup", "--write", "--json"]) == 0
+    first = json.loads(capsys.readouterr().out)["data"]
+    assert main(["bazel", "setup", "--write", "--repo", "CelestoAI/other", "--json"]) == 0
+    capsys.readouterr()
+
+    text = (workspace / "user.bazelrc").read_text()
+    assert first["written_to"] == str(workspace / "user.bazelrc")
+    assert any("try-import %workspace%/user.bazelrc" in note for note in first["notes"])
+    assert text.startswith("build --config=mine\n\n# BEGIN celesto bazel cache")
+    assert text.count(bazel.BLOCK_BEGIN) == 1
+    assert "https://bazel.celesto.ai/CelestoAI/other" in text
+    assert "https://bazel.celesto.ai/CelestoAI/celesto" not in text
+    assert (workspace / ".bazelrc").read_text() == "build --jobs=8\n"
+
+
+def test_setup_write_to_a_chosen_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = _git_repo(tmp_path / "ws", "https://github.com/CelestoAI/celesto")
+    (workspace / ".bazelrc").write_text("try-import %workspace%/user.bazelrc\n")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
+
+    assert main(["bazel", "setup", "--write", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["notes"] == [
+        "You are not logged in yet. Run 'celesto bazel login'."
+    ]
+
+    assert main(["bazel", "setup", "--write", "--file", "ci.bazelrc"]) == 0
+    assert "Wrote" in capsys.readouterr().out
+    assert bazel.BLOCK_END in (workspace / "ci.bazelrc").read_text()
+
+
+def test_setup_without_a_github_remote_names_the_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(_git_repo(tmp_path / "ws", None))
+
+    assert main(["bazel", "setup", "--json"]) == 1
+
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert error["code"] == "repository_unknown"
+    assert "celesto bazel setup --repo OWNER/REPO" in error["message"]
+
+
+def test_setup_rejects_a_bad_repo_name(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["bazel", "setup", "--repo", "not a repo", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_repository"
+
+
+def test_setup_file_needs_write(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["bazel", "setup", "--file", "x.bazelrc", "--json"]) == 2
+    assert "--file needs --write" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+def test_setup_uses_the_cache_url_override(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(bazel.CACHE_URL_ENV, "https://bazel.staging.celesto.ai/")
+    monkeypatch.setattr(bazel, "helper_path", lambda: "/bin/helper")
+
+    assert main(["bazel", "setup", "--repo", "o/r"]) == 0
+
+    assert capsys.readouterr().out.splitlines()[:2] == [
+        "build --remote_cache=https://bazel.staging.celesto.ai/o/r",
+        "build --credential_helper=bazel.staging.celesto.ai=/bin/helper",
+    ]

@@ -99,6 +99,19 @@ Cloud `list` requests at most 50 computers by default; add `--limit NUMBER` to r
 The existing `open`, `logs`, and `templates` commands remain local-only.
 See [Run locally or in the cloud](../local-first.md) for setup, examples, and current cloud limits.
 
+## Read the Celesto Bazel cache from your laptop
+
+Builds on your laptop can reuse what Celesto CI already built. Access is read-only, and no API key is stored:
+
+```bash
+celesto bazel login
+celesto bazel setup --write
+```
+
+`login` opens your browser so you can approve read access for one of your Celesto organizations. `setup --write` saves three lines to `user.bazelrc` in your Bazel workspace: the cache URL for the repository named by your git remote, the credential helper, and `--noremote_upload_local_results`. Run `celesto bazel setup` without `--write` to print the lines instead. If your `.bazelrc` does not already read `user.bazelrc`, add `try-import %workspace%/user.bazelrc` to it.
+
+Bazel then runs `celesto-bazel-credential-helper`, which is installed with `celesto`, to get a cache token for each repository. Each token lasts an hour at most. `celesto bazel logout` revokes the login and deletes it from `~/.celesto/bazel/`. This login is separate from the API key that `celesto auth login` saves.
+
 ## Shell completion
 
 Turn on tab completion so your shell can finish `celesto` commands, options, and the names of your existing computers as you type. One command sets it up:

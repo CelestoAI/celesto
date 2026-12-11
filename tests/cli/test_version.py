@@ -21,7 +21,12 @@ class TestVersion:
             for entry in distribution.entry_points
             if entry.group == "console_scripts"
         }
-        assert commands == {"celesto": "celesto.cli.main:main"}
+        # No aliases of `celesto`. The Bazel helper is its own program because
+        # Bazel's --credential_helper takes a path and passes no arguments.
+        assert commands == {
+            "celesto": "celesto.cli.main:main",
+            "celesto-bazel-credential-helper": "celesto.cli.bazel:credential_helper_main",
+        }
 
     def test_cli_version_flag(self, capsys) -> None:
         """celesto --version should print the package version."""
