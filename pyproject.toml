@@ -81,6 +81,7 @@ all = [
 
 [project.scripts]
 celesto = "celesto.cli.main:main"
+celesto-bazel-credential-helper = "celesto.cli.bazel:credential_helper_main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/celesto", "src/_celesto_cloud_api"]
