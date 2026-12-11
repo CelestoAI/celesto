@@ -110,7 +110,7 @@ celesto bazel setup --write
 
 `setup --write` saves four lines to `user.bazelrc` in your Bazel workspace: the cache URL for the repository named by your git remote, the credential helper and a longer timeout for it, and `--noremote_upload_local_results`. Run `celesto bazel setup` without `--write` to print the lines instead. If your `.bazelrc` does not already read `user.bazelrc`, add `try-import %workspace%/user.bazelrc` to it.
 
-Bazel then runs `celesto-bazel-credential-helper`, which is installed with `celesto`. It uses the API key from `celesto auth login` (or `CELESTO_API_KEY`) to get a read-only cache token for each repository, and gives Bazel only that token. Each token lasts an hour at most, and Bazel asks for a new one when the cache stops accepting it.
+Bazel then runs `celesto-bazel-credential-helper`, which is installed with `celesto`. It uses the API key from `celesto auth login` (or `CELESTO_API_KEY`) to get a read-only cache token for each repository, and gives Bazel only that token. The key needs the dashboard's default permissions or `ci:read`; a key limited to computers is refused. Each token lasts an hour at most, and Bazel asks for a new one when the cache stops accepting it.
 
 ## Shell completion
 

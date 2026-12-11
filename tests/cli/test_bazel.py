@@ -62,6 +62,8 @@ class StubCelesto:
         self.clock = clock
         self.lock = threading.Lock()
         self.api_keys = {API_KEY}
+        self.computers_only_keys: set[str] = set()  # keys without ci:read
+        self.former_members: set[str] = set()  # keys whose owner left the organization
         self.trades: list[tuple[str, str]] = []  # (API key, repository)
         self.refused_repositories: set[str] = set()
         self.rejected_cache_tokens: set[str] = set()  # what the gateway now answers 401 to
@@ -85,6 +87,10 @@ class StubCelesto:
             def _json(self, status: int, payload: dict[str, Any]) -> None:
                 data = json.dumps(payload).encode()
                 self.send_response(status)
+                if status == 401:
+                    self.send_header("WWW-Authenticate", 'Bearer error="invalid_token"')
+                if payload.get("scope_error"):
+                    self.send_header("WWW-Authenticate", 'Bearer error="insufficient_scope"')
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -107,6 +113,10 @@ class StubCelesto:
             key = authorization.removeprefix("Bearer ")
             if key not in self.api_keys:
                 return 401, {"detail": "Invalid API key"}
+            if key in self.computers_only_keys:
+                return 403, {"detail": "Insufficient scope", "scope_error": True}
+            if key in self.former_members:
+                return 403, {"detail": {"error_code": "organization_access_denied"}}
             repository = json.loads(body)["repository"]
             self.trades.append((key, repository))
             if repository.lower() in self.refused_repositories:
@@ -309,6 +319,29 @@ def test_helper_reports_a_rejected_api_key_on_stderr_only(stub: StubCelesto) -> 
     assert (code, out) == (1, "")
     assert "Celesto did not accept your API key" in err
     assert "Run 'celesto auth login'" in err
+
+
+def test_helper_reports_a_key_without_ci_read(stub: StubCelesto) -> None:
+    _login(stub)
+    stub.computers_only_keys.add(API_KEY)
+
+    code, out, err = _helper()
+
+    assert (code, out) == (1, "")
+    assert "cannot read CI data" in err
+    assert "'ci:read'" in err
+    assert "run 'celesto auth login'" in err
+
+
+def test_helper_reports_an_owner_who_left_the_organization(stub: StubCelesto) -> None:
+    _login(stub)
+    stub.former_members.add(API_KEY)
+
+    code, out, err = _helper()
+
+    assert (code, out) == (1, "")
+    assert "no longer a member" in err
+    assert "refused Bazel cache access" not in err
 
 
 def test_helper_without_a_login(stub: StubCelesto) -> None:

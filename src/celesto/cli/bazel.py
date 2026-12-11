@@ -307,6 +307,15 @@ def _parse_expiry(body: dict[str, Any]) -> float:
     raise _invalid_response()
 
 
+def _error_code(response: httpx.Response) -> str | None:
+    try:
+        detail = response.json().get("detail")
+    except (ValueError, AttributeError):
+        return None
+    code = detail.get("error_code") if isinstance(detail, dict) else None
+    return code if isinstance(code, str) else None
+
+
 def cache_token(repository: str, budget: _Budget | None = None) -> dict[str, Any]:
     """Trade the API key for a new ``{"token", "expires_at"}`` for ``repository``.
 
@@ -322,11 +331,27 @@ def cache_token(repository: str, budget: _Budget | None = None) -> dict[str, Any
                 json={"repository": repository},
                 headers={"Authorization": f"Bearer {api_key}"},
             )
+        except httpx.TimeoutException:
+            raise _helper_timeout() from None  # httpx's timeout is the budget's remainder
         except httpx.TransportError as exc:
             raise _transport_error(exc) from None
     if response.status_code == 401:
         raise _key_rejected()
     if response.status_code == 403:
+        if "insufficient_scope" in response.headers.get("WWW-Authenticate", ""):
+            raise BazelError(
+                "api_key_scope_required",
+                "Your Celesto API key cannot read CI data. Create a key with the default "
+                "permissions or 'ci:read' in the dashboard, then run 'celesto auth login' "
+                "with it.",
+            )
+        if _error_code(response) == "organization_access_denied":
+            raise BazelError(
+                "organization_access_denied",
+                "Your API key's owner is no longer a member of its Celesto organization. "
+                "Ask an organization owner to restore membership, or run "
+                "'celesto auth login' with a key from an organization you belong to.",
+            )
         raise BazelError(
             "repository_refused",
             f"Celesto refused Bazel cache access for {repository}. Check that the repository "
