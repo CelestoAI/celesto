@@ -289,47 +289,6 @@ def bazel() -> None:
     """Read your organization's Celesto Bazel cache from this machine."""
 
 
-@bazel.command("login")
-@click.option(
-    "--no-browser",
-    is_flag=True,
-    help="Print the sign-in URL instead of opening a browser.",
-)
-@click.option(
-    "--timeout",
-    type=click.IntRange(10, 3600),
-    default=300,
-    show_default=True,
-    help="Seconds to wait for the browser sign-in.",
-)
-@click.option(
-    "--base-url",
-    default="https://api.celesto.ai",
-    show_default=True,
-    hidden=True,
-    help="Celesto Cloud API base URL.",
-)
-@json_option
-def bazel_login(no_browser: bool, timeout: int, base_url: str, json_output: bool) -> Any:
-    """Sign in through your browser for read-only cache access (no API key)."""
-    _before_command(json_output=json_output)
-    from celesto.cli import bazel as handlers
-
-    return handlers.run_login(
-        base_url=base_url, open_browser=not no_browser, timeout=timeout, json_output=json_output
-    )
-
-
-@bazel.command("logout")
-@json_option
-def bazel_logout(json_output: bool) -> Any:
-    """Revoke the cache login and delete it from this machine."""
-    _before_command(json_output=json_output)
-    from celesto.cli import bazel as handlers
-
-    return handlers.run_logout(json_output=json_output)
-
-
 @bazel.command("setup")
 @click.option(
     "--repo",
