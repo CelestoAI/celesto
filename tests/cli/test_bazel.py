@@ -21,6 +21,8 @@ import hashlib
 import io
 import json
 import os
+import shlex
+import shutil
 import socket
 import stat
 import subprocess
@@ -77,6 +79,8 @@ class StubCelesto:
         self.rejected_cache_tokens: set[str] = set()  # what the gateway now answers 401 to
         self.server_clock_offset = 0.0  # Celesto's clock minus the laptop's
         self.token_delay = 0.0
+        # Lose the next token response: "before_commit" or "after_commit" the rotation.
+        self.lose_token_response: str | None = None
         self.trade_delay = 0.0
         self.counter = 0
         stub = self
@@ -88,11 +92,13 @@ class StubCelesto:
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlsplit(self.path)
                 if parsed.path != "/oauth/authorize":
-                    return self._json(404, {})
+                    self._json(404, {})
+                    return
                 query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
                 location = stub.authorize(query)
                 if location is None:
-                    return self._json(400, {"error": "invalid_request"})
+                    self._json(400, {"error": "invalid_request"})
+                    return
                 self.send_response(302)
                 self.send_header("Location", location)
                 self.send_header("Content-Length", "0")
@@ -100,22 +106,26 @@ class StubCelesto:
 
             def do_POST(self) -> None:  # noqa: N802
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
-                path = urlsplit(self.path).path
+                answer = self._post(urlsplit(self.path).path, body)
+                if answer is None:
+                    # The response is lost: close the connection without one.
+                    self.close_connection = True
+                    return
+                self._json(*answer)
+
+            def _post(self, path: str, body: str) -> tuple[int, dict[str, Any]] | None:
                 if path in {"/oauth/token", "/oauth/revoke"}:
-                    if self.headers.get("Content-Type", "").split(";")[0] != (
-                        "application/x-www-form-urlencoded"
-                    ):
-                        return self._json(400, {"error": "invalid_request"})
+                    content_type = self.headers.get("Content-Type", "").split(";")[0]
+                    if content_type != "application/x-www-form-urlencoded":
+                        return 400, {"error": "invalid_request"}
                     form = {key: values[0] for key, values in parse_qs(body).items()}
                     if path == "/oauth/revoke":
                         stub.revoke(form)
-                        return self._json(200, {})
-                    status, payload = stub.token(form)
-                    return self._json(status, payload)
+                        return 200, {}
+                    return stub.token(form)
                 if path == "/v1/ci-cache/bazel/user-token":
-                    status, payload = stub.user_token(self.headers.get("Authorization", ""), body)
-                    return self._json(status, payload)
-                return self._json(404, {})
+                    return stub.user_token(self.headers.get("Authorization", ""), body)
+                return 404, {}
 
             def _json(self, status: int, payload: dict[str, Any]) -> None:
                 data = json.dumps(payload).encode()
@@ -177,9 +187,12 @@ class StubCelesto:
             "scope": "ci_cache:read",
         }
 
-    def token(self, form: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    def token(self, form: dict[str, str]) -> tuple[int, dict[str, Any]] | None:
         time.sleep(self.token_delay)
         with self.lock:
+            lose, self.lose_token_response = self.lose_token_response, None
+            if lose == "before_commit":
+                return None
             self.token_forms.append(form)
             if form.get("grant_type") == "authorization_code":
                 request = self.codes.pop(form.get("code", ""), None)
@@ -213,7 +226,8 @@ class StubCelesto:
                 if self.revoked_login:
                     return 400, {"error": "invalid_grant"}
                 self.refresh[token] = True
-                return 200, self.issue()
+                issued = self.issue()
+                return None if lose == "after_commit" else (200, issued)
             return 400, {"error": "unsupported_grant_type"}
 
     def revoke(self, form: dict[str, str]) -> None:
@@ -535,12 +549,12 @@ def test_helper_answers_bazels_protocol(stub: StubCelesto, clock: Clock) -> None
     assert stub.trades[0][1] == "CelestoAI/celesto"
 
 
-def test_helper_replaces_a_token_the_gateway_rejected(stub: StubCelesto, clock: Clock) -> None:
-    """Bazel asks again after the gateway's 401; the answer must be a new token.
+def test_helper_trades_a_new_token_on_every_ask(stub: StubCelesto, clock: Clock) -> None:
+    """The helper never hands back a token it gave out before.
 
-    Bazel caches each answer until its ``expires`` and asks the helper again
-    only after a 401 ``invalid_token``, so a second ask must never get back a
-    token the gateway already refused.
+    Bazel caches each answer until ``expires`` and asks again only after a
+    401 ``invalid_token`` (see ``test_real_bazel_asks_again_after_a_rejected_token``),
+    so an earlier token on a second ask would be one the gateway refused.
     """
     _login(stub)
     first = json.loads(_helper()[1])["headers"]["Authorization"][0]
@@ -604,6 +618,42 @@ def test_helper_refreshes_once_when_the_access_token_is_refused_early(stub: Stub
     assert code == 0
     assert json.loads(out)["headers"]["Authorization"][0].startswith("Bearer cache-")
     assert len(stub.token_forms) == 1
+
+
+def test_a_refresh_lost_before_celesto_rotated_it_is_retried(
+    stub: StubCelesto, clock: Clock
+) -> None:
+    _login(stub)
+    clock.now += 4000
+    stub.lose_token_response = "before_commit"
+
+    assert _helper()[0] == 1
+    code, _out, err = _helper()
+
+    assert (code, err) == (0, "")
+    assert stub.revoked_login is False
+
+
+def test_a_refresh_lost_after_celesto_rotated_it_ends_in_a_clear_login_error(
+    stub: StubCelesto, clock: Clock
+) -> None:
+    """The retry is refused and Celesto revokes the grant whose new tokens were lost.
+
+    Asking for a new login without retrying would end the same way for the
+    user, but would leave that grant's unreceived refresh token alive.
+    """
+    _login(stub)
+    clock.now += 4000
+    stub.lose_token_response = "after_commit"
+
+    code, out, err = _helper()
+    assert (code, out) == (1, "")
+    assert "Could not reach Celesto" in err
+
+    code, out, err = _helper()
+    assert (code, out) == (1, "")
+    assert "Run 'celesto bazel login'" in err
+    assert stub.revoked_login is True
 
 
 def test_concurrent_helpers_use_a_refresh_token_only_once(stub: StubCelesto, clock: Clock) -> None:
@@ -748,7 +798,7 @@ def test_helper_sends_no_token_to_other_hosts(stub: StubCelesto) -> None:
 
     assert code == 0
     assert json.loads(out) == {"headers": {}}
-    assert "github.com" in err
+    assert "Not sending a Celesto token to github.com." in err
     assert stub.trades == []
 
 
@@ -870,10 +920,10 @@ def test_setup_prints_lines_from_the_git_remote(
     assert main(["bazel", "setup"]) == 0
 
     captured = capsys.readouterr()
+    helper = "/opt/celesto/bin/celesto-bazel-credential-helper"
     assert captured.out.splitlines() == [
         "build --remote_cache=https://bazel.celesto.ai/CelestoAI/celesto",
-        "build --credential_helper=bazel.celesto.ai="
-        "/opt/celesto/bin/celesto-bazel-credential-helper",
+        f"build --credential_helper=bazel.celesto.ai={helper}",
         "build --credential_helper_timeout=30s",
         "build --noremote_upload_local_results",
     ]
@@ -974,3 +1024,126 @@ def test_setup_uses_the_cache_url_override(
         "build --remote_cache=https://bazel.staging.celesto.ai/o/r",
         "build --credential_helper=bazel.staging.celesto.ai=/bin/helper",
     ]
+
+
+# --- real Bazel ------------------------------------------------------------------------
+
+
+class StubGateway:
+    """A Bazel HTTP cache that, like the gateway, answers 401 ``invalid_token`` to bad tokens."""
+
+    def __init__(self) -> None:
+        self.rejected: set[str] = set()
+        self.requests: list[tuple[str, str, str]] = []  # method, path, token
+        gateway = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _answer(self) -> None:
+                token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                gateway.requests.append((self.command, self.path, token))
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if not token or token in gateway.rejected:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Bearer error="invalid_token"')
+                else:
+                    self.send_response(404 if self.command == "GET" else 200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_PUT = _answer  # noqa: N815
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CELESTO_TEST_REAL_BAZEL") or os.name == "nt",
+    reason="runs a real Bazel build; set CELESTO_TEST_REAL_BAZEL=1 with bazel on PATH",
+)
+def test_real_bazel_asks_again_after_a_rejected_token(stub: StubCelesto, tmp_path: Path) -> None:
+    """Bazel runs the helper again after the cache's 401 and retries with the new token."""
+    bazel_binary = shutil.which("bazel")
+    assert bazel_binary, "bazel is not on PATH"
+    gateway = StubGateway()
+    home = tmp_path / "home"
+    (home / ".celesto" / "bazel").mkdir(parents=True)
+    issued = stub.issue()
+    stub.access[issued["access_token"]] = 4_000_000_000
+    (home / ".celesto" / "bazel" / "login.json").write_text(
+        json.dumps(
+            {
+                "base_url": stub.base_url,
+                "resource": f"{stub.base_url}/v1/ci-cache",
+                "access_token": issued["access_token"],
+                "access_expires_at": 4_000_000_000,
+                "refresh_token": issued["refresh_token"],
+            }
+        )
+    )
+    original_user_token = stub.user_token
+
+    def reject_the_first_token(authorization: str, body: str) -> tuple[int, dict[str, Any]]:
+        status, payload = original_user_token(authorization, body)
+        if len(stub.trades) == 1:
+            gateway.rejected.add(payload["token"])
+        return status, payload
+
+    stub.user_token = reject_the_first_token  # type: ignore[method-assign]
+    helper = tmp_path / "helper"
+    helper.write_text(
+        "#!/bin/sh\n"
+        f"HOME={shlex.quote(str(home))} CELESTO_BAZEL_CACHE_URL={gateway.url} "
+        f"exec {shlex.quote(sys.executable)} -c "
+        '"from celesto.cli.bazel import credential_helper_main; '
+        'raise SystemExit(credential_helper_main())" "$@"\n'
+    )
+    helper.chmod(0o755)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "MODULE.bazel").write_text("")
+    (workspace / "BUILD").write_text(
+        'genrule(name = "hello", outs = ["hello.txt"], cmd = "echo hi > $@")\n'
+    )
+    output_base = tmp_path / "output_base"
+    try:
+        completed = subprocess.run(
+            [
+                bazel_binary,
+                f"--output_base={output_base}",
+                "build",
+                "//:hello",
+                f"--remote_cache={gateway.url}/CelestoAI/celesto",
+                f"--credential_helper=127.0.0.1={helper}",
+                "--credential_helper_timeout=30s",
+                "--noremote_upload_local_results",
+            ],
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+    finally:
+        subprocess.run(
+            [bazel_binary, f"--output_base={output_base}", "shutdown"],
+            cwd=workspace,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        gateway.server.shutdown()
+
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    assert len(stub.trades) == 2
+    tokens = [token for _method, _path, token in gateway.requests]
+    first, second = (json.dumps(token) for token in tokens[:2])
+    assert tokens[0] in gateway.rejected, first
+    assert tokens[1] not in gateway.rejected, second
+    assert all(path.startswith("/CelestoAI/celesto/ac/") for _m, path, _t in gateway.requests)
