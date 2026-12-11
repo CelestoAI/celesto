@@ -256,7 +256,7 @@ def http_client(**kwargs: Any) -> httpx.Client:
     return httpx.Client(trust_env=False, mounts=mounts, **kwargs)
 
 
-def api_login() -> tuple[str, str]:
+def celesto_api_key() -> tuple[str, str]:
     """The API key and API base URL, found as the CLI's other cloud calls find them.
 
     ``CELESTO_API_KEY`` first, with the default API; then the key and API that
@@ -318,7 +318,7 @@ def cache_token(repository: str, budget: _Budget | None = None) -> dict[str, Any
     Always a new token; see the module docstring for why nothing is cached here.
     """
     budget = budget or _Budget(HELPER_BUDGET)
-    api_key, base_url = api_login()
+    api_key, base_url = celesto_api_key()
     with http_client(follow_redirects=False) as client:
         try:
             response = budget.post(
@@ -415,7 +415,7 @@ def login_fingerprint(secret: str) -> str:
     its own, so a build never reads the cache with another login's API key.
     """
     try:
-        key, base_url = api_login()
+        key, base_url = celesto_api_key()
     except BazelError:
         return ""
     return hmac.new(
@@ -970,7 +970,7 @@ def run_setup(
             "PATH. Reinstall celesto if Bazel cannot find it."
         )
     try:
-        api_login()
+        celesto_api_key()
     except BazelError as exc:
         notes.append(str(exc))
 

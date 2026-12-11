@@ -208,11 +208,11 @@ def test_the_api_key_comes_from_celesto_api_key_first(monkeypatch: pytest.Monkey
     _credentials.write_credentials(
         api_key="saved", email="", base_url="https://staging.celesto.example"
     )
-    assert bazel.api_login() == ("saved", "https://staging.celesto.example")
+    assert bazel.celesto_api_key() == ("saved", "https://staging.celesto.example")
 
     monkeypatch.setenv("CELESTO_API_KEY", " from-env ")
 
-    assert bazel.api_login() == ("from-env", bazel.DEFAULT_BASE_URL)
+    assert bazel.celesto_api_key() == ("from-env", bazel.DEFAULT_BASE_URL)
 
 
 def test_the_trade_measures_expiry_on_the_laptop_clock(stub: StubCelesto, clock: Clock) -> None:

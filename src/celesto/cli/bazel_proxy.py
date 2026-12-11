@@ -338,8 +338,11 @@ class CacheClient:
         """
         from celesto.cli import bazel
 
+        # No Bazel-specific login: this is the API key from 'celesto auth login'
+        # (or CELESTO_API_KEY), traded below for a short-lived read-only token
+        # because the cache API routes accept only cache tokens.
         try:
-            api_key, base_url = bazel.api_login()
+            api_key, base_url = bazel.celesto_api_key()
         except bazel.BazelError as exc:
             raise Miss(str(exc)) from None
         key = (hashlib.sha256(f"{api_key}\n{base_url}".encode()).hexdigest(), repository)
