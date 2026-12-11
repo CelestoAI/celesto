@@ -317,39 +317,48 @@ class CacheClient:
             limits=httpx.Limits(max_connections=256, max_keepalive_connections=64),
         )
         self._lock = threading.Lock()
-        self._tokens: dict[str, _Token] = {}
-        self._token_locks: dict[str, threading.Lock] = {}
-        self._failed: dict[str, float] = {}
+        # Keyed by (login, repository): a new login never reuses an old login's token.
+        self._tokens: dict[tuple[str, str], _Token] = {}
+        self._token_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._failed: dict[tuple[str, str], float] = {}
 
     def close(self) -> None:
         self.http.close()
 
     def token(self, repository: str, *, stale: str | None = None) -> _Token:
-        """The repository's cache token; a new one if it is near its end or is ``stale``."""
+        """The repository's cache token for the current login.
+
+        A new one if it is near its end or is ``stale``. The login is read on
+        every call, so a new 'celesto auth login', or a logout, applies at once.
+        """
         from celesto.cli import bazel
 
+        try:
+            api_key, base_url = bazel.api_login()
+        except bazel.BazelError as exc:
+            raise Miss(str(exc)) from None
+        key = (hashlib.sha256(f"{api_key}\n{base_url}".encode()).hexdigest(), repository)
         with self._lock:
-            lock = self._token_locks.setdefault(repository, threading.Lock())
+            lock = self._token_locks.setdefault(key, threading.Lock())
         with lock:
-            current = self._tokens.get(repository)
+            current = self._tokens.get(key)
             if (
                 current is not None
                 and current.value != stale
                 and current.expires_at - bazel._now() > TOKEN_MARGIN
             ):
                 return current
-            if time.monotonic() < self._failed.get(repository, 0.0):
+            if time.monotonic() < self._failed.get(key, 0.0):
                 raise Miss("cache token unavailable")
             try:
-                _key, base_url = bazel.api_login()
                 issued = bazel.cache_token(repository, bazel._Budget(LOOKUP_TIMEOUT * 2))
             except bazel.BazelError as exc:
-                self._failed[repository] = time.monotonic() + TOKEN_FAILURE_HOLD
+                self._failed[key] = time.monotonic() + TOKEN_FAILURE_HOLD
                 log.warning("no cache token for %s: %s", repository, exc)
                 raise Miss(str(exc)) from None
             token = _Token(issued["token"], issued["expires_at"], base_url)
-            self._tokens[repository] = token
-            self._failed.pop(repository, None)
+            self._tokens[key] = token
+            self._failed.pop(key, None)
             return token
 
     def call(self, repository: str, route: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -530,6 +539,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _empty(self, status: int) -> None:
         self.send_response(status)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -546,8 +557,14 @@ class _Handler(BaseHTTPRequestHandler):
         if parts.path == HEALTH_PATH:
             # Not activity: a status check must not keep an idle proxy alive.
             nonce = parse_qs(parts.query).get("nonce", [""])[0][:128]
+            from celesto.cli import bazel
+
             body = json.dumps(
-                {"proof": proof(self.server.secret, nonce), "pid": os.getpid()}
+                {
+                    "proof": proof(self.server.secret, nonce),
+                    "pid": os.getpid(),
+                    "login": bazel.login_fingerprint(self.server.secret),
+                }
             ).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -572,15 +589,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._serve(f"{owner}/{repo}", area, hash_)
 
     def do_PUT(self) -> None:  # noqa: N802
-        with self.server.busy():
-            remaining = int(self.headers.get("Content-Length") or 0)
-            while remaining > 0:  # read the body so the connection stays usable
-                chunk = self.rfile.read(min(remaining, 1 << 20))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-            if self._authorized():
-                self._empty(403)
+        # Uploads are always refused. Answer before reading any of the body and
+        # close the connection, so no one can hold a thread by sending it slowly.
+        self.close_connection = True
+        if self._authorized():
+            self._empty(403)
 
     def do_POST(self) -> None:  # noqa: N802
         with self.server.busy():
@@ -681,23 +694,30 @@ class _Handler(BaseHTTPRequestHandler):
                 raise
 
         fill()
-        data = take()
-        self._send_head(download.size)
+        data = take()  # on failure, take() has already released every slot
+        held = True  # whether this request still holds the slot of ``data``
         try:
+            self._send_head(download.size)
             while True:
                 try:
                     self.wfile.write(data)
                 finally:
-                    del data
+                    data = b""
+                    held = False
                     slots.release()
                 if not window and following == len(ranges):
                     return
                 fill()
                 data = take()
+                held = True
         except Exception as exc:
-            abandon()
-            log.warning("stopped sending entry %s part-way: %s", download.entry_id, exc)
+            log.warning("stopped sending entry %s: %s", download.entry_id, exc)
             self.close_connection = True
+        finally:
+            # Bazel can hang up at any point, even before the head is sent.
+            if held:
+                slots.release()
+            abandon()
 
 
 def serve(port: int, *, idle_seconds: float = IDLE_SECONDS) -> int:

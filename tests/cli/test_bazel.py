@@ -356,6 +356,37 @@ def test_helper_starts_the_proxy_and_answers_with_its_secret(port: int, clock: C
     assert bazel.proxy_pid(port, secret) == pid
 
 
+def test_helper_replaces_a_proxy_started_with_another_api_key(
+    monkeypatch: pytest.MonkeyPatch, port: int
+) -> None:
+    """A build reads the cache with its own CELESTO_API_KEY, not the first build's."""
+    monkeypatch.setenv("CELESTO_API_KEY", "celesto_sk_first")
+    assert _helper(_proxy_uri(port))[0] == 0
+    first = bazel.proxy_pid(port, _secret())
+    assert _helper(_proxy_uri(port))[0] == 0
+    assert bazel.proxy_pid(port, _secret()) == first
+
+    monkeypatch.setenv("CELESTO_API_KEY", "celesto_sk_second")
+    code, out, err = _helper(_proxy_uri(port))
+
+    assert (code, err) == (0, "")
+    assert json.loads(out)["headers"]
+    second = bazel.proxy_pid(port, _secret())
+    assert second and second != first
+
+
+def test_helper_keeps_the_proxy_when_the_saved_login_changes(stub: StubCelesto, port: int) -> None:
+    """The proxy reads the saved login on every request, so it needs no restart."""
+    _login(stub)
+    assert _helper(_proxy_uri(port))[0] == 0
+    first = bazel.proxy_pid(port, _secret())
+    _credentials.write_credentials(api_key="celesto_sk_new", email="", base_url=stub.base_url)
+
+    assert _helper(_proxy_uri(port))[0] == 0
+
+    assert bazel.proxy_pid(port, _secret()) == first
+
+
 def test_helpers_asked_at_once_start_one_proxy(port: int) -> None:
     results: list[tuple[int, str, str]] = []
     threads = [

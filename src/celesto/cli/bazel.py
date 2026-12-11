@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import hmac
 import json
 import os
@@ -379,12 +380,33 @@ def _port_taken(port: int) -> BazelError:
     )
 
 
+def login_fingerprint(secret: str) -> str:
+    """Which login this process would use, as a value only the secret's holders can compute.
+
+    The proxy reports its own in its health check. The helper compares it with
+    its own, so a build never reads the cache with another login's API key.
+    """
+    try:
+        key, base_url = api_login()
+    except BazelError:
+        return ""
+    return hmac.new(
+        secret.encode(), f"login\n{key}\n{base_url}".encode(), hashlib.sha256
+    ).hexdigest()
+
+
 def proxy_pid(port: int, secret: str, *, timeout: float = 1.0) -> int | None:
     """The pid of this user's proxy on ``port``, or None if nothing listens there.
 
     Raises ``port_in_use`` when something else answers: it never learns the
     secret, because the proxy proves it holds the secret instead of being sent it.
     """
+    health = _proxy_health(port, secret, timeout=timeout)
+    return None if health is None else health[0]
+
+
+def _proxy_health(port: int, secret: str, *, timeout: float = 1.0) -> tuple[int, str] | None:
+    """``(pid, login fingerprint)`` of this user's proxy on ``port``; see ``proxy_pid``."""
     from celesto.cli import bazel_proxy
 
     nonce = secrets.token_hex(16)
@@ -410,7 +432,32 @@ def proxy_pid(port: int, secret: str, *, timeout: float = 1.0) -> int | None:
     ):
         raise _port_taken(port)
     pid = body.get("pid")
-    return pid if isinstance(pid, int) and not isinstance(pid, bool) else 0
+    login = body.get("login")
+    return (
+        pid if isinstance(pid, int) and not isinstance(pid, bool) else 0,
+        login if isinstance(login, str) else "",
+    )
+
+
+def _stop_proxy(port: int, secret: str, pid: int, *, seconds: float) -> None:
+    """Ask this user's proxy on ``port`` to stop, and wait until it has."""
+    from celesto.cli import bazel_proxy
+
+    with contextlib.suppress(httpx.HTTPError):
+        httpx.post(
+            f"http://{PROXY_HOST}:{port}{bazel_proxy.STOP_PATH}",
+            headers={"Authorization": f"Bearer {secret}"},
+            timeout=min(5.0, max(seconds, 0.1)),
+        )
+    deadline = time.monotonic() + seconds
+    while proxy_pid(port, secret) is not None:
+        if time.monotonic() > deadline:
+            raise BazelError(
+                "proxy_still_running",
+                f"The Celesto Bazel cache proxy (pid {pid}) did not stop. "
+                f"Stop it with 'kill {pid}'.",
+            )
+        time.sleep(0.1)
 
 
 @contextmanager
@@ -476,7 +523,11 @@ def _spawn_proxy(port: int) -> None:
 
 
 def ensure_proxy(port: int, budget: _Budget) -> tuple[str, int]:
-    """Start this user's proxy on ``port`` if it is not running. Returns ``(secret, pid)``."""
+    """Start this user's proxy on ``port`` if it is not running. Returns ``(secret, pid)``.
+
+    A running proxy that would read the cache with another login (another
+    ``CELESTO_API_KEY``) is replaced by one started with this process's login.
+    """
     from celesto.cli import bazel_proxy
 
     try:
@@ -484,14 +535,17 @@ def ensure_proxy(port: int, budget: _Budget) -> tuple[str, int]:
     except OSError as exc:
         raise _proxy_dir_error(exc) from None
     assert secret is not None
-    pid = proxy_pid(port, secret)
-    if pid is not None:
-        return secret, pid
+    mine = login_fingerprint(secret)
+    health = _proxy_health(port, secret)
+    if health is not None and hmac.compare_digest(health[1], mine):
+        return secret, health[0]
     try:
         with _start_lock(port, budget):
-            pid = proxy_pid(port, secret)
-            if pid is not None:
-                return secret, pid
+            health = _proxy_health(port, secret)
+            if health is not None:
+                if hmac.compare_digest(health[1], mine):
+                    return secret, health[0]
+                _stop_proxy(port, secret, health[0], seconds=max(budget.remaining() - 1, 0.5))
             _spawn_proxy(port)
             while budget.remaining() > 0.1:
                 time.sleep(0.1)
@@ -662,21 +716,7 @@ def run_stop(*, port: int, json_output: bool) -> int:
         secret = bazel_proxy.load_secret(create=False)
         pid = proxy_pid(port, secret) if secret else None
         if secret and pid is not None:
-            with contextlib.suppress(httpx.HTTPError):
-                httpx.post(
-                    f"http://{PROXY_HOST}:{port}{bazel_proxy.STOP_PATH}",
-                    headers={"Authorization": f"Bearer {secret}"},
-                    timeout=5,
-                )
-            deadline = time.monotonic() + 5
-            while proxy_pid(port, secret) is not None:
-                if time.monotonic() > deadline:
-                    raise BazelError(
-                        "proxy_still_running",
-                        f"The Celesto Bazel cache proxy (pid {pid}) did not stop. "
-                        f"Stop it with 'kill {pid}'.",
-                    )
-                time.sleep(0.1)
+            _stop_proxy(port, secret, pid, seconds=5)
     except OSError as exc:
         return _fail(command, _proxy_dir_error(exc), json_output=json_output)
     except BazelError as exc:

@@ -89,6 +89,7 @@ class FakeCelesto:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.api_keys = {API_KEY}
+        self.trade_keys: list[str] = []  # the API key of each trade
         self.objects: dict[tuple[str, str], bytes] = {}  # (area, hash) -> bytes
         self.tokens: set[str] = set()
         self.trades: list[str] = []  # repositories
@@ -196,6 +197,7 @@ class FakeCelesto:
                 token = f"cache-{self._next()}"
                 self.tokens.add(token)
                 self.trades.append(body["repository"])
+                self.trade_keys.append(auth)
                 expires = datetime.fromtimestamp(time.time() + 3600, UTC).isoformat()
                 return 200, {
                     "token": token,

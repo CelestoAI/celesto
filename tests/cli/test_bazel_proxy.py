@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
+import socket
 import stat
 import threading
 import time
@@ -255,6 +257,38 @@ def test_a_refused_link_refresh_is_a_miss(proxy: Running, fake: FakeCelesto) -> 
     assert proxy.get(_cas(hash_)).status_code == 404
 
 
+def test_downloads_bazel_hangs_up_on_give_their_slots_back(
+    monkeypatch: pytest.MonkeyPatch, proxy: Running, fake: FakeCelesto
+) -> None:
+    """More hang-ups than there are slots must not leave later downloads waiting forever."""
+    monkeypatch.setattr(bazel_proxy, "PIECE_BYTES", 100)
+    data = os.urandom(1000)
+    hash_ = fake.add("cas", data)
+    original = bazel_proxy._Handler._send_head
+    hang_ups = bazel_proxy.PIECES_IN_FLIGHT + 2
+
+    def hang_up(self: bazel_proxy._Handler, size: int) -> None:
+        nonlocal hang_ups
+        if hang_ups > 0:
+            hang_ups -= 1
+            raise ConnectionResetError("Bazel hung up")
+        original(self, size)
+
+    monkeypatch.setattr(bazel_proxy._Handler, "_send_head", hang_up)
+
+    while hang_ups > 0:
+        with contextlib.suppress(httpx.HTTPError):  # the proxy closes the connection
+            proxy.get(_cas(hash_))
+    response = proxy.get(_cas(hash_))
+
+    assert (response.status_code, response.content) == (200, data)
+    slots = proxy.server.piece_slots
+    deadline = time.monotonic() + 5
+    while slots._value != bazel_proxy.PIECES_IN_FLIGHT:
+        assert time.monotonic() < deadline, "slots were not given back"
+        time.sleep(0.02)
+
+
 # --- action results -------------------------------------------------------------------------
 
 
@@ -332,6 +366,27 @@ def test_without_a_login_every_request_is_a_miss_and_trades_stop_for_a_while(
     assert fake.calls == []
 
 
+def test_a_new_login_gets_its_own_token(proxy: Running, fake: FakeCelesto) -> None:
+    hash_ = fake.add("cas", b"data")
+    assert proxy.get(_cas(hash_)).status_code == 200
+    fake.api_keys.add("celesto_sk_other")
+    _credentials.write_credentials(api_key="celesto_sk_other", email="", base_url=fake.base_url)
+
+    assert proxy.get(_cas(hash_)).status_code == 200
+
+    assert fake.trade_keys == [API_KEY, "celesto_sk_other"]
+
+
+def test_after_a_logout_nothing_is_read(proxy: Running, fake: FakeCelesto) -> None:
+    hash_ = fake.add("cas", b"data")
+    assert proxy.get(_cas(hash_)).status_code == 200
+    _credentials.delete_credentials()
+
+    assert proxy.get(_cas(hash_)).status_code == 404
+
+    assert fake.routes() == ["bazel/lookup"]
+
+
 def test_a_rejected_api_key_is_held_off_for_a_while(proxy: Running, fake: FakeCelesto) -> None:
     fake.api_keys.clear()
     hash_ = fake.add("cas", b"data")
@@ -368,6 +423,29 @@ def test_requests_without_the_secret_are_refused(
     assert proxy.get(_cas(hash_), secret=secret).status_code == 401
     assert fake.trades == []
     assert fake.calls == []
+
+
+def _raw_put(port: int, headers: str) -> bytes:
+    """A PUT that promises a 1 GB body and sends none of it."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+        conn.sendall(
+            f"PUT /{REPO}/cas/{'d' * 64} HTTP/1.1\r\nHost: x\r\n"
+            f"Content-Length: 1000000000\r\n{headers}\r\n".encode()
+        )
+        return conn.recv(4096)
+
+
+@pytest.mark.parametrize(
+    ("headers", "status"), [("", b" 401 "), (f"Authorization: Bearer {SECRET}\r\n", b" 403 ")]
+)
+def test_uploads_are_refused_without_reading_the_body(
+    proxy: Running, headers: str, status: bytes
+) -> None:
+    """Someone sending a body slowly must not hold a thread or keep the proxy awake."""
+    answer = _raw_put(proxy.server.port, headers)
+
+    assert status in answer.split(b"\r\n")[0]
+    assert b"Connection: close" in answer
 
 
 def test_uploads_are_refused(proxy: Running, fake: FakeCelesto) -> None:

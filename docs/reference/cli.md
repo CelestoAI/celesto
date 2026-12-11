@@ -124,7 +124,7 @@ Run `celesto bazel setup` without `--write` to print the lines instead. If your 
 
 When Bazel starts a build, it runs the credential helper. The helper starts the proxy if it is not running, and gives Bazel a random secret that only you can read (`~/.celesto/bazel/secret`). The proxy answers only requests that carry that secret.
 
-For each object Bazel asks for, the proxy uses the API key from `celesto auth login` (or `CELESTO_API_KEY`) to get a short-lived, read-only cache token, asks Celesto where the object is, and streams it from storage. Large objects are downloaded in parallel pieces. The key needs the dashboard's default permissions or `ci:read`; a key limited to computers is refused.
+For each object Bazel asks for, the proxy uses the API key from `celesto auth login` (or `CELESTO_API_KEY`) to get a short-lived, read-only cache token, asks Celesto where the object is, and streams it from storage. Large objects are downloaded in parallel pieces. The key needs the dashboard's default permissions or `ci:read`; a key limited to computers is refused. The proxy reads your saved login on every request, so a new `celesto auth login` or a logout applies at once. If a build sets a different `CELESTO_API_KEY`, the helper restarts the proxy with that key.
 
 The cache never stops a build. When you are not logged in, Celesto cannot be reached, or an object is missing, Bazel builds that step on your laptop.
 
