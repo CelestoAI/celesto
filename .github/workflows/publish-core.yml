@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   verify-release:
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     steps:
       - uses: actions/checkout@v4
 
@@ -44,7 +44,7 @@ jobs:
 
   build-linux:
     needs: verify-release
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     strategy:
       matrix:
         target: [x86_64, aarch64]
@@ -92,7 +92,7 @@ jobs:
 
   build-sdist:
     needs: verify-release
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     steps:
       - uses: actions/checkout@v4
 
@@ -109,7 +109,7 @@ jobs:
 
   publish:
     needs: [build-linux, build-macos, build-sdist]
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     permissions:
       id-token: write
     steps:
