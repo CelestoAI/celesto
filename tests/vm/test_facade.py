@@ -27,7 +27,12 @@ from celesto.exceptions import (
     CommandExecutionUnavailableError,
     OperationTimeoutError,
 )
-from celesto.facade import Celesto, _build_auto_config, _qcow2_virtual_size_mib
+from celesto.facade import (
+    Celesto,
+    _build_auto_config,
+    _LocalForward,
+    _qcow2_virtual_size_mib,
+)
 from celesto.images import BootImage, DirectKernelBoot, FirmwareBoot
 from celesto.types import (
     CommandExitEvent,
@@ -1925,6 +1930,39 @@ class TestVMLifecycle:
 
         assert result is vm
         mock_sdk.start.assert_not_called()
+
+    @patch("celesto.facade.CelestoManager")
+    def test_busy_pause_keeps_local_forwards(
+        self,
+        mock_sdk_cls: MagicMock,
+        sample_config: VMConfig,
+    ) -> None:
+        """A pause refused as busy must leave exposed ports working and tracked."""
+        mock_info = MagicMock(vm_id="vm001", status=VMState.RUNNING)
+        mock_info.network.guest_ip = "172.16.0.2"
+
+        mock_sdk = MagicMock()
+        mock_sdk.create.return_value = MagicMock(vm_id="vm001", status=VMState.CREATED)
+        mock_sdk.get.return_value = mock_info
+        mock_sdk.pause.side_effect = CelestoError("Computer 'vm001' is busy; retry pause().")
+        mock_sdk_cls.return_value = mock_sdk
+
+        vm = Celesto(sample_config)
+        vm._local_forwards[(18080, 8080)] = _LocalForward(
+            host_port=18080, guest_port=8080, transport="nftables"
+        )
+        with pytest.raises(CelestoError, match="busy"):
+            vm.pause()
+        mock_sdk.network.cleanup_local_port_forward.assert_not_called()
+        assert len(vm._local_forwards) == 1
+
+        mock_sdk.pause.side_effect = None
+        mock_sdk.pause.return_value = MagicMock(vm_id="vm001", status=VMState.PAUSED)
+        vm.pause()
+        mock_sdk.network.cleanup_local_port_forward.assert_called_once_with(
+            vm_id="vm001", guest_ip="172.16.0.2", host_port=18080, guest_port=8080
+        )
+        assert not vm._local_forwards
 
     @patch("celesto.facade.CelestoManager")
     def test_start_resumes_paused_vm(

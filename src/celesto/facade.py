@@ -1035,7 +1035,9 @@ class Celesto:
             for typed construction. Unknown settings are rejected before image preparation.
             QEMU supports off on macOS/Linux slirp and off/restricted on Linux TAP.
             Firecracker requires Linux and vsock for off/restricted modes.
-            Policy is immutable after creation. Legacy domain lists allow setup-time
+            Reconnecting never changes the policy. A running Firecracker computer
+            can only reduce access, with :meth:`update_network_policy`; widening
+            needs a new computer. Legacy domain lists allow setup-time
             resolved IPs, not verified hostnames; HTTP-method filtering is unsupported.
         mounts: Host directories to mount inside the guest, as
             ``HOST_PATH[:GUEST_PATH]`` strings. Equivalent to passing
@@ -1897,10 +1899,36 @@ class Celesto:
         logger.info("VM %s stopped", self._vm_id)
         return self
 
+    def update_network_policy(self, policy: InternetSettings | dict[str, Any]) -> InternetSettings:
+        """Tighten outbound access on a running Linux Firecracker computer.
+
+        Private networking and vsock control are required. Set mode to
+        ``off`` or ``restricted`` with IPv4 CIDRs. Returns the active policy
+        once the host firewall commits.
+
+        Connections that were already open to a destination the new policy
+        removes are ended: the side that sends next gets a TCP reset, and no
+        more data reaches the computer on them. Commands and file transfers
+        keep working. Access can only be reduced; create a new computer to
+        widen it.
+        """
+        if self._resolve_channel().kind != "vsock":
+            raise ValidationError(
+                f"Computer '{self._vm_id}' uses SSH for commands, so its outbound access "
+                "cannot change while running; create a new computer with "
+                "Celesto(backend='firecracker', comm_channel='vsock') on Linux."
+            )
+        self._info = self._sdk.update_network_policy(self._vm_id, policy)
+        settings = self._info.config.internet_settings
+        assert settings is not None
+        return settings
+
     def pause(self) -> Celesto:
         """Pause the VM."""
-        self._cleanup_local_forwards()
+        # Pause first: if another operation holds the computer, its exposed
+        # ports must stay in place and tracked.
         self._info = self._sdk.pause(self._vm_id)
+        self._cleanup_local_forwards()
         self._reset_runtime_state()
         logger.info("VM %s paused", self._vm_id)
         return self

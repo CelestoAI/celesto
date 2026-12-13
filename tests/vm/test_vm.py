@@ -21,7 +21,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -1606,6 +1606,63 @@ class TestDataDirResolution:
         finally:
             sdk.close()
 
+    def test_sudo_lock_files_stay_owned_by_real_user(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A sudo run must leave lock files the real user can open later."""
+        sudo_home = tmp_path / "sudo-home"
+        fake_passwd = SimpleNamespace(pw_dir=str(sudo_home), pw_uid=1234, pw_gid=1234)
+
+        monkeypatch.delenv("CELESTO_DATA_DIR", raising=False)
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        monkeypatch.setenv("SUDO_USER", "alice")
+
+        with (
+            patch("celesto.vm.os.geteuid", return_value=0),
+            patch("celesto.vm.pwd.getpwnam", return_value=fake_passwd),
+            patch("celesto.vm.os.chown") as chown,
+            patch("celesto.vm.os.fchown") as fchown,
+        ):
+            sdk = CelestoManager(socket_dir=tmp_path / "sockets", backend="firecracker")
+            try:
+                with sdk._vm_operation_guard("vm-lock", "stop"):
+                    # The lock file is handed over before the lock is in use.
+                    fchown.assert_called_once_with(ANY, 1234, 1234)
+            finally:
+                sdk.close()
+
+        assert call(sdk.data_dir / "locks", 1234, 1234) in chown.call_args_list
+
+    def test_sudo_lock_handover_failure_stops_with_recovery(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If the lock file cannot be handed back, stop instead of leaving a root-owned lock."""
+        sudo_home = tmp_path / "sudo-home"
+        fake_passwd = SimpleNamespace(
+            pw_dir=str(sudo_home), pw_uid=1234, pw_gid=1234, pw_name="alice"
+        )
+
+        monkeypatch.delenv("CELESTO_DATA_DIR", raising=False)
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        monkeypatch.setenv("SUDO_USER", "alice")
+
+        with (
+            patch("celesto.vm.os.geteuid", return_value=0),
+            patch("celesto.vm.pwd.getpwnam", return_value=fake_passwd),
+            patch("celesto.vm.os.chown"),
+            patch("celesto.vm.os.fchown", side_effect=PermissionError("not permitted")),
+        ):
+            sdk = CelestoManager(socket_dir=tmp_path / "sockets", backend="firecracker")
+            try:
+                lock_path = sdk.data_dir / "locks" / "vm-lock.lifecycle.lock"
+                with (
+                    pytest.raises(CelestoError, match=f"run 'rm {lock_path}'"),
+                    sdk._vm_operation_guard("vm-lock", "stop"),
+                ):
+                    pytest.fail("The operation must not run without a usable lock")
+            finally:
+                sdk.close()
+
 
 class TestFirecrackerLaunchAndSocketCleanup:
     """Tests for Firecracker launch mode and socket cleanup behavior."""
@@ -2012,6 +2069,87 @@ class TestResolveBootArgs:
 
 
 class TestExplicitPolicyLifecycle:
+    def test_runtime_policy_rollback_and_repair(self, smol_vm, sample_config, monkeypatch):
+        """An install failure, a competing manager, and a stale repair must keep policy safe."""
+        monkeypatch.setattr("celesto.vm.sys.platform", "linux")
+        monkeypatch.setattr("celesto.comm.select.platform.system", lambda: "Linux")
+        network = _attach_mock_network(smol_vm)
+        config = sample_config.model_copy(update={"comm_channel": "vsock"})
+        info = smol_vm.create(config)
+        stale = smol_vm.state.update_vm(info.vm_id, status=VMState.RUNNING)
+        other = CelestoManager(
+            data_dir=smol_vm.data_dir, backend="firecracker", state_manager=smol_vm.state
+        )
+        other_network = _attach_mock_network(other)
+        settings = {"mode": "restricted", "allowed_cidrs": ["203.0.113.0/24"]}
+
+        def reject(*args, **kwargs):
+            with pytest.raises(CelestoError, match="busy"):
+                other.ensure_network_connectivity(stale)
+            raise CelestoError("policy install failed")
+
+        network.apply_network_policy.side_effect = reject
+        with pytest.raises(CelestoError, match="policy install failed"):
+            smol_vm.update_network_policy(info.vm_id, settings)
+        assert smol_vm.get(info.vm_id).config.internet_settings is None
+        other_network.apply_network_policy.assert_not_called()
+
+        network.apply_network_policy.side_effect = None
+        updated = smol_vm.update_network_policy(info.vm_id, settings)
+        assert updated.config.internet_settings == InternetSettings.model_validate(settings)
+        # A failed change must restore the saved ranges, not clear the policy.
+        network.apply_network_policy.side_effect = CelestoError("policy install failed")
+        with pytest.raises(CelestoError, match="policy install failed"):
+            smol_vm.update_network_policy(info.vm_id, {"mode": "off"})
+        assert smol_vm.get(info.vm_id).config.internet_settings == updated.config.internet_settings
+        network.apply_network_policy.side_effect = None
+        # Repair reapplies the restored ranges.
+        other.ensure_network_connectivity(stale)
+        other_network.apply_network_policy.assert_called_once_with(
+            info.network.tap_device, ["203.0.113.0/24"]
+        )
+        with pytest.raises(CelestoError, match="broaden"):
+            other.update_network_policy(
+                info.vm_id, {"mode": "restricted", "allowed_cidrs": ["203.0.112.0/23"]}
+            )
+        tighter = {"mode": "restricted", "allowed_cidrs": ["203.0.113.5"]}
+        assert other.update_network_policy(
+            info.vm_id, tighter
+        ).config.internet_settings == InternetSettings.model_validate(tighter)
+
+    def test_runtime_policy_refuses_exited_computer(self, smol_vm, sample_config, monkeypatch):
+        """A computer whose process already exited must not save or report a new policy."""
+        monkeypatch.setattr("celesto.vm.sys.platform", "linux")
+        monkeypatch.setattr("celesto.comm.select.platform.system", lambda: "Linux")
+        network = _attach_mock_network(smol_vm)
+        info = smol_vm.create(sample_config.model_copy(update={"comm_channel": "vsock"}))
+        smol_vm.state.update_vm(info.vm_id, status=VMState.RUNNING, pid=4242)
+        monkeypatch.setattr(smol_vm, "_is_process_running", lambda pid: False)
+        network.apply_network_policy.reset_mock()
+
+        with pytest.raises(CelestoError, match=f"run 'celesto computer delete {info.vm_id}'"):
+            smol_vm.update_network_policy(info.vm_id, {"mode": "off"})
+
+        assert smol_vm.get(info.vm_id).config.internet_settings is None
+        network.apply_network_policy.assert_not_called()
+
+    def test_runtime_policy_on_paused_computer_names_resume(
+        self, smol_vm, sample_config, monkeypatch
+    ):
+        """A paused computer must be told to resume, since start rejects paused computers."""
+        monkeypatch.setattr("celesto.vm.sys.platform", "linux")
+        monkeypatch.setattr("celesto.comm.select.platform.system", lambda: "Linux")
+        network = _attach_mock_network(smol_vm)
+        info = smol_vm.create(sample_config.model_copy(update={"comm_channel": "vsock"}))
+        smol_vm.state.update_vm(info.vm_id, status=VMState.PAUSED)
+        network.apply_network_policy.reset_mock()
+
+        with pytest.raises(CelestoError, match=f"run 'celesto computer resume {info.vm_id}'"):
+            smol_vm.update_network_policy(info.vm_id, {"mode": "off"})
+
+        assert smol_vm.get(info.vm_id).config.internet_settings is None
+        network.apply_network_policy.assert_not_called()
+
     @pytest.mark.parametrize("incompatible", ["ssh", "mount", "forward"])
     def test_incompatible_options_fail_before_allocating(
         self, smol_vm, sample_config, monkeypatch, tmp_path, incompatible
