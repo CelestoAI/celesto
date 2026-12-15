@@ -1587,11 +1587,12 @@ class TestVMUploadDownloadWindows:
             ssh_user="celesto",
             ssh_password="celesto",
         )
-        vm._ssh = ssh
-        vm._ssh_ready = True
+        vm._control_channel = ssh
+        vm._control_ready = True
 
         guest_path = vm.upload_file(source, "C:\\Users\\celesto\\hello.ps1")
         assert guest_path == "C:\\Users\\celesto\\hello.ps1"
+        mock_sdk.ensure_network_connectivity.assert_not_called()
 
         ssh.run.assert_called_once_with(
             "New-Item -ItemType Directory -Force -Path 'C:\\Users\\celesto' | Out-Null",
@@ -1674,11 +1675,12 @@ class TestVMUploadDownloadWindows:
             ssh_user="celesto",
             ssh_password="celesto",
         )
-        vm._ssh = ssh
-        vm._ssh_ready = True
+        vm._control_channel = ssh
+        vm._control_ready = True
 
         result = vm.download_file("C:\\Users\\celesto\\hello.txt", local_target)
         assert result == str(local_target)
+        mock_sdk.ensure_network_connectivity.assert_not_called()
         ssh.get_file.assert_called_once_with("C:\\Users\\celesto\\hello.txt", local_target)
 
 
