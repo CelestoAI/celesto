@@ -1925,19 +1925,13 @@ class NetworkManager:
         return f"celesto_policy_{tap_device}"
 
     def _network_policy_script(
-        self,
-        tap_device: str,
-        allowed_ips: list[str] | None,
-        *,
-        guest_ip: str | None = None,
-        isolate_host: bool = False,
+        self, tap_device: str, allowed_ips: list[str] | None, *, guest_ip: str | None = None
     ) -> str:
         """Replace one policy atomically, ahead of all ordinary forwarding accepts.
 
         None leaves forwarding to the NAT and domain rules. An empty list denies
-        outbound access. A destination list always isolates the host. Domain
-        policies request host isolation separately with isolate_host=True.
-        The guest address only scopes replies to host-initiated IPv4 TCP.
+        outbound access. Every managed TAP blocks connections to host services.
+        The guest address scopes management replies and local DNS rejection.
         Stale conntrack state cannot override the destination policy on reuse.
         A separate owned table avoids handle discovery and cross-VM update races.
         """
@@ -1963,13 +1957,26 @@ class NetworkManager:
             f"add rule inet {table} forward iifname {tap} ip daddr 169.254.0.0/16 counter drop",
             f"add rule inet {table} input iifname {tap} ip daddr 169.254.0.0/16 counter drop",
         ]
-        if destinations is not None or isolate_host:
+        if destinations is None:
+            # IPv6 forwarding depends on link-local neighbor discovery on the TAP.
+            lines.append(
+                f"add rule inet {table} input iifname {tap} ip6 hoplimit 255 "
+                "icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } "
+                "icmpv6 code 0 counter accept"
+            )
             if reply_address is not None:
+                # Some images try the gateway before external DNS. Reject locally
+                # addressed queries promptly so the resolver can try its next server.
                 lines.append(
                     f"add rule inet {table} input iifname {tap} ip saddr {reply_address} "
-                    "meta l4proto tcp ct direction reply ct state established counter accept"
+                    "udp dport 53 counter reject"
                 )
-            lines.append(f"add rule inet {table} input iifname {tap} counter drop")
+        if reply_address is not None:
+            lines.append(
+                f"add rule inet {table} input iifname {tap} ip saddr {reply_address} "
+                "meta l4proto tcp ct direction reply ct state established counter accept"
+            )
+        lines.append(f"add rule inet {table} input iifname {tap} counter drop")
 
         if destinations is not None:
             lines.append(
@@ -1992,17 +1999,10 @@ class NetworkManager:
         return "\n".join(lines) + "\n"
 
     def apply_network_policy(
-        self,
-        tap_device: str,
-        allowed_ips: list[str] | None,
-        *,
-        guest_ip: str | None = None,
-        isolate_host: bool = False,
+        self, tap_device: str, allowed_ips: list[str] | None, *, guest_ip: str | None = None
     ) -> None:
         """Install the TAP host and forwarding policy before guest execution."""
-        script = self._network_policy_script(
-            tap_device, allowed_ips, guest_ip=guest_ip, isolate_host=isolate_host
-        )
+        script = self._network_policy_script(tap_device, allowed_ips, guest_ip=guest_ip)
         self._ensure_nftables_base()
         self._run_nft_script(script)
 
@@ -2085,17 +2085,10 @@ class NetworkManager:
         await self._async_run_nft_script(script)
 
     async def async_apply_network_policy(
-        self,
-        tap_device: str,
-        allowed_ips: list[str] | None,
-        *,
-        guest_ip: str | None = None,
-        isolate_host: bool = False,
+        self, tap_device: str, allowed_ips: list[str] | None, *, guest_ip: str | None = None
     ) -> None:
         """Async counterpart using exactly the same transaction."""
-        script = self._network_policy_script(
-            tap_device, allowed_ips, guest_ip=guest_ip, isolate_host=isolate_host
-        )
+        script = self._network_policy_script(tap_device, allowed_ips, guest_ip=guest_ip)
         await self._async_ensure_nftables_base()
         await self._async_run_nft_script(script)
 

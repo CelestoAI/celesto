@@ -754,14 +754,13 @@ def test_restore_policy_failure_prevents_guest_execution(
             info.network.tap_device,
             list(settings.allowed_cidrs) if settings.has_explicit_restrictions else None,
         )
+        allow_replies = backend == "qemu" or not settings.has_explicit_restrictions
+        assert call.kwargs == ({"guest_ip": info.network.guest_ip} if allow_replies else {})
         if mode is None:
-            assert call.kwargs == {"guest_ip": info.network.guest_ip, "isolate_host": True}
             smol_vm.network.apply_egress_allowlist.assert_called_once_with(
                 info.network.tap_device, ["203.0.113.7"]
             )
         else:
-            allow_replies = backend == "qemu" and settings.has_explicit_restrictions
-            assert call.kwargs == ({"guest_ip": info.network.guest_ip} if allow_replies else {})
             smol_vm.network.apply_egress_allowlist.assert_not_called()
         assert smol_vm.state.get_ip_lease(info.vm_id) == (
             info.network.guest_ip,

@@ -868,15 +868,18 @@ class TestExplicitNetworkPolicy:
         assert 'oifname "eth0" counter masquerade' in scripts
         assert 'add element inet celesto_filter allowed_taps { "tap42" }' not in scripts
 
-    def test_open_policy_ignores_reply_address(self) -> None:
-        nm = NetworkManager()
-        baseline = nm._network_policy_script("tap42", None)
-        assert nm._network_policy_script("tap42", None, guest_ip="172.16.0.42") == baseline
-
-    def test_isolated_policy_without_reply_address_denies_host_input(self) -> None:
-        script = NetworkManager()._network_policy_script("tap42", None, isolate_host=True)
-        assert 'input iifname "tap42" counter drop' in script
-        assert "counter accept" not in script
+    def test_open_policy_keeps_neighbor_discovery_and_rejects_local_dns(self) -> None:
+        script = NetworkManager()._network_policy_script("tap42", None, guest_ip="172.16.0.42")
+        discovery = (
+            'input iifname "tap42" ip6 hoplimit 255 icmpv6 type '
+            "{ nd-neighbor-solicit, nd-neighbor-advert } icmpv6 code 0 counter accept"
+        )
+        dns = 'input iifname "tap42" ip saddr 172.16.0.42 udp dport 53 counter reject'
+        deny = 'input iifname "tap42" counter drop'
+        assert script.index(discovery) < script.index(deny)
+        assert script.index(dns) < script.index(deny)
+        assert 'forward iifname "tap42" counter drop' not in script
+        assert "meta nfproto ipv6 counter drop" not in script
 
     @pytest.mark.parametrize("destinations", [None, [], ["203.0.113.7/32"]])
     def test_replacement_is_one_atomic_transaction(self, destinations) -> None:
@@ -891,12 +894,11 @@ class TestExplicitNetworkPolicy:
         assert "hook input priority -10" in script
         assert "ct state" not in script
         assert script.index('oifname "tap*" counter drop') < script.index("169.254.0.0/16")
+        assert 'input iifname "tap42" counter drop' in script
+        assert "meta l4proto tcp" not in script
         if destinations is not None:
-            assert 'input iifname "tap42" counter drop' in script
             assert "meta nfproto ipv6 counter drop" in script
             assert 'delete element inet celesto_filter allowed_taps { "tap42" }' in script
-        else:
-            assert 'input iifname "tap42" counter drop' not in script
         if destinations:
             assert script.index("169.254.0.0/16") < script.index("203.0.113.7/32")
             assert script.index("203.0.113.7/32") < script.index(
@@ -921,34 +923,35 @@ class TestExplicitNetworkPolicy:
         await nm.async_apply_network_policy("tap42", [])
         assert nm._run_nft_script.call_args == nm._async_run_nft_script.call_args
 
-    def test_policy_failure_propagates(self) -> None:
+    @pytest.mark.parametrize("destinations", [None, []])
+    def test_policy_failure_propagates(self, destinations: list[str] | None) -> None:
         nm = NetworkManager()
         nm._ensure_nftables_base = MagicMock()
         nm._run_nft_script = MagicMock(side_effect=RuntimeError("nft failed"))
         with pytest.raises(RuntimeError, match="nft failed"):
-            nm.apply_network_policy("tap42", [])
+            nm.apply_network_policy("tap42", destinations, guest_ip="172.16.0.42")
 
     @pytest.mark.parametrize("destinations", [None, [], ["203.0.113.7/32"]])
     def test_host_replies_are_ipv4_tcp_reply_direction_only(
         self, destinations: list[str] | None
     ) -> None:
         nm = NetworkManager()
-        script = nm._network_policy_script(
-            "tap42", destinations, guest_ip="172.16.0.42", isolate_host=destinations is None
-        )
+        script = nm._network_policy_script("tap42", destinations, guest_ip="172.16.0.42")
         reply = (
             'input iifname "tap42" ip saddr 172.16.0.42 meta l4proto tcp '
             "ct direction reply ct state established counter accept"
         )
         assert reply in script
-        assert (
-            sum("counter accept" in line for line in script.splitlines() if " input " in line) == 1
-        )
+        accepts = [
+            line for line in script.splitlines() if " input " in line and "counter accept" in line
+        ]
+        assert len(accepts) == (2 if destinations is None else 1)
+        assert ("nd-neighbor-solicit" in script) == (destinations is None)
         assert script.count("ct state") == 1
         assert script.index("169.254.0.0/16") < script.index(reply)
         assert script.index(reply) < script.index('input iifname "tap42" counter drop')
         if destinations is None:
-            # The domain list still owns external forwarding.
+            # External forwarding still belongs to NAT and any domain allowlist.
             baseline = nm._network_policy_script("tap42", None)
             assert [line for line in script.splitlines() if " forward " in line] == [
                 line for line in baseline.splitlines() if " forward " in line
@@ -976,12 +979,8 @@ class TestExplicitNetworkPolicy:
             patch.object(nm, "_run_nft_script") as sync_script,
             patch.object(nm, "_async_run_nft_script") as async_script,
         ):
-            nm.apply_network_policy(
-                "tap42", destinations, guest_ip="172.16.0.42", isolate_host=destinations is None
-            )
-            await nm.async_apply_network_policy(
-                "tap42", destinations, guest_ip="172.16.0.42", isolate_host=destinations is None
-            )
+            nm.apply_network_policy("tap42", destinations, guest_ip="172.16.0.42")
+            await nm.async_apply_network_policy("tap42", destinations, guest_ip="172.16.0.42")
         sync_script.assert_called_once()
         assert 'input iifname "tap42" counter drop' in sync_script.call_args.args[0]
         async_script.assert_awaited_once_with(*sync_script.call_args.args)

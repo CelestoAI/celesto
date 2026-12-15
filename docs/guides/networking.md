@@ -71,9 +71,19 @@ with Celesto(
 
 The `vsock` setting uses a direct connection to the computer for commands and files. It does not need internet access. Networking off blocks IP traffic started inside the computer, including DNS and connections to your machine. Command output and explicit file downloads can still leave the computer through this direct connection.
 
-The default mode is `open`, which enables internet access. Managed Linux TAP networking blocks connections between computers and to IPv4 link-local addresses, including the common cloud metadata address `169.254.169.254`. It does not block every private network or every cloud provider's metadata service. These TAP isolation rules are not a claim about default-open slirp networking.
+## Host isolation on Linux
 
-After upgrading, existing running computers keep their current network rules until Celesto repairs their networking or they restart. Restart them to apply the updated baseline isolation. To use `off` or `restricted`, create a new computer with those settings; reconnecting does not change an existing computer's policy.
+The default mode is `open`, which enables internet access. On Celesto-managed Linux NAT TAP networks, Firecracker and QEMU computers cannot initiate connections to services on your host. This applies with default settings, `mode="open"`, and legacy domain lists, including lists with `"*"`. QEMU's default slirp network and user-managed bridges are unchanged.
+
+You can still initiate IPv4 TCP connections from the host, including SSH and connections to exposed TCP services. Host-initiated ping and UDP traffic cannot receive replies. The direct `vsock` channel is unaffected. IPv6 neighbor discovery remains available for external forwarding in open mode.
+
+Managed TAP networking also blocks connections between computers and to IPv4 link-local addresses, including the common cloud metadata address `169.254.169.254`. Other private networks and metadata services may still be reachable.
+
+### After upgrading
+
+If your workload uses a DNS resolver, proxy, or other service on the host, configure a reachable external alternative allowed by your network policy before upgrading. Some images try the host gateway for DNS first. Celesto rejects those queries so the resolver can try its next server. Lookups may take longer or fail without a reachable fallback.
+
+Use the updated SDK or CLI for all lifecycle operations. Running computers keep their previous rules until network repair or restart. Save your work, then run `celesto computer stop demo` followed by `celesto computer start demo`, replacing `demo` with your computer's name. Celesto refreshes the policy before start, resume, and restore. If installation fails, the operation stops before the guest runs. To switch to `off` or `restricted`, create a new computer with those settings.
 
 ## Allow public web destinations
 
@@ -164,9 +174,7 @@ with Celesto(internet_settings={"allowed_domains": ["api.example.com"]}) as comp
 
 Celesto resolves the names to IPv4 addresses during setup and allows traffic to those addresses on any port. It does not verify the hostname on each connection. Shared hosting may permit other services at the same address, and changing DNS answers may prevent an allowed service from working. DNS servers are not automatically allowed.
 
-With a domain list that excludes `"*"`, Firecracker and QEMU computers on managed Linux NAT TAP networks cannot start connections to your host. They can reply to IPv4 TCP connections you start from the host. Restart running computers after upgrading to apply this rule.
-
-Use `"*"` to allow all destinations. Entries may be hostnames or URLs without a path; Celesto stores their hostnames. Do not combine domain lists with the new modes. HTTP-method restrictions are unsupported and rejected.
+Use `"*"` to allow all external destinations subject to the [managed TAP isolation rules](#host-isolation-on-linux). Entries may be hostnames or URLs without a path; Celesto stores their hostnames. Do not combine domain lists with the new modes. HTTP-method restrictions are unsupported and rejected.
 
 Legacy domain lists require Firecracker private networking or QEMU with `VMConfig.qemu_network="tap"`. Other networking configurations reject restrictions instead of continuing without enforcement. These lists are a compatibility feature, not strict domain filtering.
 

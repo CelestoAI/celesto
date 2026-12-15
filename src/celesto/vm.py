@@ -1952,7 +1952,7 @@ class CelestoManager:
         )
         self.network.add_route(network.guest_ip, network.tap_device)
         if vm_config is None:
-            self.network.apply_network_policy(network.tap_device, None)
+            self.network.apply_network_policy(network.tap_device, None, guest_ip=network.guest_ip)
             self.network.setup_nat(network.tap_device)
         else:
             self._validate_network_policy(vm_config, self._backend_for_config(vm_config))
@@ -2255,11 +2255,7 @@ class CelestoManager:
     def _setup_policy_network(self, config: VMConfig, tap_device: str, guest_ip: str) -> None:
         destinations = self._policy_destinations(config)
         domains = self._legacy_domain_allowlist(config)
-        if domains is not None:
-            self.network.apply_network_policy(
-                tap_device, destinations, guest_ip=guest_ip, isolate_host=True
-            )
-        elif destinations is not None and self._backend_for_config(config) == BACKEND_QEMU:
+        if destinations is None or self._backend_for_config(config) == BACKEND_QEMU:
             self.network.apply_network_policy(tap_device, destinations, guest_ip=guest_ip)
         else:
             self.network.apply_network_policy(tap_device, destinations)
@@ -2275,11 +2271,7 @@ class CelestoManager:
     ) -> None:
         destinations = self._policy_destinations(config)
         domains = self._legacy_domain_allowlist(config)
-        if domains is not None:
-            await self.network.async_apply_network_policy(
-                tap_device, destinations, guest_ip=guest_ip, isolate_host=True
-            )
-        elif destinations is not None and self._backend_for_config(config) == BACKEND_QEMU:
+        if destinations is None or self._backend_for_config(config) == BACKEND_QEMU:
             await self.network.async_apply_network_policy(
                 tap_device, destinations, guest_ip=guest_ip
             )
@@ -2301,11 +2293,7 @@ class CelestoManager:
         settings = config.internet_settings
         if settings is not None and settings.has_explicit_restrictions:
             self.ensure_network_connectivity(vm_info)
-        elif (
-            self._is_nat_attachment(config)
-            and self._uses_host_tap_networking(config, backend)
-            and self._legacy_domain_allowlist(config) is not None
-        ):
+        elif self._is_nat_attachment(config) and self._uses_host_tap_networking(config, backend):
             network = vm_info.network
             if network is None or network.guest_ip is None:
                 raise CelestoError(
@@ -2314,9 +2302,7 @@ class CelestoManager:
                     {"vm_id": vm_info.vm_id, "recovery_command": "celesto computer create"},
                 )
             # Refresh only this TAP's table. Keep existing NAT and domain rules in place.
-            self.network.apply_network_policy(
-                network.tap_device, None, guest_ip=network.guest_ip, isolate_host=True
-            )
+            self.network.apply_network_policy(network.tap_device, None, guest_ip=network.guest_ip)
 
     def ensure_network_connectivity(self, vm_info: VMInfo) -> None:
         """Ensure host-side TAP connectivity exists for network-backed operations."""
@@ -3503,7 +3489,9 @@ class CelestoManager:
         if (
             original_status == VMState.RUNNING
             and capture_policy == SnapshotCapturePolicy.ALLOW_PAUSE
-            and self._legacy_domain_allowlist(vm_info.config) is not None
+            and self._policy_destinations(vm_info.config) is None
+            and self._is_nat_attachment(vm_info.config)
+            and self._uses_host_tap_networking(vm_info.config, backend)
         ):
             # Both successful capture and rollback can resume the source.
             self._prepare_execution_policy(vm_info, backend)

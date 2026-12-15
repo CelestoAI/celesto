@@ -35,6 +35,7 @@ from celesto.exceptions import (
 )
 from celesto.types import (
     InternetSettings,
+    NetworkAttachmentConfig,
     NetworkConfig,
     PortForwardConfig,
     VMConfig,
@@ -2013,18 +2014,34 @@ class TestResolveBootArgs:
         assert 0 <= authkey_at < sshd_at, "key install must precede sshd start"
 
 
-_DomainTap = tuple[VMConfig, MagicMock, MagicMock]
+_ManagedTap = tuple[VMConfig, MagicMock, MagicMock]
 
 
-class TestLegacyDomainPolicy:
+class TestManagedTapPolicy:
+    @pytest.fixture(
+        params=[
+            None,
+            InternetSettings(mode="open"),
+            InternetSettings(allowed_domains=("*",)),
+            InternetSettings(allowed_domains=("example.invalid", "*")),
+            InternetSettings(allowed_domains=("example.invalid",)),
+        ],
+        ids=["default", "open", "wildcard", "mixed-wildcard", "domains"],
+    )
+    def tap_settings(self, request: pytest.FixtureRequest) -> InternetSettings | None:
+        settings = request.param
+        assert settings is None or isinstance(settings, InternetSettings)
+        return settings
+
     @pytest.fixture(params=["firecracker", "qemu"])
-    def domain_tap(
+    def managed_tap(
         self,
         smol_vm: CelestoManager,
         sample_config: VMConfig,
         request: pytest.FixtureRequest,
+        tap_settings: InternetSettings | None,
         monkeypatch: pytest.MonkeyPatch,
-    ) -> _DomainTap:
+    ) -> _ManagedTap:
         monkeypatch.setattr(smol_vm.state, "_host_interface_names", set)
         monkeypatch.setattr(smol_vm, "_local_ssh_port_is_available", lambda port: True)
         monkeypatch.setattr(smol_vm, "_materialize_rootfs", lambda config: config)
@@ -2042,41 +2059,55 @@ class TestLegacyDomainPolicy:
                 "backend": request.param,
                 "qemu_network": "tap",
                 "comm_channel": "ssh",
-                "internet_settings": InternetSettings(allowed_domains=("example.invalid",)),
+                "internet_settings": tap_settings,
             }
         )
         return config, _attach_mock_network(smol_vm), resolver
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_async", [False, True])
-    async def test_create_and_repair_keep_domain_rules(
-        self, smol_vm: CelestoManager, domain_tap: _DomainTap, use_async: bool
+    async def test_create_and_repair_keep_external_policy(
+        self, smol_vm: CelestoManager, managed_tap: _ManagedTap, use_async: bool
     ) -> None:
-        config, network, resolver = domain_tap
+        config, network, resolver = managed_tap
         info = await smol_vm.async_create(config) if use_async else smol_vm.create(config)
         assert info.network is not None
         tap = info.network.tap_device
         guest_ip = info.network.guest_ip
         if use_async:
             network.async_apply_network_policy.assert_awaited_once_with(
-                tap, None, guest_ip=guest_ip, isolate_host=True
+                tap, None, guest_ip=guest_ip
             )
             network.async_setup_nat.assert_awaited_once_with(tap)
-            network.async_apply_egress_allowlist.assert_awaited_once_with(tap, ["203.0.113.7"])
         else:
-            network.apply_network_policy.assert_called_once_with(
-                tap, None, guest_ip=guest_ip, isolate_host=True
-            )
+            network.apply_network_policy.assert_called_once_with(tap, None, guest_ip=guest_ip)
             network.setup_nat.assert_called_once_with(tap)
-            network.apply_egress_allowlist.assert_called_once_with(tap, ["203.0.113.7"])
-        resolver.assert_called_once_with(("example.invalid",))
+        domains = (
+            config.internet_settings is not None
+            and not config.internet_settings.is_allow_all_domains
+        )
+        allowlist = (
+            network.async_apply_egress_allowlist if use_async else network.apply_egress_allowlist
+        )
+        if domains:
+            resolver.assert_called_once_with(("example.invalid",))
+            if use_async:
+                allowlist.assert_awaited_once_with(tap, ["203.0.113.7"])
+            else:
+                allowlist.assert_called_once_with(tap, ["203.0.113.7"])
+        else:
+            resolver.assert_not_called()
+            allowlist.assert_not_called()
 
         network.reset_mock()
         smol_vm.ensure_network_connectivity(info)
-        network.apply_network_policy.assert_called_once_with(
-            tap, None, guest_ip=guest_ip, isolate_host=True
-        )
-        network.apply_egress_allowlist.assert_called_once_with(tap, ["203.0.113.7"])
+        network.apply_network_policy.assert_called_once_with(tap, None, guest_ip=guest_ip)
+        network.setup_nat.assert_called_once_with(tap)
+        if domains:
+            network.apply_egress_allowlist.assert_called_once_with(tap, ["203.0.113.7"])
+        else:
+            network.apply_egress_allowlist.assert_not_called()
+            resolver.assert_not_called()
         network.setup_ssh_port_forward.assert_called_once()
 
         network.reset_mock()
@@ -2089,9 +2120,9 @@ class TestLegacyDomainPolicy:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("use_async", [False, True])
     async def test_create_stops_before_nat_on_policy_failure(
-        self, smol_vm: CelestoManager, domain_tap: _DomainTap, use_async: bool
+        self, smol_vm: CelestoManager, managed_tap: _ManagedTap, use_async: bool
     ) -> None:
-        config, network, resolver = domain_tap
+        config, network, resolver = managed_tap
         policy = network.async_apply_network_policy if use_async else network.apply_network_policy
         policy.side_effect = CelestoError("policy install failed")
         with (
@@ -2106,6 +2137,7 @@ class TestLegacyDomainPolicy:
         network.setup_nat.assert_not_called()
         network.async_setup_nat.assert_not_awaited()
         resolver.assert_not_called()
+        assert smol_vm.state.get_ip_lease(config.vm_id) is None
         with pytest.raises(VMNotFoundError):
             smol_vm.state.get_vm(config.vm_id)
 
@@ -2113,9 +2145,9 @@ class TestLegacyDomainPolicy:
         ("operation", "action"), [("resume", "resume"), ("create_snapshot", "snapshot create")]
     )
     def test_busy_vm_rejected_before_policy_lookup(
-        self, smol_vm: CelestoManager, domain_tap: _DomainTap, operation: str, action: str
+        self, smol_vm: CelestoManager, managed_tap: _ManagedTap, operation: str, action: str
     ) -> None:
-        config, network, _ = domain_tap
+        config, network, _ = managed_tap
         with (
             smol_vm._vm_operation_guard(config.vm_id, "stop"),
             patch.object(smol_vm.state, "get_vm") as get_vm,
@@ -2128,20 +2160,20 @@ class TestLegacyDomainPolicy:
         network.apply_network_policy.assert_not_called()
 
     @pytest.fixture
-    def failing_policy_tap(self, smol_vm: CelestoManager, domain_tap: _DomainTap) -> _DomainTap:
-        config, network, _ = domain_tap
+    def failing_policy_tap(self, smol_vm: CelestoManager, managed_tap: _ManagedTap) -> _ManagedTap:
+        config, network, _ = managed_tap
 
         def fail_policy(*_args: object, **_kwargs: object) -> None:
             assert config.vm_id in smol_vm._active_vm_operations
             raise CelestoError("policy install failed")
 
         network.apply_network_policy.side_effect = fail_policy
-        return domain_tap
+        return managed_tap
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("operation", ["start", "async_start", "resume"])
     async def test_saved_policy_failure_prevents_execution(
-        self, smol_vm: CelestoManager, failing_policy_tap: _DomainTap, operation: str
+        self, smol_vm: CelestoManager, failing_policy_tap: _ManagedTap, operation: str
     ) -> None:
         config, network, resolver = failing_policy_tap
         info = VMInfo(
@@ -2162,9 +2194,7 @@ class TestLegacyDomainPolicy:
                 await smol_vm.async_start(info.vm_id)
             else:
                 getattr(smol_vm, operation)(info.vm_id)
-        network.apply_network_policy.assert_called_once_with(
-            "tap42", None, guest_ip="172.16.0.42", isolate_host=True
-        )
+        network.apply_network_policy.assert_called_once_with("tap42", None, guest_ip="172.16.0.42")
         assert info.vm_id not in smol_vm._active_vm_operations
         resolver.assert_not_called()
         start_adapter.assert_not_called()
@@ -2173,9 +2203,9 @@ class TestLegacyDomainPolicy:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("worker_fails", [False, True])
     async def test_cancelled_start_keeps_claim_until_policy_finishes(
-        self, smol_vm: CelestoManager, domain_tap: _DomainTap, worker_fails: bool
+        self, smol_vm: CelestoManager, managed_tap: _ManagedTap, worker_fails: bool
     ) -> None:
-        config, _, _ = domain_tap
+        config, _, _ = managed_tap
         info = smol_vm.create(config)
         loop = asyncio.get_running_loop()
         entered, release = asyncio.Event(), threading.Event()
@@ -2209,7 +2239,7 @@ class TestLegacyDomainPolicy:
             runtime.assert_not_called()
 
     def test_policy_failure_precedes_snapshot_pause_and_rollback(
-        self, smol_vm: CelestoManager, failing_policy_tap: _DomainTap
+        self, smol_vm: CelestoManager, failing_policy_tap: _ManagedTap
     ) -> None:
         config, _, resolver = failing_policy_tap
         if config.backend == "qemu":
@@ -2235,24 +2265,68 @@ class TestLegacyDomainPolicy:
         assert info.vm_id not in smol_vm._active_vm_operations
         resolver.assert_not_called()
 
-    @pytest.mark.parametrize(
-        "settings",
-        [
-            None,
-            InternetSettings(mode="open"),
-            InternetSettings(allowed_domains=("*", "example.invalid")),
-        ],
-    )
-    def test_open_tap_keeps_existing_policy(
-        self, smol_vm: CelestoManager, domain_tap: _DomainTap, settings: InternetSettings | None
+    def test_resume_refreshes_policy_before_runtime(
+        self, smol_vm: CelestoManager, managed_tap: _ManagedTap
     ) -> None:
-        config, network, resolver = domain_tap
-        info = smol_vm.create(config.model_copy(update={"internet_settings": settings}))
-        assert info.network is not None and info.config.backend is not None
-        smol_vm._prepare_execution_policy(info, info.config.backend)
-        network.apply_network_policy.assert_called_once_with(info.network.tap_device, None)
-        network.setup_nat.assert_called_once_with(info.network.tap_device)
+        config, network, resolver = managed_tap
+        info = smol_vm.create(config)
+        assert info.network is not None
+        paused = smol_vm.state.update_vm(info.vm_id, status=VMState.PAUSED)
+        network.reset_mock()
+        resolver.reset_mock()
+        with patch.object(smol_vm, "_runtime_adapter_for_vm") as runtime:
+            network.attach_mock(runtime.return_value.resume, "resume")
+            assert smol_vm.resume(info.vm_id).status == VMState.RUNNING
+        assert network.mock_calls == [
+            call.apply_network_policy(
+                info.network.tap_device, None, guest_ip=info.network.guest_ip
+            ),
+            call.resume(paused),
+        ]
         resolver.assert_not_called()
+
+    def test_resume_requires_saved_tap_settings(
+        self, smol_vm: CelestoManager, managed_tap: _ManagedTap
+    ) -> None:
+        config, network, _ = managed_tap
+        info = _info(config, VMState.PAUSED)
+        with (
+            patch.object(smol_vm.state, "get_vm", return_value=info),
+            patch.object(smol_vm, "_runtime_adapter_for_vm") as runtime,
+            pytest.raises(CelestoError, match="incomplete network settings") as failure,
+        ):
+            smol_vm.resume(info.vm_id)
+        assert failure.value.details["recovery_command"] == "celesto computer create"
+        network.apply_network_policy.assert_not_called()
+        runtime.assert_not_called()
+
+    def test_restore_without_config_installs_default_policy(self, smol_vm: CelestoManager) -> None:
+        network = _attach_mock_network(smol_vm)
+        saved = NetworkConfig(
+            tap_device="tap42", guest_ip="172.16.0.42", guest_mac="52:54:00:00:00:42"
+        )
+        smol_vm._ensure_tap_network_for_restore("vm001", saved)
+        network.apply_network_policy.assert_called_once_with("tap42", None, guest_ip=saved.guest_ip)
+        network.setup_nat.assert_called_once_with("tap42")
+
+    @pytest.mark.parametrize(
+        "backend,attachment", [("firecracker", "bridge"), ("qemu", "bridge"), ("qemu", "slirp")]
+    )
+    def test_open_policy_skips_unmanaged_networks(
+        self, smol_vm: CelestoManager, sample_config: VMConfig, backend: str, attachment: str
+    ) -> None:
+        config = sample_config.model_copy(
+            update={
+                "backend": backend,
+                "guest_managed_networking": attachment == "bridge",
+                "network_attachment": NetworkAttachmentConfig(mode="bridge", bridge="br0")
+                if attachment == "bridge"
+                else NetworkAttachmentConfig(),
+            }
+        )
+        network = _attach_mock_network(smol_vm)
+        smol_vm._prepare_execution_policy(_info(config, VMState.STOPPED), backend)
+        network.apply_network_policy.assert_not_called()
 
 
 class TestExplicitPolicyLifecycle:
