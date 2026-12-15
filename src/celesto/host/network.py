@@ -1929,9 +1929,11 @@ class NetworkManager:
     ) -> str:
         """Replace one policy atomically, ahead of all ordinary forwarding accepts.
 
-        None preserves open access; [] denies outbound access. QEMU may reply to
-        host-originated IPv4 TCP connections. No outbound connection-state
-        exemption: stale conntrack cannot override the destination policy on reuse.
+        None leaves forwarding to the NAT and domain rules. An empty list denies
+        outbound access. Supplying either a destination list or a guest address
+        blocks new connections from the guest to the host. The guest address
+        allows replies to IPv4 TCP connections initiated by the host.
+        Stale conntrack state cannot override the destination policy on reuse.
         A separate owned table avoids handle discovery and cross-VM update races.
         """
         table = self._policy_table(tap_device)
@@ -1956,17 +1958,17 @@ class NetworkManager:
             f"add rule inet {table} forward iifname {tap} ip daddr 169.254.0.0/16 counter drop",
             f"add rule inet {table} input iifname {tap} ip daddr 169.254.0.0/16 counter drop",
         ]
+        if reply_address is not None:
+            lines.append(
+                f"add rule inet {table} input iifname {tap} ip saddr {reply_address} "
+                "meta l4proto tcp ct direction reply ct state established counter accept"
+            )
+        if destinations is not None or reply_address is not None:
+            lines.append(f"add rule inet {table} input iifname {tap} counter drop")
+
         if destinations is not None:
-            if reply_address is not None:
-                lines.append(
-                    f"add rule inet {table} input iifname {tap} ip saddr {reply_address} "
-                    "meta l4proto tcp ct direction reply ct state established counter accept"
-                )
-            lines.extend(
-                [
-                    f"add rule inet {table} input iifname {tap} counter drop",
-                    f"add rule inet {table} forward iifname {tap} meta nfproto ipv6 counter drop",
-                ]
+            lines.append(
+                f"add rule inet {table} forward iifname {tap} meta nfproto ipv6 counter drop"
             )
             if destinations:
                 lines.append(

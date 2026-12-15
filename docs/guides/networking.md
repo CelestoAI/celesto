@@ -164,6 +164,8 @@ with Celesto(internet_settings={"allowed_domains": ["api.example.com"]}) as comp
 
 Celesto resolves the names to IPv4 addresses during setup and allows traffic to those addresses on any port. It does not verify the hostname on each connection. Shared hosting may permit other services at the same address, and changing DNS answers may prevent an allowed service from working. DNS servers are not automatically allowed.
 
+With a domain list that excludes `"*"`, Firecracker and QEMU computers on managed Linux NAT TAP networks cannot start connections to your host. They can reply to IPv4 TCP connections you start from the host. Restart running computers after upgrading to apply this rule.
+
 Use `"*"` to allow all destinations. Entries may be hostnames or URLs without a path; Celesto stores their hostnames. Do not combine domain lists with the new modes. HTTP-method restrictions are unsupported and rejected.
 
 Legacy domain lists require Firecracker private networking or QEMU with `VMConfig.qemu_network="tap"`. Other networking configurations reject restrictions instead of continuing without enforcement. These lists are a compatibility feature, not strict domain filtering.

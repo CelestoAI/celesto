@@ -1937,16 +1937,6 @@ class CelestoManager:
             self._validate_network_policy(vm_config, self._backend_for_config(vm_config))
             self._setup_policy_network(vm_config, network.tap_device, network.guest_ip)
 
-        # Re-apply domain allowlist if the original config had one
-        if (
-            vm_config is not None
-            and vm_config.internet_settings is not None
-            and vm_config.internet_settings.mode is None
-            and not vm_config.internet_settings.is_allow_all_domains
-        ):
-            allowed_ips = resolve_domains_to_ips(vm_config.internet_settings.allowed_domains)
-            self.network.apply_egress_allowlist(network.tap_device, allowed_ips)
-
         if network.ssh_host_port is not None:
             self.network.setup_ssh_port_forward(
                 vm_id=vm_id,
@@ -2234,9 +2224,23 @@ class CelestoManager:
             return list(settings.allowed_cidrs)
         return None
 
+    @staticmethod
+    def _legacy_domain_allowlist(config: VMConfig) -> tuple[str, ...] | None:
+        settings = config.internet_settings
+        if settings is not None and settings.mode is None and not settings.is_allow_all_domains:
+            return settings.allowed_domains
+        return None
+
+    def _tap_policy_with_host_replies(self, config: VMConfig) -> bool:
+        """Select managed NAT policies that isolate the host but allow management replies."""
+        settings = config.internet_settings
+        if settings is not None and settings.has_explicit_restrictions:
+            return self._backend_for_config(config) == BACKEND_QEMU
+        return self._legacy_domain_allowlist(config) is not None
+
     def _setup_policy_network(self, config: VMConfig, tap_device: str, guest_ip: str) -> None:
         destinations = self._policy_destinations(config)
-        if destinations is not None and self._backend_for_config(config) == BACKEND_QEMU:
+        if self._tap_policy_with_host_replies(config):
             self.network.apply_network_policy(tap_device, destinations, guest_ip=guest_ip)
         else:
             self.network.apply_network_policy(tap_device, destinations)
@@ -2244,12 +2248,15 @@ class CelestoManager:
             self.network.setup_nat(tap_device)
         else:
             self.network.setup_nat(tap_device, allow_outbound=False)
+        domains = self._legacy_domain_allowlist(config)
+        if domains is not None:
+            self.network.apply_egress_allowlist(tap_device, resolve_domains_to_ips(domains))
 
     async def _async_setup_policy_network(
         self, config: VMConfig, tap_device: str, guest_ip: str
     ) -> None:
         destinations = self._policy_destinations(config)
-        if destinations is not None and self._backend_for_config(config) == BACKEND_QEMU:
+        if self._tap_policy_with_host_replies(config):
             await self.network.async_apply_network_policy(
                 tap_device, destinations, guest_ip=guest_ip
             )
@@ -2259,6 +2266,33 @@ class CelestoManager:
             await self.network.async_setup_nat(tap_device)
         else:
             await self.network.async_setup_nat(tap_device, allow_outbound=False)
+        domains = self._legacy_domain_allowlist(config)
+        if domains is not None:
+            await self.network.async_apply_egress_allowlist(
+                tap_device, resolve_domains_to_ips(domains)
+            )
+
+    def _prepare_execution_policy(self, vm_info: VMInfo, backend: str) -> None:
+        """Refresh saved policies before allowing a stopped or paused guest to run."""
+        config = vm_info.config
+        self._validate_network_policy(config, backend)
+        settings = config.internet_settings
+        if settings is not None and settings.has_explicit_restrictions:
+            self.ensure_network_connectivity(vm_info)
+        elif (
+            self._is_nat_attachment(config)
+            and self._uses_host_tap_networking(config, backend)
+            and self._tap_policy_with_host_replies(config)
+        ):
+            network = vm_info.network
+            if network is None or network.guest_ip is None:
+                raise CelestoError(
+                    f"Computer '{vm_info.vm_id}' has incomplete network settings. "
+                    "Create a new computer with 'celesto computer create'.",
+                    {"vm_id": vm_info.vm_id, "recovery_command": "celesto computer create"},
+                )
+            # Refresh only this TAP's table. Keep existing NAT and domain rules in place.
+            self.network.apply_network_policy(network.tap_device, None, guest_ip=network.guest_ip)
 
     def ensure_network_connectivity(self, vm_info: VMInfo) -> None:
         """Ensure host-side TAP connectivity exists for network-backed operations."""
@@ -2310,14 +2344,6 @@ class CelestoManager:
         assert network.guest_ip is not None  # Bridge mode returned above.
         self.network.add_route(network.guest_ip, network.tap_device)
         self._setup_policy_network(vm_info.config, network.tap_device, network.guest_ip)
-
-        if (
-            vm_info.config.internet_settings is not None
-            and vm_info.config.internet_settings.mode is None
-            and not vm_info.config.internet_settings.is_allow_all_domains
-        ):
-            allowed_ips = resolve_domains_to_ips(vm_info.config.internet_settings.allowed_domains)
-            self.network.apply_egress_allowlist(network.tap_device, allowed_ips)
 
         if network.ssh_host_port is not None:
             self.network.setup_ssh_port_forward(
@@ -2869,17 +2895,6 @@ class CelestoManager:
             self.network.add_route(guest_ip, tap_name)
             self._setup_policy_network(effective_config, tap_name, guest_ip)
 
-            # Apply domain allowlist if configured
-            if (
-                effective_config.internet_settings is not None
-                and effective_config.internet_settings.mode is None
-                and not effective_config.internet_settings.is_allow_all_domains
-            ):
-                allowed_ips = resolve_domains_to_ips(
-                    effective_config.internet_settings.allowed_domains
-                )
-                self.network.apply_egress_allowlist(tap_name, allowed_ips)
-
             if ssh_host_port is not None:
                 self.network.setup_ssh_port_forward(
                     vm_id=effective_config.vm_id,
@@ -2978,12 +2993,7 @@ class CelestoManager:
         if backend == BACKEND_QEMU and vm_id in self._qemu_console_relays:
             # This is preflight, not a failed launch: preserve the stopped state.
             self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
-        self._validate_network_policy(vm_info.config, backend)
-        if (
-            vm_info.config.internet_settings is not None
-            and vm_info.config.internet_settings.has_explicit_restrictions
-        ):
-            self.ensure_network_connectivity(vm_info)
+        self._prepare_execution_policy(vm_info, backend)
 
         if backend == BACKEND_VZ:
             self._enforce_macos_concurrency_limit(vm_id)
@@ -3151,12 +3161,7 @@ class CelestoManager:
         if vm_info.status != VMState.PAUSED:
             self._raise_crashed_or_state_error(vm_info, action="resume")
 
-        self._validate_network_policy(vm_info.config, self._backend_for_vm(vm_info))
-        if (
-            vm_info.config.internet_settings is not None
-            and vm_info.config.internet_settings.has_explicit_restrictions
-        ):
-            self.ensure_network_connectivity(vm_info)
+        self._prepare_execution_policy(vm_info, self._backend_for_vm(vm_info))
         try:
             self._runtime_adapter_for_vm(vm_info).resume(vm_info)
         except Exception:
@@ -3463,6 +3468,14 @@ class CelestoManager:
                     },
                 )
             shutil.rmtree(snapshot_root)
+
+        if (
+            original_status == VMState.RUNNING
+            and capture_policy == SnapshotCapturePolicy.ALLOW_PAUSE
+            and self._legacy_domain_allowlist(vm_info.config) is not None
+        ):
+            # Both successful capture and rollback can resume the source.
+            self._prepare_execution_policy(vm_info, backend)
 
         snapshot_persisted = False
 
@@ -5569,17 +5582,6 @@ class CelestoManager:
             await self.network.async_add_route(guest_ip, tap_name)
             await self._async_setup_policy_network(effective_config, tap_name, guest_ip)
 
-            # Apply domain allowlist if configured
-            if (
-                effective_config.internet_settings is not None
-                and effective_config.internet_settings.mode is None
-                and not effective_config.internet_settings.is_allow_all_domains
-            ):
-                allowed_ips = resolve_domains_to_ips(
-                    effective_config.internet_settings.allowed_domains
-                )
-                await self.network.async_apply_egress_allowlist(tap_name, allowed_ips)
-
             if ssh_host_port is not None:
                 await self.network.async_setup_ssh_port_forward(
                     vm_id=effective_config.vm_id,
@@ -5647,12 +5649,7 @@ class CelestoManager:
         backend = self._backend_for_vm(vm_info)
         if backend == BACKEND_QEMU and vm_id in self._qemu_console_relays:
             await self._async_close_runtime_log(vm_id, backend, vm_info.control_socket_path)
-        self._validate_network_policy(vm_info.config, backend)
-        if (
-            vm_info.config.internet_settings is not None
-            and vm_info.config.internet_settings.has_explicit_restrictions
-        ):
-            await asyncio.to_thread(self.ensure_network_connectivity, vm_info)
+        await asyncio.to_thread(self._prepare_execution_policy, vm_info, backend)
 
         if backend == BACKEND_VZ:
             self._enforce_macos_concurrency_limit(vm_id)

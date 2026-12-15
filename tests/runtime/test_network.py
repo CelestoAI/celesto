@@ -885,6 +885,8 @@ class TestExplicitNetworkPolicy:
             assert 'input iifname "tap42" counter drop' in script
             assert "meta nfproto ipv6 counter drop" in script
             assert 'delete element inet celesto_filter allowed_taps { "tap42" }' in script
+        else:
+            assert 'input iifname "tap42" counter drop' not in script
         if destinations:
             assert script.index("169.254.0.0/16") < script.index("203.0.113.7/32")
             assert script.index("203.0.113.7/32") < script.index(
@@ -916,8 +918,10 @@ class TestExplicitNetworkPolicy:
         with pytest.raises(RuntimeError, match="nft failed"):
             nm.apply_network_policy("tap42", [])
 
-    @pytest.mark.parametrize("destinations", [[], ["203.0.113.7/32"]])
-    def test_qemu_host_replies_are_ipv4_tcp_reply_direction_only(self, destinations):
+    @pytest.mark.parametrize("destinations", [None, [], ["203.0.113.7/32"]])
+    def test_host_replies_are_ipv4_tcp_reply_direction_only(
+        self, destinations: list[str] | None
+    ) -> None:
         nm = NetworkManager()
         script = nm._network_policy_script("tap42", destinations, guest_ip="172.16.0.42")
         reply = (
@@ -925,10 +929,21 @@ class TestExplicitNetworkPolicy:
             "ct direction reply ct state established counter accept"
         )
         assert reply in script
+        assert (
+            sum("counter accept" in line for line in script.splitlines() if " input " in line) == 1
+        )
         assert script.count("ct state") == 1
         assert script.index("169.254.0.0/16") < script.index(reply)
         assert script.index(reply) < script.index('input iifname "tap42" counter drop')
-        assert 'forward iifname "tap42" meta nfproto ipv6 counter drop' in script
+        if destinations is None:
+            # The domain list still owns external forwarding.
+            baseline = nm._network_policy_script("tap42", None)
+            assert [line for line in script.splitlines() if " forward " in line] == [
+                line for line in baseline.splitlines() if " forward " in line
+            ]
+            assert "allowed_taps" not in script
+        else:
+            assert 'forward iifname "tap42" meta nfproto ipv6 counter drop' in script
         assert script.count("flush table") == 1
 
     def test_reply_address_must_be_ipv4(self):
@@ -940,15 +955,19 @@ class TestExplicitNetworkPolicy:
         nm._run_nft_script.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_async_qemu_reply_policy_matches_sync(self):
+    @pytest.mark.parametrize("destinations", [None, []])
+    async def test_async_reply_policy_matches_sync(self, destinations: list[str] | None) -> None:
         nm = NetworkManager()
-        nm._ensure_nftables_base = MagicMock()
-        nm._async_ensure_nftables_base = AsyncMock()
-        nm._run_nft_script = MagicMock()
-        nm._async_run_nft_script = AsyncMock()
-        nm.apply_network_policy("tap42", [], guest_ip="172.16.0.42")
-        await nm.async_apply_network_policy("tap42", [], guest_ip="172.16.0.42")
-        assert nm._run_nft_script.call_args == nm._async_run_nft_script.call_args
+        with (
+            patch.object(nm, "_ensure_nftables_base"),
+            patch.object(nm, "_async_ensure_nftables_base"),
+            patch.object(nm, "_run_nft_script") as sync_script,
+            patch.object(nm, "_async_run_nft_script") as async_script,
+        ):
+            nm.apply_network_policy("tap42", destinations, guest_ip="172.16.0.42")
+            await nm.async_apply_network_policy("tap42", destinations, guest_ip="172.16.0.42")
+        sync_script.assert_called_once()
+        async_script.assert_awaited_once_with(*sync_script.call_args.args)
 
     def test_cleanup_only_deletes_owned_policy(self) -> None:
         nm = NetworkManager()
