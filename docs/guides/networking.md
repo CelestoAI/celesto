@@ -77,13 +77,15 @@ The default mode is `open`, which enables internet access. On Celesto-managed Li
 
 You can still initiate IPv4 TCP connections from the host, including SSH and connections to exposed TCP services. Host-initiated ping and UDP traffic cannot receive replies. The direct `vsock` channel is unaffected. IPv6 neighbor discovery remains available for external forwarding in open mode.
 
-Host isolation applies to traffic the host receives directly. Traffic the host forwards to other destinations remains subject to the forwarding rules.
+Celesto manages the per-TAP policy and replaces it during refresh. Integrations should keep custom rules in separate tables. Host isolation applies to traffic the host receives directly. Traffic the host forwards to other destinations remains subject to the forwarding rules.
 
 Managed TAP networking also blocks connections between computers and to IPv4 link-local addresses, including the common cloud metadata address `169.254.169.254`. Other private networks and metadata services may still be reachable.
 
 ### After upgrading
 
-If your workload uses a DNS resolver, proxy, or other service on the host, configure a reachable external alternative allowed by your network policy before upgrading. Some images try the host gateway for DNS first. Celesto rejects those queries so the resolver can try its next server. Lookups may take longer or fail without a reachable fallback.
+If your workload uses a DNS resolver, proxy, or other service on the host, configure a reachable external alternative allowed by your network policy before upgrading. Some images try the host gateway for DNS first. In open and legacy domain modes, Celesto rejects IPv4 UDP queries to the host on port 53 so the resolver can try its next server. Lookups may take longer or fail without a reachable fallback.
+
+Before upgrading, check that the account running Celesto can run `sudo -n nft` on the Linux host. Run `celesto setup` to configure non-interactive privileges. The kernel must support nftables rejection in the `inet` family (`nft_reject_inet`, built in or available as a module) for open and legacy domain policies. Start, resume, restore and snapshots that pause a running computer stop before changing its execution state if the policy cannot be installed.
 
 Use the updated SDK or CLI for all lifecycle operations. Upgrading alone leaves running computers on their previous rules. Opening an SSH connection through Celesto or calling `expose_local()` can trigger network repair and apply the new rules immediately. Taking a snapshot that can pause a running computer also refreshes the rules before capture.
 
@@ -176,7 +178,7 @@ with Celesto(internet_settings={"allowed_domains": ["api.example.com"]}) as comp
     computer.run("curl https://api.example.com")
 ```
 
-Celesto resolves the names to IPv4 addresses during setup and allows traffic to those addresses on any port. It does not verify the hostname on each connection. Shared hosting may permit other services at the same address, and changing DNS answers may prevent an allowed service from working. DNS servers are not automatically allowed.
+Celesto resolves the names to IPv4 addresses when it sets up or repairs networking, starts, resumes or restores a computer, and before a snapshot pauses a running computer. It allows traffic to the resulting addresses on any port. If no name resolves, the list permits no new outbound connections. It does not verify the hostname on each connection. Shared hosting may permit other services at the same address, and changing DNS answers may prevent an allowed service from working. DNS servers are not automatically allowed.
 
 Use `"*"` to allow all external destinations subject to the [managed TAP isolation rules](#host-isolation-on-linux). Entries may be hostnames or URLs without a path; Celesto stores their hostnames. Do not combine domain lists with the new modes. HTTP-method restrictions are unsupported and rejected.
 

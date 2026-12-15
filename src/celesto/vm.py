@@ -42,7 +42,7 @@ import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator, Coroutine, Iterator
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TextIO, cast
@@ -55,6 +55,7 @@ from celesto.exceptions import (
     BridgeTapOwnershipError,
     CelestoError,
     NetworkError,
+    OperationTimeoutError,
     SnapshotAlreadyExistsError,
     SnapshotNotFoundError,
     VMAlreadyExistsError,
@@ -109,6 +110,10 @@ from celesto.types import (
     VsockConfig,
 )
 from celesto.utils import RUNTIME_PRIVILEGE_SETUP_HINT, which
+
+
+class _VMOperationBusyError(CelestoError):
+    """A conflicting operation still owns the computer."""
 
 
 def _validate_cleanup_id(vm_id: str) -> None:
@@ -813,6 +818,11 @@ class CelestoManager:
         # Core state is process-local by default. Persistent inventory is an
         # explicit CLI concern and is injected by CLI entry points.
         self.state: StateManagerProtocol = state_manager or MemoryStateManager(self.data_dir)
+        # Older custom inventories may only coordinate within a single data directory.
+        directory = getattr(self.state, "operation_lock_dir", None)
+        self._inventory_lock_dir = (
+            directory if isinstance(directory, Path) else self.data_dir / "locks"
+        )
         self.network = NetworkManager()
         self.host = HostManager()
         self._public_egress: dict[str, PublicEgressSession] = {}
@@ -916,8 +926,9 @@ class CelestoManager:
         failures: list[tuple[str, Exception]] = []
         for vm_id in dict.fromkeys((*self._public_egress, *self._unrecorded_public_launches)):
             try:
-                self._stop_claimed(vm_id, 10.0)
-                self._stop_public_egress(vm_id)
+                with self._vm_operation_guard(vm_id, "stop", during_close=True):
+                    self._stop_claimed(vm_id, 10.0)
+                    self._stop_public_egress(vm_id)
             except Exception as exc:
                 failures.append((vm_id, exc))
         if failures:
@@ -1133,7 +1144,12 @@ class CelestoManager:
         raise VMAlreadyExistsError(vm_id)
 
     def _acquire_operation_lock(
-        self, lock_name: str, *, lock_dir: Path | None = None, blocking: bool = True
+        self,
+        lock_name: str,
+        *,
+        lock_dir: Path | None = None,
+        blocking: bool = True,
+        shared: bool = False,
     ) -> tuple[Any | None, TextIO | None]:
         """Acquire one named cross-process operation lock."""
         try:
@@ -1141,16 +1157,33 @@ class CelestoManager:
         except ImportError:
             if not blocking:
                 raise CelestoError(
-                    "Computer operations require a host with file locking support."
+                    "This host lacks file locking support. Use a Linux or macOS host with fcntl."
                 ) from None
             return None, None
 
         if lock_dir is None:
             lock_dir = self.data_dir / "locks"
         _mkdir_private(lock_dir)
-        lock_file = (lock_dir / lock_name).open("a")
+        path = lock_dir / lock_name
+        flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW
         try:
-            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = os.open(path, flags)
+        else:
+            # Only change the owner of a file this call created.
+            try:
+                owner = _get_sudo_user_info()
+                if owner is not None:
+                    os.fchown(fd, owner.pw_uid, owner.pw_gid)
+            except BaseException:
+                os.close(fd)
+                raise
+        lock_file = os.fdopen(fd, "a+")
+        try:
+            flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            if not blocking:
+                flags |= fcntl.LOCK_NB
             fcntl.flock(lock_file.fileno(), flags)
         except BaseException:
             lock_file.close()
@@ -1178,8 +1211,7 @@ class CelestoManager:
         """Serialize create-time disk mutation for one VM ID."""
         lock = self._acquire_vm_create_lock(vm_id)
         try:
-            with self._vm_operation_guard(vm_id, "create --name"):
-                yield
+            yield
         finally:
             self._release_operation_lock(lock)
 
@@ -1188,22 +1220,32 @@ class CelestoManager:
         """Async wrapper that acquires the file lock off the event loop."""
         lock = await asyncio.to_thread(self._acquire_vm_create_lock, vm_id)
         try:
-            with self._vm_operation_guard(vm_id, "create --name"):
-                yield
+            yield
         finally:
             await asyncio.to_thread(self._release_operation_lock, lock)
 
     @contextmanager
-    def _snapshot_operation_locks(self, vm_id: str, snapshot_id: str) -> Iterator[None]:
-        """Serialize snapshots by source VM and globally unique snapshot ID."""
-        locks: list[tuple[Any | None, TextIO | None]] = []
+    def _snapshot_id_lock(self, snapshot_id: str) -> Iterator[None]:
+        """Protect snapshot metadata and files across create, restore and delete."""
+        lock = self._acquire_operation_lock(
+            f"snapshot-{snapshot_id}.lock", lock_dir=self._inventory_lock_dir
+        )
         try:
-            locks.append(self._acquire_operation_lock(f"{vm_id}.snapshot.lock"))
-            locks.append(self._acquire_operation_lock(f"snapshot-{snapshot_id}.lock"))
             yield
         finally:
-            for lock in reversed(locks):
-                self._release_operation_lock(lock)
+            self._release_operation_lock(lock)
+
+    @contextmanager
+    def _snapshot_operation_locks(self, vm_id: str, snapshot_id: str) -> Iterator[None]:
+        """Serialize snapshots by source VM and globally unique snapshot ID."""
+        lock = self._acquire_operation_lock(
+            f"{vm_id}.snapshot.lock", lock_dir=self._inventory_lock_dir
+        )
+        try:
+            with self._snapshot_id_lock(snapshot_id):
+                yield
+        finally:
+            self._release_operation_lock(lock)
 
     @staticmethod
     def _restore_staging_disk_path(managed_disk_path: Path) -> Path:
@@ -2218,58 +2260,78 @@ class CelestoManager:
 
     @contextmanager
     def _vm_operation_guard(
-        self, vm_id: str, action: str | None, *, target: str | None = None
+        self,
+        vm_id: str,
+        action: str | None,
+        *,
+        target: str | None = None,
+        live_snapshot: bool = False,
+        during_close: bool = False,
+        recovery_command: str | None = None,
     ) -> Iterator[None]:
         """Claim a computer across inventory users before reading its saved state."""
         _validate_cleanup_id(vm_id)
-        command = f"celesto computer {action} {target or vm_id}" if action else None
+        repair = action is None
+        # A live disk backup and a network repair are independent. Repairs
+        # serialize with each other, and both exclude lifecycle mutations.
+        key = f"{vm_id}.repair" if repair else vm_id
+        command = recovery_command or (
+            f"celesto computer {action} {target or vm_id}" if action else None
+        )
         retry = f"retry '{command}'" if command else "retry the operation"
         details = {"vm_id": vm_id}
         if command:
             details["recovery_command"] = command
 
-        def busy() -> CelestoError:
-            return CelestoError(
+        def busy() -> _VMOperationBusyError:
+            return _VMOperationBusyError(
                 f"Computer '{vm_id}' is busy. Wait for the current operation to finish, "
                 f"then {retry}.",
                 details,
             )
 
         with self._vm_operation_lock:
-            if self._closed or self._close_requested:
+            if self._closed or (self._close_requested and not during_close):
                 status = "closed" if self._closed else "closing"
                 raise CelestoError(
                     f"This session is {status}. Create a new session, then {retry}.", details
                 )
-            if vm_id in self._active_vm_operations:
+            if key in self._active_vm_operations:
                 raise busy()
-            self._active_vm_operations.add(vm_id)
+            self._active_vm_operations.add(key)
         try:
             # The inventory can be shared by managers with different runtime paths.
             # Never wait on an owner that may need this same event loop.
-            directory = getattr(self.state, "operation_lock_dir", None)
-            try:
-                lock = self._acquire_operation_lock(
-                    f"{vm_id}.lifecycle.lock",
-                    lock_dir=directory if isinstance(directory, Path) else None,
-                    blocking=False,
-                )
-            except BlockingIOError:
-                raise busy() from None
-            except OSError as exc:
-                raise CelestoError(
-                    f"Could not lock computer '{vm_id}'. Check access to the Celesto data "
-                    f"directory, then {retry}.",
-                    details,
-                ) from exc
-            try:
+            with ExitStack() as locks:
+
+                def claim(kind: str, *, shared: bool = False) -> None:
+                    try:
+                        lock = self._acquire_operation_lock(
+                            f"{vm_id}.{kind}.lock",
+                            lock_dir=self._inventory_lock_dir,
+                            blocking=False,
+                            shared=shared,
+                        )
+                    except BlockingIOError:
+                        raise busy() from None
+                    except OSError as exc:
+                        raise CelestoError(
+                            f"Could not lock computer '{vm_id}'. Check access to the Celesto data "
+                            f"directory, then {retry}.",
+                            details,
+                        ) from exc
+                    locks.callback(self._release_operation_lock, lock)
+
+                claim("lifecycle", shared=repair or live_snapshot)
+                if repair:
+                    claim("repair")
                 yield
-            finally:
-                self._release_operation_lock(lock)
         finally:
             with self._vm_operation_lock:
-                self._active_vm_operations.remove(vm_id)
-                finish_close = self._close_requested and not self._active_vm_operations
+                self._active_vm_operations.remove(key)
+                finish_close = (
+                    self._close_requested and not self._closing and not self._active_vm_operations
+                )
             if finish_close:
                 self.close()
 
@@ -2296,36 +2358,40 @@ class CelestoManager:
     def _setup_policy_network(self, config: VMConfig, tap_device: str, guest_ip: str) -> None:
         destinations = self._policy_destinations(config)
         domains = self._legacy_domain_allowlist(config)
+        allowed_ips = resolve_domains_to_ips(domains) if domains is not None else None
         if destinations is None or self._backend_for_config(config) == BACKEND_QEMU:
             self.network.apply_network_policy(tap_device, destinations, guest_ip=guest_ip)
         else:
             self.network.apply_network_policy(tap_device, destinations)
-        if destinations is None:
+        if destinations is None and allowed_ips is None:
             self.network.setup_nat(tap_device)
         else:
             self.network.setup_nat(tap_device, allow_outbound=False)
-        if domains is not None:
-            self.network.apply_egress_allowlist(tap_device, resolve_domains_to_ips(domains))
+        if allowed_ips is not None:
+            self.network.apply_egress_allowlist(tap_device, allowed_ips)
 
     async def _async_setup_policy_network(
         self, config: VMConfig, tap_device: str, guest_ip: str
     ) -> None:
         destinations = self._policy_destinations(config)
         domains = self._legacy_domain_allowlist(config)
+        allowed_ips = (
+            await asyncio.to_thread(resolve_domains_to_ips, domains)
+            if domains is not None
+            else None
+        )
         if destinations is None or self._backend_for_config(config) == BACKEND_QEMU:
             await self.network.async_apply_network_policy(
                 tap_device, destinations, guest_ip=guest_ip
             )
         else:
             await self.network.async_apply_network_policy(tap_device, destinations)
-        if destinations is None:
+        if destinations is None and allowed_ips is None:
             await self.network.async_setup_nat(tap_device)
         else:
             await self.network.async_setup_nat(tap_device, allow_outbound=False)
-        if domains is not None:
-            await self.network.async_apply_egress_allowlist(
-                tap_device, resolve_domains_to_ips(domains)
-            )
+        if allowed_ips is not None:
+            await self.network.async_apply_egress_allowlist(tap_device, allowed_ips)
 
     def _prepare_execution_policy(self, vm_info: VMInfo, backend: str) -> None:
         """Refresh saved policies before allowing a stopped or paused guest to run."""
@@ -2337,19 +2403,64 @@ class CelestoManager:
         elif self._is_nat_attachment(config) and self._uses_host_tap_networking(config, backend):
             network = vm_info.network
             if network is None or network.guest_ip is None:
+                recovery = f"celesto computer create --name {vm_info.vm_id[:60]}-new"
                 raise CelestoError(
                     f"Computer '{vm_info.vm_id}' has incomplete network settings. "
-                    "Create a new computer with 'celesto computer create'.",
-                    {"vm_id": vm_info.vm_id, "recovery_command": "celesto computer create"},
+                    f"Create a replacement with '{recovery}'.",
+                    {"vm_id": vm_info.vm_id, "recovery_command": recovery},
                 )
-            # Refresh only this TAP's table. Keep existing NAT and domain rules in place.
-            self.network.apply_network_policy(network.tap_device, None, guest_ip=network.guest_ip)
+            if self._legacy_domain_allowlist(config) is not None:
+                # A saved machine cannot rely on host forwarding rules surviving a reboot.
+                self._setup_policy_network(config, network.tap_device, network.guest_ip)
+            else:
+                self.network.apply_network_policy(
+                    network.tap_device, None, guest_ip=network.guest_ip
+                )
 
-    def ensure_network_connectivity(self, vm_info: VMInfo) -> None:
-        """Refresh from the inventory under the same claim as deletion."""
+    def ensure_network_connectivity(
+        self, vm_info: VMInfo, *, timeout: float = 30.0, recovery_command: str | None = None
+    ) -> None:
+        """Wait for repair ownership without blocking unrelated networking modes."""
         if vm_info.network is None:
             return
-        with self._vm_operation_guard(vm_info.vm_id, None):
+        if not self._uses_host_tap_networking(vm_info.config, self._backend_for_vm(vm_info)):
+            # Public sessions still require a readiness check, even without a TAP.
+            self._ensure_network_connectivity_claimed(vm_info)
+            return
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("The network repair timeout must be finite and non-negative.")
+        deadline = time.monotonic() + timeout
+        with ExitStack() as claim:
+            while True:
+                try:
+                    claim.enter_context(
+                        self._vm_operation_guard(
+                            vm_info.vm_id, None, recovery_command=recovery_command
+                        )
+                    )
+                    break
+                except _VMOperationBusyError as busy:
+                    # Only retry acquisition, never a partially completed repair.
+                    if not timeout:
+                        raise
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        pass
+                    else:
+                        # A synchronous caller must not stall its own event loop.
+                        raise busy
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(0.05, remaining))
+                    if time.monotonic() >= deadline:
+                        error = OperationTimeoutError(
+                            f"Waiting for network repair on '{vm_info.vm_id}'",
+                            timeout,
+                            recovery_command=recovery_command,
+                        )
+                        error.details["vm_id"] = vm_info.vm_id
+                        raise error from None
             current = self.state.get_vm(vm_info.vm_id)
             self._ensure_network_connectivity_claimed(current)
 
@@ -2768,6 +2879,11 @@ class CelestoManager:
 
         self._validate_network_policy(effective_config, backend)
 
+        with self._vm_operation_guard(effective_config.vm_id, "create --name"):
+            return self._create_claimed(effective_config, backend)
+
+    def _create_claimed(self, effective_config: VMConfig, backend: str) -> VMInfo:
+        """Keep creation, network setup and rollback under one lifecycle claim."""
         with self._vm_create_lock(effective_config.vm_id):
             self._ensure_vm_id_available(effective_config.vm_id)
             managed_disk_path = self._managed_disk_path_for_create(effective_config, backend)
@@ -3358,8 +3474,21 @@ class CelestoManager:
 
         snapshot_id = snapshot_id or f"snap-{vm_id}-{int(time.time())}"
         snapshot_root = self._snapshot_root_for_id(snapshot_id)
+        retry = (
+            f"celesto computer snapshot create {vm_id} --snapshot-id {snapshot_id} "
+            f"--snapshot-type {SnapshotType(snapshot_type).value}"
+        )
+        if resume_source:
+            retry += " --resume-source"
+        if capture_policy == SnapshotCapturePolicy.LIVE_ONLY:
+            retry += " --live-only"
         with (
-            self._vm_operation_guard(vm_id, "snapshot create"),
+            self._vm_operation_guard(
+                vm_id,
+                "snapshot create",
+                live_snapshot=capture_policy == SnapshotCapturePolicy.LIVE_ONLY,
+                recovery_command=retry,
+            ),
             self._snapshot_operation_locks(vm_id, snapshot_id),
         ):
             return self._create_snapshot_locked(
@@ -3655,11 +3784,12 @@ class CelestoManager:
         force: bool = False,
     ) -> VMInfo:
         """Restore a snapshot back into its original VM identity."""
-        if not snapshot_id:
-            raise ValueError("snapshot_id cannot be empty")
-
+        self._snapshot_root_for_id(snapshot_id)
         snapshot = self.get_snapshot(snapshot_id)
-        with self._vm_operation_guard(snapshot.vm_id, "snapshot restore", target=snapshot_id):
+        with (
+            self._vm_operation_guard(snapshot.vm_id, "snapshot restore", target=snapshot_id),
+            self._snapshot_operation_locks(snapshot.vm_id, snapshot_id),
+        ):
             current = self.get_snapshot(snapshot_id)
             if current.vm_id != snapshot.vm_id:
                 raise CelestoError(
@@ -3994,7 +4124,10 @@ class CelestoManager:
     def delete_snapshot(self, snapshot_id: str) -> None:
         """Delete snapshot files and metadata, including adopted recovery artifacts."""
         snapshot_root = self._snapshot_root_for_id(snapshot_id)
+        with self._snapshot_id_lock(snapshot_id):
+            self._delete_snapshot_locked(snapshot_id, snapshot_root)
 
+    def _delete_snapshot_locked(self, snapshot_id: str, snapshot_root: Path) -> None:
         try:
             snapshot = self.get_snapshot(snapshot_id)
         except SnapshotNotFoundError as missing_snapshot:
@@ -5462,6 +5595,11 @@ class CelestoManager:
 
         self._validate_network_policy(effective_config, backend)
 
+        with self._vm_operation_guard(effective_config.vm_id, "create --name"):
+            return await self._async_create_claimed(effective_config, backend)
+
+    async def _async_create_claimed(self, effective_config: VMConfig, backend: str) -> VMInfo:
+        """Keep creation, network setup and rollback under one lifecycle claim."""
         async with self._async_vm_create_lock(effective_config.vm_id):
             self._ensure_vm_id_available(effective_config.vm_id)
             managed_disk_path = self._managed_disk_path_for_create(effective_config, backend)

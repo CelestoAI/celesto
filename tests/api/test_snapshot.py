@@ -153,8 +153,18 @@ def test_create_snapshot_pauses_vm_and_persists_metadata(
         snapshot_path.write_text("vmstate")
         mem_path.write_text("memory")
 
-    with patch("celesto.runtime.firecracker.FirecrackerClient") as mock_client_cls:
+    network = smol_vm.get("vm001").network
+    assert network is not None
+    with (
+        patch("celesto.runtime.firecracker.FirecrackerClient") as mock_client_cls,
+        patch.object(smol_vm.network, "apply_network_policy") as refresh,
+    ):
+
+        def check_refresh() -> None:
+            refresh.assert_called_once_with(network.tap_device, None, guest_ip=network.guest_ip)
+
         mock_client = MagicMock()
+        mock_client.pause_vm.side_effect = check_refresh
         mock_client.create_snapshot.side_effect = _write_snapshot
         mock_client_cls.return_value = mock_client
 

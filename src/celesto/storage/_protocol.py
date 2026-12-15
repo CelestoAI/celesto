@@ -40,6 +40,11 @@ class StateManagerProtocol(Protocol):
     IP/port allocation, snapshots, and browser sessions.
     """
 
+    @property
+    def operation_lock_dir(self) -> Path:
+        """Shared directory for lifecycle claims across inventory users."""
+        ...
+
     def close(self) -> None:
         """Release backend resources (e.g. connection pool).
 

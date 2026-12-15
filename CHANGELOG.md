@@ -10,6 +10,7 @@
 
 ### Changed
 
+- Local computer lifecycle commands now report conflicting operations as busy. Network repair waits for access within the SSH timeout and can run during live-only backups.
 - Update the free-trial messages in the Cloud SDK and CLI: a trial that rejects a size now asks for a size the trial covers, and the retained-sandbox limit counts failed sandboxes as well as stopped ones.
 
 ### Fixed
@@ -18,7 +19,7 @@
 
 ### Security
 
-- Firecracker and QEMU computers on managed Linux NAT TAP networks now block guest-initiated connections to host services by default, even with open internet access. If you rely on a host DNS resolver, proxy, or other host service, [configure an alternative before upgrading](docs/guides/networking.md#after-upgrading). QEMU slirp and bridged networks are unchanged.
+- Firecracker and QEMU computers on managed Linux NAT TAP networks now block guest-initiated connections to host services by default, even with open internet access. Start, resume and pausing snapshots now require non-interactive nftables access and kernel support for inet rejection in open and legacy domain modes. If you rely on a host DNS resolver, proxy, or other host service, [configure an alternative before upgrading](docs/guides/networking.md#after-upgrading). QEMU slirp and bridged networks are unchanged.
 - Add opt-in QEMU launch and console controls for prepared Linux pools: per-computer AppArmor policies, an inherited TAP descriptor, cgroup placement before launch, launch deadlines, and bounded console output. Defaults are unchanged; local SDK users see no difference.
 
 ## 0.1.15 — 2026-11-25

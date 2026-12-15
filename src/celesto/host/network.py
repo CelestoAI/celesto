@@ -2166,6 +2166,10 @@ class NetworkManager:
             f"add rule {_NFT_FILTER_FAMILY} {_NFT_FILTER_TABLE} forward "
             f"{drop_expr} comment {self._quote(f'{comment_prefix}:drop')}"
         )
+        # Remove any previous open forwarding grant in this same transaction.
+        # The add makes deletion idempotent even on the first installation.
+        element = f"{_NFT_FILTER_FAMILY} {_NFT_FILTER_TABLE} {_NFT_SET_ALLOWED_TAPS} {{ {tap} }}"
+        lines.extend([f"add element {element}", f"delete element {element}"])
         return lines
 
     def apply_egress_allowlist(
@@ -2231,14 +2235,6 @@ class NetworkManager:
 
         self._run_nft_script("\n".join(script_lines) + "\n")
 
-        # Also remove from allowed_taps set (egress replaces blanket accept).
-        self._delete_nft_elements_best_effort(
-            [
-                f"delete element {_NFT_FILTER_FAMILY} {_NFT_FILTER_TABLE}"
-                f" {_NFT_SET_ALLOWED_TAPS} {{ {self._quote(tap_device)} }}"
-            ]
-        )
-
     async def async_apply_egress_allowlist(
         self,
         tap_device: str,
@@ -2280,14 +2276,6 @@ class NetworkManager:
         script_lines.extend(old_nat_accept_delete_lines)
 
         await self._async_run_nft_script("\n".join(script_lines) + "\n")
-
-        # Also remove from allowed_taps set (egress replaces blanket accept).
-        await self._async_delete_nft_elements_best_effort(
-            [
-                f"delete element {_NFT_FILTER_FAMILY} {_NFT_FILTER_TABLE}"
-                f" {_NFT_SET_ALLOWED_TAPS} {{ {self._quote(tap_device)} }}"
-            ]
-        )
 
     def remove_egress_rules(self, tap_device: str) -> None:
         """Remove all egress allowlist rules for *tap_device*.

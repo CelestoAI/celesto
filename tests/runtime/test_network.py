@@ -712,8 +712,8 @@ class TestEgressAllowlist:
         nm.apply_egress_allowlist("tap42", ["1.1.1.1", "8.8.8.8"])
 
         assert nm._nft_list_table.call_count == 2
-        # First call is the main atomic script; subsequent calls are element deletes.
-        script = nm._run_nft_script.call_args_list[0].args[0]
+        nm._run_nft_script.assert_called_once()
+        script = nm._run_nft_script.call_args.args[0]
 
         add_established = (
             'add rule inet celesto_filter forward iifname "tap42" ct state established,related '
@@ -741,9 +741,13 @@ class TestEgressAllowlist:
         # Fail-closed sequencing: all adds are staged before old rules are deleted.
         assert script.index(add_drop) < script.index(delete_old_established)
 
-        # TAP should also be removed from allowed_taps set.
-        all_scripts = "\n".join(c.args[0] for c in nm._run_nft_script.call_args_list)
-        assert 'delete element inet celesto_filter allowed_taps { "tap42" }' in all_scripts
+        # Set membership changes in the same transaction as the replacement rules.
+        element = 'element inet celesto_filter allowed_taps { "tap42" }'
+        assert (
+            script.index(add_drop)
+            < script.index(f"add {element}")
+            < script.index(f"delete {element}")
+        )
 
     @pytest.mark.parametrize(
         ("label", "allowed_ips"),
@@ -832,7 +836,6 @@ class TestEgressAllowlist:
             )
             nm._run_nft_script = MagicMock()
             nm._async_run_nft_script = AsyncMock()
-            nm._async_delete_nft_elements_best_effort = AsyncMock()
             return nm
 
         sync_nm = _make()

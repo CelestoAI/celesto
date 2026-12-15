@@ -17,7 +17,7 @@
 from collections.abc import Generator
 from pathlib import Path
 from typing import Literal, TypedDict
-from unittest.mock import ANY, MagicMock, call, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from pydantic import ValidationError as PydanticValidationError
@@ -2295,11 +2295,17 @@ class TestVMRun:
         call_order.attach_mock(mock_ssh.wait_for_ssh, "wait_for_ssh")
 
         vm = Celesto(sample_config)
-        vm.wait_for_ssh(timeout=20.0)
+        with patch("celesto.facade.time.monotonic", return_value=10.0) as clock:
+            mock_sdk.ensure_network_connectivity.side_effect = lambda *args, **kwargs: setattr(
+                clock, "return_value", 29.8
+            )
+            vm.wait_for_ssh(timeout=20.0)
 
         assert call_order.mock_calls == [
-            call.ensure_network_connectivity(mock_info),
-            call.wait_for_ssh(timeout=ANY),
+            call.ensure_network_connectivity(
+                mock_info, timeout=20.0, recovery_command="celesto computer ssh vm001"
+            ),
+            call.wait_for_ssh(timeout=pytest.approx(0.2)),
         ]
 
     @patch("celesto.facade.SSHClient")

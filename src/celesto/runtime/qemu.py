@@ -647,6 +647,7 @@ class QemuRuntimeAdapter(RuntimeAdapter):
             f"Live snapshot for computer '{request.vm_info.vm_id}'",
             request.timeout_seconds,
             recovery_command=cls._live_backup_fallback_command(request),
+            recovery_hint="to allow a brief pause",
         )
         error.details.update(
             {
