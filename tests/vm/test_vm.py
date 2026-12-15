@@ -2109,12 +2109,41 @@ class TestLegacyDomainPolicy:
         with pytest.raises(VMNotFoundError):
             smol_vm.state.get_vm(config.vm_id)
 
+    @pytest.mark.parametrize(
+        ("operation", "action"), [("resume", "resume"), ("create_snapshot", "snapshot create")]
+    )
+    def test_busy_vm_rejected_before_policy_lookup(
+        self, smol_vm: CelestoManager, domain_tap: _DomainTap, operation: str, action: str
+    ) -> None:
+        config, network, _ = domain_tap
+        with (
+            smol_vm._vm_operation_guard(config.vm_id, "stop"),
+            patch.object(smol_vm.state, "get_vm") as get_vm,
+            patch.object(smol_vm, "_snapshot_operation_locks") as snapshot_locks,
+            pytest.raises(CelestoError, match=f"busy.*celesto computer {action} {config.vm_id}"),
+        ):
+            getattr(smol_vm, operation)(config.vm_id)
+        get_vm.assert_not_called()
+        snapshot_locks.assert_not_called()
+        network.apply_network_policy.assert_not_called()
+
+    @pytest.fixture
+    def failing_policy_tap(self, smol_vm: CelestoManager, domain_tap: _DomainTap) -> _DomainTap:
+        config, network, _ = domain_tap
+
+        def fail_policy(*_args: object, **_kwargs: object) -> None:
+            assert config.vm_id in smol_vm._active_vm_operations
+            raise CelestoError("policy install failed")
+
+        network.apply_network_policy.side_effect = fail_policy
+        return domain_tap
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("operation", ["start", "async_start", "resume"])
     async def test_saved_policy_failure_prevents_execution(
-        self, smol_vm: CelestoManager, domain_tap: _DomainTap, operation: str
+        self, smol_vm: CelestoManager, failing_policy_tap: _DomainTap, operation: str
     ) -> None:
-        config, network, resolver = domain_tap
+        config, network, resolver = failing_policy_tap
         info = VMInfo(
             vm_id=config.vm_id,
             status=VMState.PAUSED if operation == "resume" else VMState.STOPPED,
@@ -2123,7 +2152,6 @@ class TestLegacyDomainPolicy:
                 tap_device="tap42", guest_ip="172.16.0.42", guest_mac="52:54:00:00:00:42"
             ),
         )
-        network.apply_network_policy.side_effect = CelestoError("policy install failed")
         with (
             patch.object(smol_vm.state, "get_vm", return_value=info),
             patch.object(smol_vm, "_runtime_adapter_for_backend") as start_adapter,
@@ -2137,6 +2165,7 @@ class TestLegacyDomainPolicy:
         network.apply_network_policy.assert_called_once_with(
             "tap42", None, guest_ip="172.16.0.42", isolate_host=True
         )
+        assert info.vm_id not in smol_vm._active_vm_operations
         resolver.assert_not_called()
         start_adapter.assert_not_called()
         resume_adapter.assert_not_called()
@@ -2180,9 +2209,9 @@ class TestLegacyDomainPolicy:
             runtime.assert_not_called()
 
     def test_policy_failure_precedes_snapshot_pause_and_rollback(
-        self, smol_vm: CelestoManager, domain_tap: _DomainTap
+        self, smol_vm: CelestoManager, failing_policy_tap: _DomainTap
     ) -> None:
-        config, network, resolver = domain_tap
+        config, _, resolver = failing_policy_tap
         if config.backend == "qemu":
             config = config.model_copy(update={"rootfs_format": "qcow2"})
         info = VMInfo(
@@ -2193,7 +2222,6 @@ class TestLegacyDomainPolicy:
                 tap_device="tap42", guest_ip="172.16.0.42", guest_mac="52:54:00:00:00:42"
             ),
         )
-        network.apply_network_policy.side_effect = CelestoError("policy install failed")
         with (
             patch.object(smol_vm.state, "get_vm", return_value=info),
             patch.object(smol_vm, "_snapshot_operation_locks"),
@@ -2204,6 +2232,7 @@ class TestLegacyDomainPolicy:
             smol_vm.create_snapshot(info.vm_id, resume_source=True)
         runtime.return_value.create_snapshot.assert_not_called()
         runtime.return_value.resume.assert_not_called()
+        assert info.vm_id not in smol_vm._active_vm_operations
         resolver.assert_not_called()
 
     @pytest.mark.parametrize(

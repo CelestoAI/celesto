@@ -3180,6 +3180,10 @@ class CelestoManager:
         if not vm_id:
             raise ValueError("vm_id cannot be empty")
 
+        with self._vm_operation_guard(vm_id, "resume"):
+            return self._resume_claimed(vm_id)
+
+    def _resume_claimed(self, vm_id: str) -> VMInfo:
         vm_info = self.state.get_vm(vm_id)
 
         if vm_info.status != VMState.PAUSED:
@@ -3315,7 +3319,10 @@ class CelestoManager:
 
         snapshot_id = snapshot_id or f"snap-{vm_id}-{int(time.time())}"
         snapshot_root = self._snapshot_root_for_id(snapshot_id)
-        with self._snapshot_operation_locks(vm_id, snapshot_id):
+        with (
+            self._vm_operation_guard(vm_id, "snapshot create"),
+            self._snapshot_operation_locks(vm_id, snapshot_id),
+        ):
             return self._create_snapshot_locked(
                 vm_id=vm_id,
                 snapshot_id=snapshot_id,
