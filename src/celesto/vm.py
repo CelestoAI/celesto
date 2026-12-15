@@ -1132,19 +1132,29 @@ class CelestoManager:
             return
         raise VMAlreadyExistsError(vm_id)
 
-    def _acquire_operation_lock(self, lock_name: str) -> tuple[Any | None, TextIO | None]:
+    def _acquire_operation_lock(
+        self, lock_name: str, *, lock_dir: Path | None = None, blocking: bool = True
+    ) -> tuple[Any | None, TextIO | None]:
         """Acquire one named cross-process operation lock."""
         try:
             import fcntl
         except ImportError:
-            # Celesto currently targets POSIX hosts. If fcntl is unavailable,
-            # keep the old single-process behavior rather than failing import.
+            if not blocking:
+                raise CelestoError(
+                    "Computer operations require a host with file locking support."
+                ) from None
             return None, None
 
-        lock_dir = self.data_dir / "locks"
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_file = (lock_dir / lock_name).open("w")
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if lock_dir is None:
+            lock_dir = self.data_dir / "locks"
+        _mkdir_private(lock_dir)
+        lock_file = (lock_dir / lock_name).open("a")
+        try:
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(lock_file.fileno(), flags)
+        except BaseException:
+            lock_file.close()
+            raise
         return fcntl, lock_file
 
     def _acquire_vm_create_lock(self, vm_id: str) -> tuple[Any | None, TextIO | None]:
@@ -1152,8 +1162,8 @@ class CelestoManager:
         return self._acquire_operation_lock(f"{vm_id}.create.lock")
 
     @staticmethod
-    def _release_vm_create_lock(lock: tuple[Any | None, TextIO | None]) -> None:
-        """Release a lock acquired by :meth:`_acquire_vm_create_lock`."""
+    def _release_operation_lock(lock: tuple[Any | None, TextIO | None]) -> None:
+        """Release a lock acquired by :meth:`_acquire_operation_lock`."""
         fcntl_module, lock_file = lock
         if lock_file is None:
             return
@@ -1168,18 +1178,20 @@ class CelestoManager:
         """Serialize create-time disk mutation for one VM ID."""
         lock = self._acquire_vm_create_lock(vm_id)
         try:
-            yield
+            with self._vm_operation_guard(vm_id, "create --name"):
+                yield
         finally:
-            self._release_vm_create_lock(lock)
+            self._release_operation_lock(lock)
 
     @asynccontextmanager
     async def _async_vm_create_lock(self, vm_id: str) -> AsyncIterator[None]:
         """Async wrapper that acquires the file lock off the event loop."""
         lock = await asyncio.to_thread(self._acquire_vm_create_lock, vm_id)
         try:
-            yield
+            with self._vm_operation_guard(vm_id, "create --name"):
+                yield
         finally:
-            await asyncio.to_thread(self._release_vm_create_lock, lock)
+            await asyncio.to_thread(self._release_operation_lock, lock)
 
     @contextmanager
     def _snapshot_operation_locks(self, vm_id: str, snapshot_id: str) -> Iterator[None]:
@@ -1191,7 +1203,7 @@ class CelestoManager:
             yield
         finally:
             for lock in reversed(locks):
-                self._release_vm_create_lock(lock)
+                self._release_operation_lock(lock)
 
     @staticmethod
     def _restore_staging_disk_path(managed_disk_path: Path) -> Path:
@@ -2205,26 +2217,55 @@ class CelestoManager:
         return self.state.update_vm(vm_info.vm_id, network=session.prepare())
 
     @contextmanager
-    def _vm_operation_guard(self, vm_id: str, action: str) -> Iterator[None]:
-        """Keep one caller per manager responsible for a VM's lifecycle."""
+    def _vm_operation_guard(
+        self, vm_id: str, action: str | None, *, target: str | None = None
+    ) -> Iterator[None]:
+        """Claim a computer across inventory users before reading its saved state."""
+        _validate_cleanup_id(vm_id)
+        command = f"celesto computer {action} {target or vm_id}" if action else None
+        retry = f"retry '{command}'" if command else "retry the operation"
+        details = {"vm_id": vm_id}
+        if command:
+            details["recovery_command"] = command
+
+        def busy() -> CelestoError:
+            return CelestoError(
+                f"Computer '{vm_id}' is busy. Wait for the current operation to finish, "
+                f"then {retry}.",
+                details,
+            )
+
         with self._vm_operation_lock:
-            if self._closed:
+            if self._closed or self._close_requested:
+                status = "closed" if self._closed else "closing"
                 raise CelestoError(
-                    f"This session is closed; create a new session, then run "
-                    f"'celesto computer {action} {vm_id}'."
-                )
-            if self._close_requested:
-                raise CelestoError(
-                    f"This session is closing; retry with 'celesto computer {action} {vm_id}'."
+                    f"This session is {status}. Create a new session, then {retry}.", details
                 )
             if vm_id in self._active_vm_operations:
-                raise CelestoError(
-                    f"Computer '{vm_id}' is busy; wait for that call to finish "
-                    f"before retrying 'celesto computer {action} {vm_id}'."
-                )
+                raise busy()
             self._active_vm_operations.add(vm_id)
         try:
-            yield
+            # The inventory can be shared by managers with different runtime paths.
+            # Never wait on an owner that may need this same event loop.
+            directory = getattr(self.state, "operation_lock_dir", None)
+            try:
+                lock = self._acquire_operation_lock(
+                    f"{vm_id}.lifecycle.lock",
+                    lock_dir=directory if isinstance(directory, Path) else None,
+                    blocking=False,
+                )
+            except BlockingIOError:
+                raise busy() from None
+            except OSError as exc:
+                raise CelestoError(
+                    f"Could not lock computer '{vm_id}'. Check access to the Celesto data "
+                    f"directory, then {retry}.",
+                    details,
+                ) from exc
+            try:
+                yield
+            finally:
+                self._release_operation_lock(lock)
         finally:
             with self._vm_operation_lock:
                 self._active_vm_operations.remove(vm_id)
@@ -2292,7 +2333,7 @@ class CelestoManager:
         self._validate_network_policy(config, backend)
         settings = config.internet_settings
         if settings is not None and settings.has_explicit_restrictions:
-            self.ensure_network_connectivity(vm_info)
+            self._ensure_network_connectivity_claimed(vm_info)
         elif self._is_nat_attachment(config) and self._uses_host_tap_networking(config, backend):
             network = vm_info.network
             if network is None or network.guest_ip is None:
@@ -2305,7 +2346,15 @@ class CelestoManager:
             self.network.apply_network_policy(network.tap_device, None, guest_ip=network.guest_ip)
 
     def ensure_network_connectivity(self, vm_info: VMInfo) -> None:
-        """Ensure host-side TAP connectivity exists for network-backed operations."""
+        """Refresh from the inventory under the same claim as deletion."""
+        if vm_info.network is None:
+            return
+        with self._vm_operation_guard(vm_info.vm_id, None):
+            current = self.state.get_vm(vm_info.vm_id)
+            self._ensure_network_connectivity_claimed(current)
+
+    def _ensure_network_connectivity_claimed(self, vm_info: VMInfo) -> None:
+        """Repair the current network while its lifecycle claim is held."""
         if vm_info.network is None:
             return
 
@@ -3149,6 +3198,10 @@ class CelestoManager:
         if not vm_id:
             raise ValueError("vm_id cannot be empty")
 
+        with self._vm_operation_guard(vm_id, "pause"):
+            return self._pause_claimed(vm_id)
+
+    def _pause_claimed(self, vm_id: str) -> VMInfo:
         vm_info = self.state.get_vm(vm_id)
 
         if vm_info.status != VMState.RUNNING:
@@ -3606,7 +3659,7 @@ class CelestoManager:
             raise ValueError("snapshot_id cannot be empty")
 
         snapshot = self.get_snapshot(snapshot_id)
-        with self._vm_operation_guard(snapshot.vm_id, "restore"):
+        with self._vm_operation_guard(snapshot.vm_id, "snapshot restore", target=snapshot_id):
             current = self.get_snapshot(snapshot_id)
             if current.vm_id != snapshot.vm_id:
                 raise CelestoError(
