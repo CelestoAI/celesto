@@ -18,6 +18,7 @@
 
 ### Security
 
+- Firecracker and QEMU computers on managed Linux NAT TAP networks now block guest-initiated connections to host services by default, even with open internet access. If you rely on a host DNS resolver, proxy, or other host service, [configure an alternative before upgrading](docs/guides/networking.md#after-upgrading). QEMU slirp and bridged networks are unchanged.
 - Add opt-in QEMU launch and console controls for prepared Linux pools: per-computer AppArmor policies, an inherited TAP descriptor, cgroup placement before launch, launch deadlines, and bounded console output. Defaults are unchanged; local SDK users see no difference.
 
 ## 0.1.15 — 2026-11-25

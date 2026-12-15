@@ -73,9 +73,11 @@ The `vsock` setting uses a direct connection to the computer for commands and fi
 
 ## Host isolation on Linux
 
-The default mode is `open`, which enables internet access. On Celesto-managed Linux NAT TAP networks, Firecracker and QEMU computers cannot initiate connections to services on your host. This applies with default settings, `mode="open"`, and legacy domain lists, including lists with `"*"`. QEMU's default slirp network and user-managed bridges are unchanged.
+The default mode is `open`, which enables internet access. On Celesto-managed Linux NAT TAP networks, Firecracker and QEMU computers cannot initiate connections to services listening on your host. This applies with default settings, `mode="open"`, and legacy domain lists, including lists with `"*"`. QEMU's default slirp network and user-managed bridges are unchanged.
 
 You can still initiate IPv4 TCP connections from the host, including SSH and connections to exposed TCP services. Host-initiated ping and UDP traffic cannot receive replies. The direct `vsock` channel is unaffected. IPv6 neighbor discovery remains available for external forwarding in open mode.
+
+Host isolation applies to traffic the host receives directly. Traffic the host forwards to other destinations remains subject to the forwarding rules.
 
 Managed TAP networking also blocks connections between computers and to IPv4 link-local addresses, including the common cloud metadata address `169.254.169.254`. Other private networks and metadata services may still be reachable.
 
@@ -83,7 +85,9 @@ Managed TAP networking also blocks connections between computers and to IPv4 lin
 
 If your workload uses a DNS resolver, proxy, or other service on the host, configure a reachable external alternative allowed by your network policy before upgrading. Some images try the host gateway for DNS first. Celesto rejects those queries so the resolver can try its next server. Lookups may take longer or fail without a reachable fallback.
 
-Use the updated SDK or CLI for all lifecycle operations. Running computers keep their previous rules until network repair or restart. Save your work, then run `celesto computer stop demo` followed by `celesto computer start demo`, replacing `demo` with your computer's name. Celesto refreshes the policy before start, resume, and restore. If installation fails, the operation stops before the guest runs. To switch to `off` or `restricted`, create a new computer with those settings.
+Use the updated SDK or CLI for all lifecycle operations. Upgrading alone leaves running computers on their previous rules. Opening an SSH connection through Celesto or calling `expose_local()` can trigger network repair and apply the new rules immediately. Taking a snapshot that can pause a running computer also refreshes the rules before capture.
+
+To apply the change at a planned time, save your work and run `celesto computer stop demo` followed by `celesto computer start demo`, replacing `demo` with your computer's name. Celesto refreshes the policy before start, resume, and restore. If installation fails, the operation stops before the guest runs. To switch to `off` or `restricted`, create a new computer with those settings.
 
 ## Allow public web destinations
 
