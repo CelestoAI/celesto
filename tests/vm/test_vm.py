@@ -14,9 +14,11 @@
 
 """Tests for Celesto main SDK class."""
 
+import asyncio
 import socket
 import subprocess
 import sys
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -2138,6 +2140,44 @@ class TestLegacyDomainPolicy:
         resolver.assert_not_called()
         start_adapter.assert_not_called()
         resume_adapter.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("worker_fails", [False, True])
+    async def test_cancelled_start_keeps_claim_until_policy_finishes(
+        self, smol_vm: CelestoManager, domain_tap: _DomainTap, worker_fails: bool
+    ) -> None:
+        config, _, _ = domain_tap
+        info = smol_vm.create(config)
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+
+        def prepare(_info: VMInfo, _backend: str) -> None:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5), "policy worker was never released"
+            if worker_fails:
+                raise CelestoError("policy install failed")
+
+        with (
+            patch.object(smol_vm, "_prepare_execution_policy", side_effect=prepare),
+            patch.object(smol_vm, "_runtime_adapter_for_backend") as runtime,
+        ):
+            task = asyncio.create_task(smol_vm.async_start(info.vm_id))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done()
+                    assert info.vm_id in smol_vm._active_vm_operations
+            finally:
+                release.set()
+                await asyncio.wait({task}, timeout=5)
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                task.result()
+            if worker_fails:
+                assert isinstance(cancelled.value.__cause__, CelestoError)
+            assert info.vm_id not in smol_vm._active_vm_operations
+            runtime.assert_not_called()
 
     def test_policy_failure_precedes_snapshot_pause_and_rollback(
         self, smol_vm: CelestoManager, domain_tap: _DomainTap

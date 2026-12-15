@@ -41,7 +41,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Coroutine, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -162,6 +162,27 @@ def _note_cleanup_failure(original: BaseException, cleanup: BaseException) -> No
     detail = str(cleanup) or type(cleanup).__name__
     original.add_note(detail)
     logger.warning("%s", detail)
+
+
+async def _await_claimed_worker(work: Coroutine[Any, Any, None]) -> None:
+    """Defer caller cancellation until the worker finishes under the VM operation guard."""
+    worker = asyncio.create_task(work)
+    cancelled = False
+    while True:
+        try:
+            await asyncio.shield(worker)
+            break
+        except asyncio.CancelledError:
+            if worker.cancelled():
+                raise
+            cancelled = True
+        except Exception as worker_error:
+            if cancelled:
+                logger.warning("%s", worker_error)
+                raise asyncio.CancelledError from worker_error
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 # Default paths
@@ -4686,25 +4707,9 @@ class CelestoManager:
         if backend != BACKEND_QEMU or vm_id not in self._qemu_console_relays:
             self._close_runtime_log(vm_id, backend, control_socket_path)
             return
-        cleanup = asyncio.create_task(
+        await _await_claimed_worker(
             asyncio.to_thread(self._close_runtime_log, vm_id, backend, control_socket_path)
         )
-        cancelled = False
-        while True:
-            try:
-                await asyncio.shield(cleanup)
-                break
-            except asyncio.CancelledError:
-                if cleanup.cancelled():
-                    raise
-                cancelled = True
-            except Exception as cleanup_error:
-                if cancelled:
-                    logger.warning("%s", cleanup_error)
-                    raise asyncio.CancelledError from cleanup_error
-                raise
-        if cancelled:
-            raise asyncio.CancelledError
 
     def _resolve_boot_args(self, vm_info: VMInfo) -> str:
         """Resolve final boot args, injecting static IP config and SSH key when absent."""
@@ -5652,7 +5657,9 @@ class CelestoManager:
         backend = self._backend_for_vm(vm_info)
         if backend == BACKEND_QEMU and vm_id in self._qemu_console_relays:
             await self._async_close_runtime_log(vm_id, backend, vm_info.control_socket_path)
-        await asyncio.to_thread(self._prepare_execution_policy, vm_info, backend)
+        await _await_claimed_worker(
+            asyncio.to_thread(self._prepare_execution_policy, vm_info, backend)
+        )
 
         if backend == BACKEND_VZ:
             self._enforce_macos_concurrency_limit(vm_id)
