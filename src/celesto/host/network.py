@@ -1925,14 +1925,19 @@ class NetworkManager:
         return f"celesto_policy_{tap_device}"
 
     def _network_policy_script(
-        self, tap_device: str, allowed_ips: list[str] | None, *, guest_ip: str | None = None
+        self,
+        tap_device: str,
+        allowed_ips: list[str] | None,
+        *,
+        guest_ip: str | None = None,
+        isolate_host: bool = False,
     ) -> str:
         """Replace one policy atomically, ahead of all ordinary forwarding accepts.
 
         None leaves forwarding to the NAT and domain rules. An empty list denies
-        outbound access. Supplying either a destination list or a guest address
-        blocks new connections from the guest to the host. The guest address
-        allows replies to IPv4 TCP connections initiated by the host.
+        outbound access. A destination list always isolates the host. Domain
+        policies request host isolation separately with isolate_host=True.
+        The guest address only scopes replies to host-initiated IPv4 TCP.
         Stale conntrack state cannot override the destination policy on reuse.
         A separate owned table avoids handle discovery and cross-VM update races.
         """
@@ -1958,12 +1963,12 @@ class NetworkManager:
             f"add rule inet {table} forward iifname {tap} ip daddr 169.254.0.0/16 counter drop",
             f"add rule inet {table} input iifname {tap} ip daddr 169.254.0.0/16 counter drop",
         ]
-        if reply_address is not None:
-            lines.append(
-                f"add rule inet {table} input iifname {tap} ip saddr {reply_address} "
-                "meta l4proto tcp ct direction reply ct state established counter accept"
-            )
-        if destinations is not None or reply_address is not None:
+        if destinations is not None or isolate_host:
+            if reply_address is not None:
+                lines.append(
+                    f"add rule inet {table} input iifname {tap} ip saddr {reply_address} "
+                    "meta l4proto tcp ct direction reply ct state established counter accept"
+                )
             lines.append(f"add rule inet {table} input iifname {tap} counter drop")
 
         if destinations is not None:
@@ -1987,10 +1992,17 @@ class NetworkManager:
         return "\n".join(lines) + "\n"
 
     def apply_network_policy(
-        self, tap_device: str, allowed_ips: list[str] | None, *, guest_ip: str | None = None
+        self,
+        tap_device: str,
+        allowed_ips: list[str] | None,
+        *,
+        guest_ip: str | None = None,
+        isolate_host: bool = False,
     ) -> None:
-        """Install open isolation, off, or an IPv4 allowlist before guest execution."""
-        script = self._network_policy_script(tap_device, allowed_ips, guest_ip=guest_ip)
+        """Install the TAP host and forwarding policy before guest execution."""
+        script = self._network_policy_script(
+            tap_device, allowed_ips, guest_ip=guest_ip, isolate_host=isolate_host
+        )
         self._ensure_nftables_base()
         self._run_nft_script(script)
 
@@ -2073,10 +2085,17 @@ class NetworkManager:
         await self._async_run_nft_script(script)
 
     async def async_apply_network_policy(
-        self, tap_device: str, allowed_ips: list[str] | None, *, guest_ip: str | None = None
+        self,
+        tap_device: str,
+        allowed_ips: list[str] | None,
+        *,
+        guest_ip: str | None = None,
+        isolate_host: bool = False,
     ) -> None:
         """Async counterpart using exactly the same transaction."""
-        script = self._network_policy_script(tap_device, allowed_ips, guest_ip=guest_ip)
+        script = self._network_policy_script(
+            tap_device, allowed_ips, guest_ip=guest_ip, isolate_host=isolate_host
+        )
         await self._async_ensure_nftables_base()
         await self._async_run_nft_script(script)
 

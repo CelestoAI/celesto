@@ -868,6 +868,16 @@ class TestExplicitNetworkPolicy:
         assert 'oifname "eth0" counter masquerade' in scripts
         assert 'add element inet celesto_filter allowed_taps { "tap42" }' not in scripts
 
+    def test_open_policy_ignores_reply_address(self) -> None:
+        nm = NetworkManager()
+        baseline = nm._network_policy_script("tap42", None)
+        assert nm._network_policy_script("tap42", None, guest_ip="172.16.0.42") == baseline
+
+    def test_isolated_policy_without_reply_address_denies_host_input(self) -> None:
+        script = NetworkManager()._network_policy_script("tap42", None, isolate_host=True)
+        assert 'input iifname "tap42" counter drop' in script
+        assert "counter accept" not in script
+
     @pytest.mark.parametrize("destinations", [None, [], ["203.0.113.7/32"]])
     def test_replacement_is_one_atomic_transaction(self, destinations) -> None:
         nm = NetworkManager()
@@ -923,7 +933,9 @@ class TestExplicitNetworkPolicy:
         self, destinations: list[str] | None
     ) -> None:
         nm = NetworkManager()
-        script = nm._network_policy_script("tap42", destinations, guest_ip="172.16.0.42")
+        script = nm._network_policy_script(
+            "tap42", destinations, guest_ip="172.16.0.42", isolate_host=destinations is None
+        )
         reply = (
             'input iifname "tap42" ip saddr 172.16.0.42 meta l4proto tcp '
             "ct direction reply ct state established counter accept"
@@ -964,9 +976,14 @@ class TestExplicitNetworkPolicy:
             patch.object(nm, "_run_nft_script") as sync_script,
             patch.object(nm, "_async_run_nft_script") as async_script,
         ):
-            nm.apply_network_policy("tap42", destinations, guest_ip="172.16.0.42")
-            await nm.async_apply_network_policy("tap42", destinations, guest_ip="172.16.0.42")
+            nm.apply_network_policy(
+                "tap42", destinations, guest_ip="172.16.0.42", isolate_host=destinations is None
+            )
+            await nm.async_apply_network_policy(
+                "tap42", destinations, guest_ip="172.16.0.42", isolate_host=destinations is None
+            )
         sync_script.assert_called_once()
+        assert 'input iifname "tap42" counter drop' in sync_script.call_args.args[0]
         async_script.assert_awaited_once_with(*sync_script.call_args.args)
 
     def test_cleanup_only_deletes_owned_policy(self) -> None:

@@ -2057,19 +2057,23 @@ class TestLegacyDomainPolicy:
         guest_ip = info.network.guest_ip
         if use_async:
             network.async_apply_network_policy.assert_awaited_once_with(
-                tap, None, guest_ip=guest_ip
+                tap, None, guest_ip=guest_ip, isolate_host=True
             )
             network.async_setup_nat.assert_awaited_once_with(tap)
             network.async_apply_egress_allowlist.assert_awaited_once_with(tap, ["203.0.113.7"])
         else:
-            network.apply_network_policy.assert_called_once_with(tap, None, guest_ip=guest_ip)
+            network.apply_network_policy.assert_called_once_with(
+                tap, None, guest_ip=guest_ip, isolate_host=True
+            )
             network.setup_nat.assert_called_once_with(tap)
             network.apply_egress_allowlist.assert_called_once_with(tap, ["203.0.113.7"])
         resolver.assert_called_once_with(("example.invalid",))
 
         network.reset_mock()
         smol_vm.ensure_network_connectivity(info)
-        network.apply_network_policy.assert_called_once_with(tap, None, guest_ip=guest_ip)
+        network.apply_network_policy.assert_called_once_with(
+            tap, None, guest_ip=guest_ip, isolate_host=True
+        )
         network.apply_egress_allowlist.assert_called_once_with(tap, ["203.0.113.7"])
         network.setup_ssh_port_forward.assert_called_once()
 
@@ -2128,7 +2132,9 @@ class TestLegacyDomainPolicy:
                 await smol_vm.async_start(info.vm_id)
             else:
                 getattr(smol_vm, operation)(info.vm_id)
-        network.apply_network_policy.assert_called_once_with("tap42", None, guest_ip="172.16.0.42")
+        network.apply_network_policy.assert_called_once_with(
+            "tap42", None, guest_ip="172.16.0.42", isolate_host=True
+        )
         resolver.assert_not_called()
         start_adapter.assert_not_called()
         resume_adapter.assert_not_called()

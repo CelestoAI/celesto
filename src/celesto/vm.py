@@ -2231,16 +2231,14 @@ class CelestoManager:
             return settings.allowed_domains
         return None
 
-    def _tap_policy_with_host_replies(self, config: VMConfig) -> bool:
-        """Select managed NAT policies that isolate the host but allow management replies."""
-        settings = config.internet_settings
-        if settings is not None and settings.has_explicit_restrictions:
-            return self._backend_for_config(config) == BACKEND_QEMU
-        return self._legacy_domain_allowlist(config) is not None
-
     def _setup_policy_network(self, config: VMConfig, tap_device: str, guest_ip: str) -> None:
         destinations = self._policy_destinations(config)
-        if self._tap_policy_with_host_replies(config):
+        domains = self._legacy_domain_allowlist(config)
+        if domains is not None:
+            self.network.apply_network_policy(
+                tap_device, destinations, guest_ip=guest_ip, isolate_host=True
+            )
+        elif destinations is not None and self._backend_for_config(config) == BACKEND_QEMU:
             self.network.apply_network_policy(tap_device, destinations, guest_ip=guest_ip)
         else:
             self.network.apply_network_policy(tap_device, destinations)
@@ -2248,7 +2246,6 @@ class CelestoManager:
             self.network.setup_nat(tap_device)
         else:
             self.network.setup_nat(tap_device, allow_outbound=False)
-        domains = self._legacy_domain_allowlist(config)
         if domains is not None:
             self.network.apply_egress_allowlist(tap_device, resolve_domains_to_ips(domains))
 
@@ -2256,7 +2253,12 @@ class CelestoManager:
         self, config: VMConfig, tap_device: str, guest_ip: str
     ) -> None:
         destinations = self._policy_destinations(config)
-        if self._tap_policy_with_host_replies(config):
+        domains = self._legacy_domain_allowlist(config)
+        if domains is not None:
+            await self.network.async_apply_network_policy(
+                tap_device, destinations, guest_ip=guest_ip, isolate_host=True
+            )
+        elif destinations is not None and self._backend_for_config(config) == BACKEND_QEMU:
             await self.network.async_apply_network_policy(
                 tap_device, destinations, guest_ip=guest_ip
             )
@@ -2266,7 +2268,6 @@ class CelestoManager:
             await self.network.async_setup_nat(tap_device)
         else:
             await self.network.async_setup_nat(tap_device, allow_outbound=False)
-        domains = self._legacy_domain_allowlist(config)
         if domains is not None:
             await self.network.async_apply_egress_allowlist(
                 tap_device, resolve_domains_to_ips(domains)
@@ -2282,7 +2283,7 @@ class CelestoManager:
         elif (
             self._is_nat_attachment(config)
             and self._uses_host_tap_networking(config, backend)
-            and self._tap_policy_with_host_replies(config)
+            and self._legacy_domain_allowlist(config) is not None
         ):
             network = vm_info.network
             if network is None or network.guest_ip is None:
@@ -2292,7 +2293,9 @@ class CelestoManager:
                     {"vm_id": vm_info.vm_id, "recovery_command": "celesto computer create"},
                 )
             # Refresh only this TAP's table. Keep existing NAT and domain rules in place.
-            self.network.apply_network_policy(network.tap_device, None, guest_ip=network.guest_ip)
+            self.network.apply_network_policy(
+                network.tap_device, None, guest_ip=network.guest_ip, isolate_host=True
+            )
 
     def ensure_network_connectivity(self, vm_info: VMInfo) -> None:
         """Ensure host-side TAP connectivity exists for network-backed operations."""
