@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.16 — 2026-12-15
+
 ### Added
 
 - Add `celesto bazel setup` to read your organization's Celesto Bazel cache from a laptop. It saves the `.bazelrc` lines for the repository's cache and a credential helper, `celesto-bazel-credential-helper`, that trades the API key from `celesto auth login` for a short-lived, read-only cache token. Bazel never sees the API key.
@@ -10,6 +12,7 @@
 
 ### Changed
 
+- Allow `httpx` 0.29 while retaining support for versions 0.27 and 0.28.
 - Local computer lifecycle commands now report conflicting operations as busy. Network repair waits for access within the SSH timeout and can run during live-only backups.
 - Update the free-trial messages in the Cloud SDK and CLI: a trial that rejects a size now asks for a size the trial covers, and the retained-sandbox limit counts failed sandboxes as well as stopped ones.
 
