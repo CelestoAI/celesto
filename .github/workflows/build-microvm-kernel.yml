@@ -225,15 +225,17 @@ jobs:
               --notes "Auto-generated draft release for Celesto published images. Verify SHA-256 sums and content before publishing." \
               || echo "Draft already exists (race with another matrix cell), continuing."
           fi
-          # Published assets are pinned by installed clients. Only drafts may
-          # be rebaked, even when force_overwrite was explicitly requested.
-          if [ "${FORCE_OVERWRITE:-false}" = "true" ]; then
+          # New builds may differ from the bytes pinned by installed clients.
+          # A missing asset on a published tag must not be filled from this build.
+          upload_draft_asset() {
+            local is_draft
             is_draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
             if [ "$is_draft" != "true" ]; then
-              echo "Published kernel releases are immutable; choose a new draft release_tag." >&2
+              echo "Published kernel releases are immutable. Choose a new draft release_tag." >&2
               exit 1
             fi
-          fi
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$@"
+          }
           # Skip-if-exists. The bumping protocol at
           # published.py::KERNELS_RELEASE_TAG couples a tag to one
           # specific set of kernel bytes — same tag = same bytes — so a
@@ -266,11 +268,11 @@ jobs:
             "kernel-out/${ASSET}.config"; do
             name="$(basename "$f")"
             if [ "${FORCE_OVERWRITE:-false}" = "true" ]; then
-              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "$f"
+              upload_draft_asset --clobber "$f"
               continue
             fi
             if ! printf '%s\n' "$existing" | grep -Fxq "$name"; then
-              gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$f"
+              upload_draft_asset "$f"
               continue
             fi
             echo "Skipping $name: already uploaded to $TAG."

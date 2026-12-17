@@ -12,17 +12,20 @@ import yaml
 
 
 @pytest.mark.parametrize(
-    "draft,force,corrupt",
+    "draft,force,corrupt,missing",
     [
-        (False, True, False),
-        (True, True, False),
-        (True, False, False),
-        (False, False, False),
-        (False, False, True),
+        (False, True, False, None),
+        (True, True, False, None),
+        (True, False, False, None),
+        (False, False, False, None),
+        (False, False, True, None),
+        (False, False, False, "elf"),
+        (False, False, False, "image"),
+        (True, False, False, "image"),
     ],
 )
 def test_kernel_upload_preserves_published_release(
-    tmp_path: Path, draft: bool, force: bool, corrupt: bool
+    tmp_path: Path, draft: bool, force: bool, corrupt: bool, missing: str | None
 ) -> None:
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.safe_load((root / ".github/workflows/build-microvm-kernel.yml").read_text())
@@ -35,7 +38,8 @@ def test_kernel_upload_preserves_published_release(
     output.mkdir()
     names = ["vmlinux-arm64." + fmt for fmt in ("elf", "image", "config")]
     for name in names:
-        (released / name).write_bytes(b"tampered" if corrupt else b"published-kernel")
+        if name != f"vmlinux-arm64.{missing}":
+            (released / name).write_bytes(b"tampered" if corrupt else b"published-kernel")
         (output / name).write_bytes(b"candidate-kernel")
     cli = fake_bin / "gh"
     cli.write_text(
@@ -90,6 +94,16 @@ else:
         timeout=15,
     )
     calls = [json.loads(line) for line in (tmp_path / "cli.jsonl").read_text().splitlines()]
+    if missing:
+        asset = released / f"vmlinux-arm64.{missing}"
+        if draft:
+            assert result.returncode == 0, result.stderr
+            assert asset.read_bytes() == b"candidate-kernel"
+        else:
+            assert result.returncode != 0
+            assert not asset.exists()
+            assert not any(call[:2] == ["release", "upload"] for call in calls)
+        return
     if (force and not draft) or corrupt:
         assert result.returncode != 0, (
             "Published release must reject replacement or a corrupt pinned asset"
