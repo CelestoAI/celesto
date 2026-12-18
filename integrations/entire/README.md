@@ -34,6 +34,12 @@ Use a Celesto key with `computers:read`, `computers:exec` and `computers:admin` 
 
 The worker handles one delivery at a time. It saves verified deliveries before acknowledgment and retries result uploads without rerunning the script. If the worker restarts during execution, it reports failure for the interrupted job. Push again to rerun. Back up the database with the process stopped. Use a separate database per plugin and project.
 
+## Deploy on Railway
+
+Create a dedicated service and mount a persistent volume at `/data`. The image stores its database in `/data/entire/ci.db`. Keep one replica and deploy between builds so the worker can finish deleting the current sandbox.
+
+Generate a Railway domain, use its HTTPS origin for `PLUGIN_ORIGIN`, and set the slug, project ID and both secrets described above as service variables. From this directory, link the Railway CLI to that service and run `railway up`. The container listens on Railway's assigned `PORT` and the health check calls `/health`. Confirm the public endpoint returns HTTP 200 before starting installation.
+
 ## Test locally
 
 From this directory with the same environment active, run `go test -race ./...`, `go vet ./...` and `python3 -m unittest`. Tests use a local Git repository and mock the cloud computer.

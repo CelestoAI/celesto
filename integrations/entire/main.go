@@ -73,12 +73,19 @@ func main() {
 		log.Fatal(err)
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
 	mux.HandleFunc("GET /install", s.install)
 	mux.HandleFunc("GET /callback", s.callback)
 	mux.Handle("POST /webhook", s.app.WebhookHandler(s.enqueue))
 	mux.HandleFunc("POST /source", s.source)
 	go s.worker()
-	server := http.Server{Addr: ":8080", Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 60 * time.Second}
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	server := http.Server{Addr: ":" + port, Handler: mux, ReadTimeout: 10 * time.Second, WriteTimeout: 60 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }
 
