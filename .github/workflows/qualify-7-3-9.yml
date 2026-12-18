@@ -19,15 +19,25 @@ jobs:
         with:
           persist-credentials: false
           ref: cec2aef6b5ab4ef5cbcaa56c34f3c642fe238157
-      - name: Verify candidate bytes
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/cache/restore@v4
+        with:
+          key: linux-kernel-sandbox-${{ matrix.arch }}-0b52d5d7afc2807556a7bc219cab18744298a171b2a79bc6d0ee1b2c0ccb60f2
+          path: kernel-out
+          fail-on-cache-miss: true
+      - name: Save sandbox
+        run: mv kernel-out /tmp/kernels
+      - uses: actions/cache/restore@v4
+        if: matrix.arch == 'amd64'
+        with:
+          key: linux-kernel-github-ci-amd64-0b52d5d7afc2807556a7bc219cab18744298a171b2a79bc6d0ee1b2c0ccb60f2
+          path: kernel-out
+          fail-on-cache-miss: true
+      - name: Verify candidate bytes against draft digests
         run: |
           set -euo pipefail
-          mkdir -p /tmp/kernels
-          gh release download kernels-2026.12.18.0 -D /tmp/kernels
+          if [[ "$ARCH" = amd64 ]]; then cp kernel-out/vmlinux-github-ci-amd64.* /tmp/kernels; fi
           cd /tmp/kernels
-          sha256sum -c - <<'SUMS'
+          grep -- "-$ARCH\\." <<'SUMS' | sha256sum -c -
           3243e2544f3f68d92c0718a80e1f011aabd60e8853ca1bbbc0e882a2ae1ae04f  vmlinux-amd64.config
           9959835bb7e15f7c7c7bb966760a065652bd335a41e44056d9c2070673a0a605  vmlinux-amd64.elf
           289ff78bc3e69a206f91e313eb0810b7e4f46ea72af60c60133899f9522d91b0  vmlinux-amd64.image
