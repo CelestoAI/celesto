@@ -543,7 +543,6 @@ class ImageBuilder:
             ImageError: If Docker is not available or build fails.
         """
         image_dir = self.cache_dir / name
-        rootfs_path = image_dir / "rootfs.ext4"
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
         kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
@@ -594,7 +593,11 @@ RUN chmod +x /init
             init_script,
         )
 
-        if self._reuse_rootfs(rootfs_path, fingerprint_data, resolved_kernel_url, kernel_path):
+        image_dir, cached = self._recipe_cache(
+            image_dir, fingerprint_data, resolved_kernel_url, kernel_path
+        )
+        rootfs_path = image_dir / "rootfs.ext4"
+        if cached:
             return (kernel_path, rootfs_path)
         if not self.check_docker():
             raise self.docker_requirement_error()
@@ -614,6 +617,7 @@ RUN chmod +x /init
                 build_args={"SSH_PASSWORD": ssh_password},
                 kernel_url=resolved_kernel_url,
                 fingerprint_data=fingerprint_data,
+                preserve_existing_rootfs=not kernel_inputs,
             )
         except (subprocess.CalledProcessError, ImageError) as e:
             if isinstance(e, ImageError):
@@ -645,7 +649,6 @@ RUN chmod +x /init
         key_value = self._resolve_public_key(ssh_public_key)
 
         image_dir = self.cache_dir / name
-        rootfs_path = image_dir / "rootfs.ext4"
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
         kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
@@ -695,7 +698,11 @@ RUN chmod +x /init
             init_script,
         )
 
-        if self._reuse_rootfs(rootfs_path, fingerprint_data, resolved_kernel_url, kernel_path):
+        image_dir, cached = self._recipe_cache(
+            image_dir, fingerprint_data, resolved_kernel_url, kernel_path
+        )
+        rootfs_path = image_dir / "rootfs.ext4"
+        if cached:
             return (kernel_path, rootfs_path)
         if not self.check_docker():
             raise self.docker_requirement_error()
@@ -714,6 +721,7 @@ RUN chmod +x /init
                 rootfs_size_mb,
                 kernel_url=resolved_kernel_url,
                 fingerprint_data=fingerprint_data,
+                preserve_existing_rootfs=not kernel_inputs,
             )
         except (subprocess.CalledProcessError, ImageError) as e:
             if isinstance(e, ImageError):
@@ -747,7 +755,6 @@ RUN chmod +x /init
         key_value = self._resolve_public_key(ssh_public_key)
 
         image_dir = self.cache_dir / name
-        rootfs_path = image_dir / "rootfs.ext4"
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
         kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
@@ -794,7 +801,11 @@ RUN chmod +x /init
             init_script,
         )
 
-        if self._reuse_rootfs(rootfs_path, fingerprint_data, resolved_kernel_url, kernel_path):
+        image_dir, cached = self._recipe_cache(
+            image_dir, fingerprint_data, resolved_kernel_url, kernel_path
+        )
+        rootfs_path = image_dir / "rootfs.ext4"
+        if cached:
             return (kernel_path, rootfs_path)
         if not self.check_docker():
             raise self.docker_requirement_error()
@@ -813,6 +824,7 @@ RUN chmod +x /init
                 rootfs_size_mb,
                 kernel_url=resolved_kernel_url,
                 fingerprint_data=fingerprint_data,
+                preserve_existing_rootfs=not kernel_inputs,
             )
         except (subprocess.CalledProcessError, ImageError) as e:
             if isinstance(e, ImageError):
@@ -844,7 +856,6 @@ RUN chmod +x /init
         key_value = self._resolve_public_key(ssh_public_key)
 
         image_dir = self.cache_dir / name
-        rootfs_path = image_dir / "rootfs.ext4"
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
         kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
@@ -1392,7 +1403,11 @@ RUN chmod +x /init
             init_script,
         )
 
-        if self._reuse_rootfs(rootfs_path, fingerprint_data, resolved_kernel_url, kernel_path):
+        image_dir, cached = self._recipe_cache(
+            image_dir, fingerprint_data, resolved_kernel_url, kernel_path
+        )
+        rootfs_path = image_dir / "rootfs.ext4"
+        if cached:
             return (kernel_path, rootfs_path)
         if not self.check_docker():
             raise self.docker_requirement_error()
@@ -1418,6 +1433,7 @@ RUN chmod +x /init
                 },
                 kernel_url=resolved_kernel_url,
                 fingerprint_data=fingerprint_data,
+                preserve_existing_rootfs=not kernel_inputs,
             )
         except (subprocess.CalledProcessError, ImageError) as e:
             if isinstance(e, ImageError):
@@ -1852,41 +1868,48 @@ done
             "_guest_agent_source_sha256": _guest_agent_source_digest(),
         }
 
-    def _reuse_rootfs(
+    def _recipe_cache(
         self,
-        rootfs_path: Path,
+        folder: Path,
         data: dict[str, typing.Any],
         kernel_url: str,
         kernel_path: Path,
-    ) -> bool:
-        """Refresh a published kernel without replacing a saved VM's backing disk."""
-        if not rootfs_path.is_file():
-            return False
-        folder = rootfs_path.parent
+    ) -> tuple[Path, bool]:
+        """Select the backing disk and refresh its kernel independently."""
+        legacy = (folder / "rootfs.ext4").is_file()
         if "kernel_url" in data:
             # Unpinned overrides share vmlinux.bin and must still match the URL.
-            return kernel_path.is_file() and self._check_fingerprint(folder, data)
-
-        if not self._check_fingerprint(folder, data):
-            # 0.1.16 stored only a hash, including the release URL. Reconstruct
-            # its inputs exactly, retaining all recipe and guest-agent checks.
-            arch = "amd64" if self._host_arch_key() == "x86_64" else "arm64"
-            tag = "kernels-2026.11.24.0" if arch == "amd64" else "kernels-arm64-2026.10.29.0"
-            prefix = f"https://github.com/CelestoAI/Celesto/releases/download/{tag}"
-            names = (
-                ["vmlinux-amd64", "vmlinux-github-ci-amd64"]
-                if arch == "amd64"
-                else ["vmlinux-arm64"]
+            return folder, legacy and kernel_path.is_file() and self._check_fingerprint(
+                folder, data
             )
-            legacy_urls = [f"{prefix}/{name}.{fmt}" for name in names for fmt in ("elf", "image")]
-            if not any(
-                self._check_fingerprint(folder, {**data, "kernel_url": url})
-                for url in (kernel_url, *legacy_urls)
-            ):
-                return False
+
+        # Older SDKs can replace rootfs.ext4 on a cache miss. Keep new disks
+        # out of their reach, and give each different recipe its own path.
+        directory = folder / "recipes" / self._hash_fingerprint_data(data)
+        if not (directory / "rootfs.ext4").is_file():
+            if not legacy or not self._matches_legacy_recipe(folder, data, kernel_url):
+                return directory, False
+            directory = folder
 
         self._download_kernel(kernel_url, kernel_path)
-        return True
+        return directory, True
+
+    def _matches_legacy_recipe(
+        self, folder: Path, data: dict[str, typing.Any], kernel_url: str
+    ) -> bool:
+        # 0.1.16 stored only a hash, including the release URL. Reconstruct
+        # its inputs exactly, retaining all recipe and guest-agent checks.
+        arch = "amd64" if self._host_arch_key() == "x86_64" else "arm64"
+        tag = "kernels-2026.11.24.0" if arch == "amd64" else "kernels-arm64-2026.10.29.0"
+        prefix = f"https://github.com/CelestoAI/Celesto/releases/download/{tag}"
+        names = (
+            ["vmlinux-amd64", "vmlinux-github-ci-amd64"] if arch == "amd64" else ["vmlinux-arm64"]
+        )
+        legacy_urls = [f"{prefix}/{name}.{fmt}" for name in names for fmt in ("elf", "image")]
+        return any(
+            self._check_fingerprint(folder, {**data, "kernel_url": url})
+            for url in (kernel_url, *legacy_urls)
+        )
 
     def _check_fingerprint(self, image_dir: Path, data: dict[str, typing.Any]) -> bool:
         """Check if the cached image fingerprint matches the current build inputs."""
@@ -1953,25 +1976,27 @@ done
             "sandbox": BASE_KERNELS,
             "github-ci": CI_KERNELS,
         }
+        for profile, catalog in catalogs.items():
+            for arch, entry in catalog.items():
+                for fmt in ("elf", "image"):
+                    if url != entry.url_for(fmt):
+                        continue
+                    expected = entry.sha256_for(fmt)
+                    if dest.is_file() and _sha256_file(dest) == expected:
+                        return
+                    cached = ensure_base_kernel(arch, fmt, profile=profile)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(prefix=".kernel-", dir=dest.parent) as tmp:
+                        staged = Path(tmp) / "kernel"
+                        shutil.copy2(cached, staged)
+                        if _sha256_file(staged) != expected:
+                            raise ImageError(f"Kernel SHA-256 mismatch for {url}")
+                        staged.replace(dest)
+                    return
+
         dest.parent.mkdir(parents=True, exist_ok=True)
-        # Publish only complete bytes. A failed rootfs rebuild must leave any
-        # kernel already referenced by a saved VM available throughout.
         with tempfile.TemporaryDirectory(prefix=".kernel-", dir=dest.parent) as staging_dir:
             staged = Path(staging_dir) / "kernel"
-            for profile, catalog in catalogs.items():
-                for arch, entry in catalog.items():
-                    for fmt in ("elf", "image"):
-                        if url == entry.url_for(fmt):
-                            expected = entry.sha256_for(fmt)
-                            if dest.is_file() and _sha256_file(dest) == expected:
-                                return
-                            cached = ensure_base_kernel(arch, fmt, profile=profile)
-                            shutil.copy2(cached, staged)
-                            if _sha256_file(staged) != expected:
-                                raise ImageError(f"Kernel SHA-256 mismatch for {url}")
-                            staged.replace(dest)
-                            return
-
             try:
                 with (
                     urllib.request.urlopen(url, timeout=180) as response,
@@ -2120,6 +2145,7 @@ done
         build_args: dict[str, str] | None = None,
         kernel_url: str | None = None,
         fingerprint_data: dict[str, typing.Any] | None = None,
+        preserve_existing_rootfs: bool = False,
     ) -> None:
         """Execute the Docker build and image conversion."""
         if type(rootfs_size_mb) is not int or rootfs_size_mb <= 0:
@@ -2207,6 +2233,16 @@ done
                 resolved_kernel_url,
             )
             self._download_kernel(resolved_kernel_url, kernel_path)
+
+            if preserve_existing_rootfs:
+                # Another builder may have finished the same recipe and
+                # handed its disk to a VM while Docker was running.
+                try:
+                    rootfs_path.hardlink_to(temp_rootfs)
+                except FileExistsError:
+                    if not rootfs_path.is_file():
+                        raise
+                return
 
             temp_rootfs.replace(rootfs_path)
 

@@ -924,16 +924,27 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
             kernel, rootfs = getattr(builder, recipe)(*args, name="upgrade-proof")
         if not paths:
             rootfs.write_bytes(b"saved VM data")
+            previous = tmp_path / "upgrade-proof" / "rootfs.ext4"
+            if legacy:
+                # Reproduce 0.1.16's flat on-disk layout.
+                rootfs.replace(previous)
+                (rootfs.parent / ".fingerprint").replace(previous.parent / ".fingerprint")
+            else:
+                # A parallel 0.1.16 build writes only to the old location.
+                previous.write_bytes(b"rebuilt by older SDK")
         paths.append(kernel)
     assert rootfs.read_bytes() == b"saved VM data"
     assert paths[0] != paths[1]
     assert [path.read_bytes() for path in paths] == [b"before", b"after"]
 
+    with patch("tempfile.TemporaryDirectory", side_effect=PermissionError("read-only cache")):
+        assert getattr(builder, recipe)(*args, name="upgrade-proof") == (kernel, rootfs)
+
     fail_build = True
     with pytest.raises(ImageError, match="rootfs build failed"):
         getattr(builder, recipe)(*args, name="upgrade-proof", rootfs_size_mb=2049)
     assert [path.read_bytes() for path in paths] == [b"before", b"after"]
-    assert (paths[0].parent / "rootfs.ext4").read_bytes() == b"saved VM data"
+    assert rootfs.read_bytes() == b"saved VM data"
 
 
 class TestDoBuildReplacesRootfsOnlyAfterSuccess:
@@ -947,7 +958,7 @@ class TestDoBuildReplacesRootfsOnlyAfterSuccess:
     """
 
     @staticmethod
-    def _build(builder: ImageBuilder, image_dir: Path) -> None:
+    def _build(builder: ImageBuilder, image_dir: Path, *, preserve: bool = False) -> None:
         def fake_run(
             cmd: list[str], *args: object, **kwargs: object
         ) -> subprocess.CompletedProcess[str]:
@@ -971,6 +982,7 @@ class TestDoBuildReplacesRootfsOnlyAfterSuccess:
                 rootfs_size_mb=8,
                 kernel_url="https://example.invalid/vmlinux",
                 fingerprint_data={"recipe": "new"},
+                preserve_existing_rootfs=preserve,
             )
 
     @staticmethod
@@ -983,6 +995,23 @@ class TestDoBuildReplacesRootfsOnlyAfterSuccess:
     @staticmethod
     def _write_new_rootfs(_tar: Path, rootfs_path: Path, _size: int, _tmp: Path) -> None:
         rootfs_path.write_bytes(b"new")
+
+    def test_first_completed_recipe_disk_survives_a_second_builder(self, tmp_path: Path) -> None:
+        builder = ImageBuilder(cache_dir=tmp_path / "images")
+        image_dir = tmp_path / "recipe"
+        image_dir.mkdir()
+        disk = image_dir / "rootfs.ext4"
+        with (
+            patch.object(
+                ImageBuilder, "_create_ext4_with_docker", side_effect=self._write_new_rootfs
+            ),
+            patch.object(ImageBuilder, "_download_kernel"),
+        ):
+            self._build(builder, image_dir, preserve=True)
+            assert disk.read_bytes() == b"new"
+            disk.write_bytes(b"saved VM data")
+            self._build(builder, image_dir, preserve=True)
+        assert disk.read_bytes() == b"saved VM data"
 
     def test_ext4_failure(self, tmp_path: Path) -> None:
         builder, image_dir = self._cached_image(tmp_path)
