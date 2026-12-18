@@ -1,0 +1,62 @@
+name: Qualify Linux 7.3.9
+on:
+  push:
+    branches: [codex/qualify-kernels-2026-12-18]
+permissions:
+  contents: read
+jobs:
+  boot:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: cec2aef6b5ab4ef5cbcaa56c34f3c642fe238157
+      - name: Verify candidate bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/kernels
+          gh release download kernels-2026.12.18.0 -D /tmp/kernels
+          cd /tmp/kernels
+          sha256sum -c - <<'SUMS'
+          3243e2544f3f68d92c0718a80e1f011aabd60e8853ca1bbbc0e882a2ae1ae04f  vmlinux-amd64.config
+          9959835bb7e15f7c7c7bb966760a065652bd335a41e44056d9c2070673a0a605  vmlinux-amd64.elf
+          289ff78bc3e69a206f91e313eb0810b7e4f46ea72af60c60133899f9522d91b0  vmlinux-amd64.image
+          4a63d475f01ca6fe09eae08b6d601a077240de7d4a00ed2b81ab898b285585d3  vmlinux-arm64.config
+          ab78d1231bcea493fde0af810a7cde166098c054931ca7f0637a49ae47190c52  vmlinux-arm64.elf
+          9295b118bfec11d6bf314a3f11dff83715f49865f2699673d48ce6a26b661cae  vmlinux-arm64.image
+          74bf52b3d60abb1918d94c97d263180ac3a4eaceca9a0d8dab05a0be9f8dda45  vmlinux-github-ci-amd64.config
+          a96f3b5cfeebe5855632640beedd83ba61d95ef850a345a3ebd75095b4ad5264  vmlinux-github-ci-amd64.elf
+          b497de26d15e98879ac8db8709e26cd5d7ea26b117b2f38c0031c80f3ea90136  vmlinux-github-ci-amd64.image
+          SUMS
+          file *
+          grep -hE '^CONFIG_CC_VERSION_TEXT=|Linux/.+ Kernel Configuration' *.config
+      - name: Boot test
+        run: |
+          set -euo pipefail
+          qemu=qemu-system-x86
+          if [[ "$ARCH" = arm64 ]]; then qemu=qemu-system-arm; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends "$qemu" e2fsprogs xfsprogs
+          docker build -t guest-smoke -f kernel/microvm/smoke/Guest.Dockerfile kernel/microvm/smoke
+          mkdir /tmp/guest
+          docker export "$(docker create guest-smoke)" | sudo tar -C /tmp/guest -xf -
+          if [[ "$ARCH" = arm64 ]]; then
+            # Only the sandbox profile is distributed for ARM.
+            sed -i -e 's/for profile in sandbox github-ci; do/for profile in sandbox; do/' -e 's/("sandbox", "github-ci")/("sandbox",)/' kernel/microvm/smoke/run.sh
+          fi
+          sudo bash kernel/microvm/smoke/run.sh "$ARCH" /tmp/kernels /tmp/guest /tmp/proof
+          cat /tmp/proof/receipt.json
+          if [[ "$ARCH" = amd64 ]]; then
+            sudo bash kernel/microvm/smoke/reject-ci-as-sandbox.sh "$ARCH" /tmp/kernels /tmp/guest /tmp/rejection
+            cat /tmp/rejection/negative-control.json
+          fi
