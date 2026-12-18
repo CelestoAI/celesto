@@ -183,14 +183,16 @@ ARM_KERNELS_RELEASE_TAG = "kernels-2026.12.18.0"
 KernelProfile = Literal["sandbox", "github-ci"]
 
 
-def _release_kernel_url(arch: Arch, fmt: KernelFormat, profile: KernelProfile = "sandbox") -> str:
+def _release_kernel_url(
+    arch: Arch, fmt: KernelFormat, profile: KernelProfile = "sandbox", *, tag: str | None = None
+) -> str:
     """URL for a preset-independent kernel artifact.
 
     Asset naming: ``vmlinux-<arch>.{elf|image}``. Same Linux source build
     produces both formats (see ``kernel/microvm/build.sh``); the runtime picks
     by backend (Firecracker→elf, QEMU→image).
     """
-    tag = (
+    tag = tag or (
         ARM_KERNELS_RELEASE_TAG
         if arch == "arm64"
         else os.environ.get("CELESTO_KERNELS_RELEASE_TAG") or KERNELS_RELEASE_TAG
@@ -238,6 +240,62 @@ CI_KERNELS: dict[Arch, BaseKernel] = {
         image_sha256="b497de26d15e98879ac8db8709e26cd5d7ea26b117b2f38c0031c80f3ea90136",
     ),
 }
+
+
+# 0.1.16 callers may still pass explicit published URLs. Keep their trust
+# anchors independent of candidate overrides and out of the default catalog.
+PREVIOUS_KERNEL_TAGS: dict[Arch, str] = {
+    "amd64": "kernels-2026.11.24.0",
+    "arm64": "kernels-arm64-2026.10.29.0",
+}
+_PREVIOUS_BASE_KERNELS: dict[Arch, BaseKernel] = {
+    "amd64": BaseKernel(
+        arch="amd64",
+        elf_url=_release_kernel_url("amd64", "elf", tag=PREVIOUS_KERNEL_TAGS["amd64"]),
+        elf_sha256="7b76732488158bfc5f21f17ee27ad48847efae5fca98aa137445110e7b2a6796",
+        image_url=_release_kernel_url("amd64", "image", tag=PREVIOUS_KERNEL_TAGS["amd64"]),
+        image_sha256="91ecb2b1403bdbf2cbf56598e7d78b762851ee3932e3cfe5e77bd12d93eed52b",
+    ),
+    "arm64": BaseKernel(
+        arch="arm64",
+        elf_url=_release_kernel_url("arm64", "elf", tag=PREVIOUS_KERNEL_TAGS["arm64"]),
+        elf_sha256="ca73ff604c483f0206b469c37bf7d9622bde9625f4c5ab9a917045c21c61bdea",
+        image_url=_release_kernel_url("arm64", "image", tag=PREVIOUS_KERNEL_TAGS["arm64"]),
+        image_sha256="c6c9005b4c340c8c2b46922c33f56f064a580a650a31a7305ab9bbdcb117aa28",
+    ),
+}
+
+
+_PREVIOUS_CI_KERNELS: dict[Arch, BaseKernel] = {
+    "amd64": BaseKernel(
+        arch="amd64",
+        elf_url=_release_kernel_url(
+            "amd64", "elf", profile="github-ci", tag=PREVIOUS_KERNEL_TAGS["amd64"]
+        ),
+        elf_sha256="5abc587425457105f0d59e04acb3ba32ef8434e5b0c6c61696ec85e9e4c37fe7",
+        image_url=_release_kernel_url(
+            "amd64", "image", profile="github-ci", tag=PREVIOUS_KERNEL_TAGS["amd64"]
+        ),
+        image_sha256="bc43c5da326f1ef4cdea5182d3cdcdd7bef3cb71fba2eb617a20c66487bb70e7",
+    ),
+}
+
+
+def published_kernel_for_url(url: str) -> tuple[KernelProfile, BaseKernel, KernelFormat] | None:
+    """Resolve the same pin for cache selection and verified downloads."""
+    catalogs: tuple[tuple[KernelProfile, dict[Arch, BaseKernel]], ...] = (
+        ("sandbox", BASE_KERNELS),
+        ("github-ci", CI_KERNELS),
+        ("sandbox", _PREVIOUS_BASE_KERNELS),
+        ("github-ci", _PREVIOUS_CI_KERNELS),
+    )
+    for profile, catalog in catalogs:
+        for entry in catalog.values():
+            if url == entry.elf_url:
+                return profile, entry, "elf"
+            if url == entry.image_url:
+                return profile, entry, "image"
+    return None
 
 
 def _kernel_format_for_vmm(vmm: Vmm) -> KernelFormat:

@@ -946,19 +946,37 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
     with patch("tempfile.TemporaryDirectory", side_effect=PermissionError("read-only cache")):
         assert getattr(builder, recipe)(*args, name="upgrade-proof") == (kernel, rootfs)
 
-    if legacy:
-        # An older SDK treats a format switch as a cache miss. It can
-        # replace the flat disk, so a new QEMU image needs its own path.
-        image_url = published.BASE_KERNELS[arch].image_url
-        _, other_disk = getattr(builder, recipe)(*args, name="upgrade-proof", kernel_url=image_url)
-        assert other_disk != rootfs
-        assert rootfs.read_bytes() == b"saved VM data"
+    # Never share a writable Firecracker disk with a fresh QEMU recipe.
+    image_url = published.BASE_KERNELS[arch].image_url
+    _, other_disk = getattr(builder, recipe)(*args, name="upgrade-proof", kernel_url=image_url)
+    assert other_disk != rootfs
+    assert other_disk.read_bytes() == b"rootfs"
+    assert rootfs.read_bytes() == b"saved VM data"
 
     fail_build = True
     with pytest.raises(ImageError, match="rootfs build failed"):
         getattr(builder, recipe)(*args, name="upgrade-proof", rootfs_size_mb=2049)
     assert [path.read_bytes() for path in paths] == [b"before", b"after"]
     assert rootfs.read_bytes() == b"saved VM data"
+
+
+@pytest.mark.parametrize("asset", ["amd64", "arm64", "github-ci-amd64"])
+@pytest.mark.parametrize("fmt", ["elf", "image"])
+def test_explicit_previous_kernel_rejects_bad_bytes(tmp_path: Path, asset: str, fmt: str) -> None:
+    tag = "kernels-arm64-2026.10.29.0" if asset == "arm64" else "kernels-2026.11.24.0"
+    url = f"https://github.com/CelestoAI/Celesto/releases/download/{tag}/vmlinux-{asset}.{fmt}"
+    builder = ImageBuilder(cache_dir=tmp_path)
+    dest, _ = builder._kernel_cache_inputs(tmp_path, url)
+    bad = tmp_path / "unchecked"
+    bad.write_bytes(b"wrong kernel")
+    with (
+        patch("celesto.images.published.ensure_base_kernel", return_value=bad),
+        patch("urllib.request.urlopen", side_effect=AssertionError("unverified download")),
+        pytest.raises(ImageError, match="SHA-256 mismatch"),
+    ):
+        builder._download_kernel(url, dest)
+    assert not dest.exists()
+    assert dest.name.startswith("vmlinux-")
 
 
 class TestDoBuildReplacesRootfsOnlyAfterSuccess:

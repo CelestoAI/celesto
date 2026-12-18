@@ -1885,7 +1885,9 @@ done
 
         # Older SDKs can replace rootfs.ext4 on a cache miss. Keep new disks
         # out of their reach, and give each different recipe its own path.
-        directory = folder / "recipes" / self._hash_fingerprint_data(data)
+        # Retain architecture, profile and format across release tag changes.
+        recipe = {**data, "kernel_asset": kernel_url.rsplit("/", 1)[-1]}
+        directory = folder / "recipes" / self._hash_fingerprint_data(recipe)
         if not (directory / "rootfs.ext4").is_file():
             if not legacy or not self._matches_legacy_recipe(folder, data, kernel_url):
                 return directory, False
@@ -1899,8 +1901,10 @@ done
     ) -> bool:
         # 0.1.16 stored only a hash, including the release URL. Reconstruct
         # its inputs exactly, retaining all recipe and guest-agent checks.
-        arch = "amd64" if self._host_arch_key() == "x86_64" else "arm64"
-        tag = "kernels-2026.11.24.0" if arch == "amd64" else "kernels-arm64-2026.10.29.0"
+        from celesto.images.published import PREVIOUS_KERNEL_TAGS, Arch
+
+        arch: Arch = "amd64" if self._host_arch_key() == "x86_64" else "arm64"
+        tag = PREVIOUS_KERNEL_TAGS[arch]
         prefix = f"https://github.com/CelestoAI/Celesto/releases/download/{tag}"
         # 0.1.16 also distinguished ELF and Image. Never adopt its flat
         # disk for a different format or profile that it would rebuild.
@@ -1943,13 +1947,12 @@ done
         Published kernels have their own digest paths. Their URLs are not
         inputs to the root filesystem, which a saved VM may still use.
         """
-        from celesto.images.published import BASE_KERNELS, CI_KERNELS
+        from celesto.images.published import published_kernel_for_url
 
-        for catalog in (BASE_KERNELS, CI_KERNELS):
-            for entry in catalog.values():
-                for fmt in ("elf", "image"):
-                    if url == entry.url_for(fmt):
-                        return image_dir / f"vmlinux-{entry.sha256_for(fmt)}.bin", {}
+        pin = published_kernel_for_url(url)
+        if pin is not None:
+            _, entry, fmt = pin
+            return image_dir / f"vmlinux-{entry.sha256_for(fmt)}.bin", {}
         # Unpinned caller overrides retain their existing cache contract.
         return image_dir / "vmlinux.bin", {"kernel_url": url}
 
@@ -1962,36 +1965,25 @@ done
         fall back to a direct urllib fetch (no SHA — the override is the
         caller's responsibility).
         """
-        from celesto.images.published import (
-            BASE_KERNELS,
-            CI_KERNELS,
-            Arch,
-            BaseKernel,
-            KernelProfile,
-            ensure_base_kernel,
-        )
+        from celesto.images.published import ensure_base_kernel, published_kernel_for_url
 
-        catalogs: dict[KernelProfile, dict[Arch, BaseKernel]] = {
-            "sandbox": BASE_KERNELS,
-            "github-ci": CI_KERNELS,
-        }
-        for profile, catalog in catalogs.items():
-            for arch, entry in catalog.items():
-                for fmt in ("elf", "image"):
-                    if url != entry.url_for(fmt):
-                        continue
-                    expected = entry.sha256_for(fmt)
-                    if dest.is_file() and _sha256_file(dest) == expected:
-                        return
-                    cached = ensure_base_kernel(arch, fmt, profile=profile)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    with tempfile.TemporaryDirectory(prefix=".kernel-", dir=dest.parent) as tmp:
-                        staged = Path(tmp) / "kernel"
-                        shutil.copy2(cached, staged)
-                        if _sha256_file(staged) != expected:
-                            raise ImageError(f"Kernel SHA-256 mismatch for {url}")
-                        staged.replace(dest)
-                    return
+        pin = published_kernel_for_url(url)
+        if pin is not None:
+            profile, entry, fmt = pin
+            expected = entry.sha256_for(fmt)
+            if dest.is_file() and _sha256_file(dest) == expected:
+                return
+            cached = ensure_base_kernel(
+                entry.arch, fmt, profile=profile, registry={entry.arch: entry}
+            )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".kernel-", dir=dest.parent) as tmp:
+                staged = Path(tmp) / "kernel"
+                shutil.copy2(cached, staged)
+                if _sha256_file(staged) != expected:
+                    raise ImageError(f"Kernel SHA-256 mismatch for {url}")
+                staged.replace(dest)
+            return
 
         dest.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".kernel-", dir=dest.parent) as staging_dir:
