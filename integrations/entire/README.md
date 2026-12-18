@@ -38,7 +38,9 @@ The worker handles one delivery at a time. It saves verified deliveries before a
 
 Create a dedicated service and mount a persistent volume at `/data`. The image stores its database in `/data/entire/ci.db`. Keep one replica and deploy between builds so the worker can finish deleting the current sandbox.
 
-Generate a Railway domain, use its HTTPS origin for `PLUGIN_ORIGIN`, and set the slug, project ID and both secrets described above as service variables. From this directory, link the Railway CLI to that service and run `railway up`. The container listens on Railway's assigned `PORT` and the health check calls `/health`. Confirm the public endpoint returns HTTP 200 before starting installation.
+In the service settings, add an HTTP health check for `/health` with a 60-second timeout. The container listens on Railway's assigned `PORT`.
+
+Generate a Railway domain, use its HTTPS origin for `PLUGIN_ORIGIN`, and set the slug, project ID and both secrets described above as service variables. Link the Railway CLI to that service. From the repository root, run `railway up integrations/entire --path-as-root` so Railway detects the plugin Dockerfile. Confirm the public health endpoint returns HTTP 200 before starting installation.
 
 ## Test locally
 
