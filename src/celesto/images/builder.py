@@ -2237,11 +2237,11 @@ done
             if preserve_existing_rootfs:
                 # Another builder may have finished the same recipe and
                 # handed its disk to a VM while Docker was running.
-                try:
-                    rootfs_path.hardlink_to(temp_rootfs)
-                except FileExistsError:
+                # Docker may own the file, so publish by rename under a
+                # directory-local lock instead of requiring hardlink access.
+                with _exclusive_file_lock(image_dir / ".build.lock"):
                     if not rootfs_path.is_file():
-                        raise
+                        temp_rootfs.replace(rootfs_path)
                 return
 
             temp_rootfs.replace(rootfs_path)

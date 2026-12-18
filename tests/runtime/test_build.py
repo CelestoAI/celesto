@@ -1006,6 +1006,8 @@ class TestDoBuildReplacesRootfsOnlyAfterSuccess:
                 ImageBuilder, "_create_ext4_with_docker", side_effect=self._write_new_rootfs
             ),
             patch.object(ImageBuilder, "_download_kernel"),
+            # Docker can produce a root-owned ext4 file on Linux.
+            patch.object(Path, "hardlink_to", side_effect=PermissionError("protected hardlinks")),
         ):
             self._build(builder, image_dir, preserve=True)
             assert disk.read_bytes() == b"new"
