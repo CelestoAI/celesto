@@ -36,7 +36,7 @@ then rejects any value that Kconfig changes while resolving dependencies.
 Kernel releases use `KERNELS_RELEASE_TAG`, independently of rootfs releases at
 `IMAGES_RELEASE_TAG`. Candidate AMD64 kernel URLs can be selected with
 `CELESTO_KERNELS_RELEASE_TAG` before importing the SDK. ARM sandbox kernels
-retain their existing `ARM_KERNELS_RELEASE_TAG`. Pin the actual SHA-256
+use `ARM_KERNELS_RELEASE_TAG`, independent of that override. Pin the actual SHA-256
 for every profile, architecture, and format after building and qualification;
 changing a release tag does not waive checksum verification.
 
@@ -168,8 +168,8 @@ That's what the fragments in this directory encode.
 | `config.arm64.fragment` | arm64-only deltas (PCI host-generic, PL011 console). Merged on top of `config.fragment` for arm64 builds. |
 | `build.sh` | The exact recipe CI runs. Also runnable locally — see below. |
 
-This release qualifies new AMD64 kernels. Existing ARM sandbox
-kernel pins remain unchanged; the GitHub CI profile is available on AMD64.
+Linux 7.3.9 ships for AMD64 and ARM64 sandboxes. The GitHub CI profile
+is available on AMD64.
 
 ## Building locally
 
@@ -272,7 +272,8 @@ check the rootfs has a valid `/init`. If you see nothing at all, check
 
 1. Publish the qualified artifacts under a new immutable kernel release tag.
    Update `KERNELS_RELEASE_TAG`, `BASE_KERNELS`, and `CI_KERNELS` from those
-   exact artifacts. Keep rootfs pins separate.
+   exact artifacts. Update `ARM_KERNELS_RELEASE_TAG` and the ARM hashes
+   only when the ARM sandbox has also passed boot qualification. Keep rootfs pins separate.
 
 1. Qualify SDK integration and networking in each supported runtime environment.
    Existing saved VMs retain their older kernels; upgrading the default does

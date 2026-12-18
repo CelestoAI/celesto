@@ -446,6 +446,7 @@ def test_do_build_bakes_agent_into_context(
         cmd: list[str], *args: object, **kwargs: object
     ) -> subprocess.CompletedProcess[str]:
         if cmd[:2] == ["docker", "build"]:
+            Path(cmd[cmd.index("--iidfile") + 1]).write_text("sha256:" + "b" * 64)
             context = Path(cmd[-1])
             captured["dockerfile"] = (context / "Dockerfile").read_text()
             agent_file = context / builder_mod._GUEST_AGENT_BUILD_FILE

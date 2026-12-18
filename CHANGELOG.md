@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.1.17 — 2026-12-18
+
+### Changed
+
+- Update new AMD64 and ARM64 sandboxes and AMD64 GitHub CI guests to Linux 7.3.9. Existing saved VMs keep their original kernels.
+- Update the dashboard build to Vite 8.3.7.
+
+### Fixed
+
+- Keep saved VM disks intact when building Alpine, Debian and browser images with a new published kernel. The first local recipe build after upgrading requires Docker and space for a separate disk. Later builds of the same recipe and kernel use that disk. Custom kernel URLs still use a shared disk path.
+- Honor the selected image cache when fetching kernels and retain checksum verification for explicit 0.1.16 kernel URLs.
+
 ## 0.1.16 — 2026-12-15
 
 ### Added
