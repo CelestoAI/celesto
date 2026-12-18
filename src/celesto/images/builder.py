@@ -545,7 +545,7 @@ class ImageBuilder:
         image_dir = self.cache_dir / name
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
-        kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
+        kernel_path, pinned = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
 
         # The /init script runs as PID 1 inside the VM and brings up SSH.
         init_script = self._default_init_script()
@@ -585,7 +585,7 @@ RUN chmod +x /init
         fingerprint_data = self._fingerprint_with_content(
             {
                 "rootfs_size_mb": rootfs_size_mb,
-                **kernel_inputs,
+                "kernel_url": resolved_kernel_url,
                 "kernel_profile": kernel_profile.value,
                 "ssh_password": ssh_password,
             },
@@ -593,9 +593,7 @@ RUN chmod +x /init
             init_script,
         )
 
-        image_dir, cached = self._recipe_cache(
-            image_dir, fingerprint_data, resolved_kernel_url, kernel_path
-        )
+        image_dir, cached = self._recipe_cache(image_dir, fingerprint_data, kernel_path, pinned)
         rootfs_path = image_dir / "rootfs.ext4"
         if cached:
             return (kernel_path, rootfs_path)
@@ -617,7 +615,7 @@ RUN chmod +x /init
                 build_args={"SSH_PASSWORD": ssh_password},
                 kernel_url=resolved_kernel_url,
                 fingerprint_data=fingerprint_data,
-                preserve_existing_rootfs=not kernel_inputs,
+                preserve_existing_rootfs=pinned,
             )
         except (subprocess.CalledProcessError, ImageError) as e:
             if isinstance(e, ImageError):
@@ -651,7 +649,7 @@ RUN chmod +x /init
         image_dir = self.cache_dir / name
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
-        kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
+        kernel_path, pinned = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
 
         init_script = self._default_init_script()
 
@@ -691,16 +689,14 @@ RUN chmod +x /init
         fingerprint_data = self._fingerprint_with_content(
             {
                 "rootfs_size_mb": rootfs_size_mb,
-                **kernel_inputs,
+                "kernel_url": resolved_kernel_url,
                 "kernel_profile": kernel_profile.value,
             },
             dockerfile_content,
             init_script,
         )
 
-        image_dir, cached = self._recipe_cache(
-            image_dir, fingerprint_data, resolved_kernel_url, kernel_path
-        )
+        image_dir, cached = self._recipe_cache(image_dir, fingerprint_data, kernel_path, pinned)
         rootfs_path = image_dir / "rootfs.ext4"
         if cached:
             return (kernel_path, rootfs_path)
@@ -721,7 +717,7 @@ RUN chmod +x /init
                 rootfs_size_mb,
                 kernel_url=resolved_kernel_url,
                 fingerprint_data=fingerprint_data,
-                preserve_existing_rootfs=not kernel_inputs,
+                preserve_existing_rootfs=pinned,
             )
         except (subprocess.CalledProcessError, ImageError) as e:
             if isinstance(e, ImageError):
@@ -757,7 +753,7 @@ RUN chmod +x /init
         image_dir = self.cache_dir / name
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
-        kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
+        kernel_path, pinned = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
 
         init_script = self._default_init_script()
 
@@ -793,7 +789,7 @@ RUN chmod +x /init
         fingerprint_data = self._fingerprint_with_content(
             {
                 "rootfs_size_mb": rootfs_size_mb,
-                **kernel_inputs,
+                "kernel_url": resolved_kernel_url,
                 "kernel_profile": kernel_profile.value,
                 "base_image": base_image,
             },
@@ -801,9 +797,7 @@ RUN chmod +x /init
             init_script,
         )
 
-        image_dir, cached = self._recipe_cache(
-            image_dir, fingerprint_data, resolved_kernel_url, kernel_path
-        )
+        image_dir, cached = self._recipe_cache(image_dir, fingerprint_data, kernel_path, pinned)
         rootfs_path = image_dir / "rootfs.ext4"
         if cached:
             return (kernel_path, rootfs_path)
@@ -824,7 +818,7 @@ RUN chmod +x /init
                 rootfs_size_mb,
                 kernel_url=resolved_kernel_url,
                 fingerprint_data=fingerprint_data,
-                preserve_existing_rootfs=not kernel_inputs,
+                preserve_existing_rootfs=pinned,
             )
         except (subprocess.CalledProcessError, ImageError) as e:
             if isinstance(e, ImageError):
@@ -858,7 +852,7 @@ RUN chmod +x /init
         image_dir = self.cache_dir / name
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
-        kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
+        kernel_path, pinned = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
 
         init_script = self._default_init_script()
 
@@ -1389,7 +1383,7 @@ RUN chmod +x /init
         fingerprint_data = self._fingerprint_with_content(
             {
                 "rootfs_size_mb": rootfs_size_mb,
-                **kernel_inputs,
+                "kernel_url": resolved_kernel_url,
                 "kernel_profile": kernel_profile.value,
                 "base_image": base_image,
                 "image_type": "computer-linux-desktop-v1" if desktop else "browser-chromium-v5",
@@ -1403,9 +1397,7 @@ RUN chmod +x /init
             init_script,
         )
 
-        image_dir, cached = self._recipe_cache(
-            image_dir, fingerprint_data, resolved_kernel_url, kernel_path
-        )
+        image_dir, cached = self._recipe_cache(image_dir, fingerprint_data, kernel_path, pinned)
         rootfs_path = image_dir / "rootfs.ext4"
         if cached:
             return (kernel_path, rootfs_path)
@@ -1433,7 +1425,7 @@ RUN chmod +x /init
                 },
                 kernel_url=resolved_kernel_url,
                 fingerprint_data=fingerprint_data,
-                preserve_existing_rootfs=not kernel_inputs,
+                preserve_existing_rootfs=pinned,
             )
         except (subprocess.CalledProcessError, ImageError) as e:
             if isinstance(e, ImageError):
@@ -1872,47 +1864,23 @@ done
         self,
         folder: Path,
         data: dict[str, typing.Any],
-        kernel_url: str,
         kernel_path: Path,
+        pinned: bool,
     ) -> tuple[Path, bool]:
-        """Select the backing disk and refresh its kernel independently."""
-        legacy = (folder / "rootfs.ext4").is_file()
-        if "kernel_url" in data:
-            # Unpinned overrides share vmlinux.bin and must still match the URL.
-            return folder, legacy and kernel_path.is_file() and self._check_fingerprint(
-                folder, data
-            )
+        """Keep new published recipes separate from writable saved VM disks."""
+        if not pinned:
+            return folder, (
+                folder / "rootfs.ext4"
+            ).is_file() and kernel_path.is_file() and self._check_fingerprint(folder, data)
 
-        # Older SDKs can replace rootfs.ext4 on a cache miss. Keep new disks
-        # out of their reach, and give each different recipe its own path.
-        # Retain architecture, profile and format across release tag changes.
-        recipe = {**data, "kernel_asset": kernel_url.rsplit("/", 1)[-1]}
+        # The old flat cache can contain guest writes or be replaced by an
+        # older builder. Never adopt it as a backing file for a new recipe.
+        recipe = {**data, "kernel_file": kernel_path.name}
         directory = folder / "recipes" / self._hash_fingerprint_data(recipe)
         if not (directory / "rootfs.ext4").is_file():
-            if not legacy or not self._matches_legacy_recipe(folder, data, kernel_url):
-                return directory, False
-            directory = folder
-
-        self._download_kernel(kernel_url, kernel_path)
+            return directory, False
+        self._download_kernel(data["kernel_url"], kernel_path)
         return directory, True
-
-    def _matches_legacy_recipe(
-        self, folder: Path, data: dict[str, typing.Any], kernel_url: str
-    ) -> bool:
-        # 0.1.16 stored only a hash, including the release URL. Reconstruct
-        # its inputs exactly, retaining all recipe and guest-agent checks.
-        from celesto.images.published import PREVIOUS_KERNEL_TAGS, Arch
-
-        arch: Arch = "amd64" if self._host_arch_key() == "x86_64" else "arm64"
-        tag = PREVIOUS_KERNEL_TAGS[arch]
-        prefix = f"https://github.com/CelestoAI/Celesto/releases/download/{tag}"
-        # 0.1.16 also distinguished ELF and Image. Never adopt its flat
-        # disk for a different format or profile that it would rebuild.
-        asset = kernel_url.rsplit("/", 1)[-1]
-        return any(
-            self._check_fingerprint(folder, {**data, "kernel_url": url})
-            for url in (kernel_url, f"{prefix}/{asset}")
-        )
 
     def _check_fingerprint(self, image_dir: Path, data: dict[str, typing.Any]) -> bool:
         """Check if the cached image fingerprint matches the current build inputs."""
@@ -1941,20 +1909,16 @@ done
         return hashlib.sha256(json_str.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _kernel_cache_inputs(image_dir: Path, url: str) -> tuple[Path, dict[str, str]]:
-        """Only custom URLs need to invalidate a fixed-name kernel cache.
-
-        Published kernels have their own digest paths. Their URLs are not
-        inputs to the root filesystem, which a saved VM may still use.
-        """
+    def _kernel_cache_inputs(image_dir: Path, url: str) -> tuple[Path, bool]:
+        """Return the kernel path and whether it has a trusted digest."""
         from celesto.images.published import published_kernel_for_url
 
         pin = published_kernel_for_url(url)
         if pin is not None:
             _, entry, fmt = pin
-            return image_dir / f"vmlinux-{entry.sha256_for(fmt)}.bin", {}
+            return image_dir / f"vmlinux-{entry.sha256_for(fmt)}.bin", True
         # Unpinned caller overrides retain their existing cache contract.
-        return image_dir / "vmlinux.bin", {"kernel_url": url}
+        return image_dir / "vmlinux.bin", False
 
     def _download_kernel(self, url: str, dest: Path) -> None:
         """Download kernel image to *dest*.
@@ -1974,7 +1938,11 @@ done
             if dest.is_file() and _sha256_file(dest) == expected:
                 return
             cached = ensure_base_kernel(
-                entry.arch, fmt, profile=profile, registry={entry.arch: entry}
+                entry.arch,
+                fmt,
+                profile=profile,
+                registry={entry.arch: entry},
+                cache_dir=self.cache_dir,
             )
             dest.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".kernel-", dir=dest.parent) as tmp:

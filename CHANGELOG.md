@@ -11,7 +11,8 @@
 
 ### Fixed
 
-- Reuse cached Alpine, Debian and browser disks when only the published kernel changes. Upgrades from the default 0.1.16 kernel tags can refresh the kernel without Docker. Explicit 0.1.16 kernel URLs retain digest verification. New builds using published kernels get separate disk paths per recipe, architecture, workload profile and kernel format. Custom kernel URLs still use the shared disk path. Changing kernel formats or removing a candidate tag override may require a fresh build.
+- Keep saved VM disks intact when building Alpine, Debian and browser images with a new published kernel. The first local recipe build after upgrading requires Docker and space for a separate disk. Later builds of the same recipe and kernel use that disk. Custom kernel URLs still use a shared disk path.
+- Honor the selected image cache when fetching kernels and retain checksum verification for explicit 0.1.16 kernel URLs.
 
 ## 0.1.16 — 2026-12-15
 

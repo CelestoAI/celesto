@@ -855,10 +855,10 @@ class TestFingerprintWithContent:
     "recipe",
     ["build_alpine_ssh", "build_alpine_ssh_key", "build_debian_ssh_key", "build_browser_rootfs"],
 )
-@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("layout", ["legacy", "new", "same-url"])
 @pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
 def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
-    recipe: str, legacy: bool, machine: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    recipe: str, layout: str, machine: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Legacy recipe builders must not overwrite a saved VM's kernel either."""
     import hashlib
@@ -872,6 +872,7 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
     )
     monkeypatch.setattr(builder, "_host_arch_key", lambda: machine)
     arch: published.Arch = "amd64" if machine == "x86_64" else "arm64"
+    legacy = layout == "legacy"
     old_tag = "kernels-2026.11.24.0" if arch == "amd64" else "kernels-arm64-2026.10.29.0"
     content = b"before"
     fail_build = False
@@ -890,11 +891,7 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
             raise ImageError("rootfs build failed")
         kernel_path.write_bytes(content)
         rootfs_path.write_bytes(b"rootfs")
-        data = kwargs["fingerprint_data"]
-        if legacy:
-            # 0.1.16 hashed the complete published URL with the recipe.
-            data = {**data, "kernel_url": kwargs["kernel_url"]}
-        builder._write_fingerprint(image_dir, data)
+        builder._write_fingerprint(image_dir, kwargs["fingerprint_data"])
 
     monkeypatch.setattr(builder, "_do_build", build)
     paths: list[Path] = []
@@ -903,9 +900,8 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
     for tag, content in [(old_tag, b"before"), ("kernels-next", b"after")]:
         download.write_bytes(content)
         # Exercise a URL change on upgrade and a digest-only refresh thereafter.
-        prefix = (
-            f"https://github.com/CelestoAI/Celesto/releases/download/{tag if legacy else 'fixed'}"
-        )
+        release = "fixed" if layout == "same-url" else tag
+        prefix = f"https://github.com/CelestoAI/Celesto/releases/download/{release}"
         digest = hashlib.sha256(content).hexdigest()
         monkeypatch.setattr(
             published,
@@ -926,8 +922,7 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
             if recipe == "build_alpine_ssh"
             else ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test",)
         )
-        with patch.object(builder, "check_docker", return_value=not paths):
-            kernel, rootfs = getattr(builder, recipe)(*args, name="upgrade-proof")
+        kernel, rootfs = getattr(builder, recipe)(*args, name="upgrade-proof")
         if not paths:
             rootfs.write_bytes(b"saved VM data")
             previous = tmp_path / "upgrade-proof" / "rootfs.ext4"
@@ -936,14 +931,19 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
                 rootfs.replace(previous)
                 (rootfs.parent / ".fingerprint").replace(previous.parent / ".fingerprint")
             else:
-                # A parallel 0.1.16 build writes only to the old location.
-                previous.write_bytes(b"rebuilt by older SDK")
+                previous = rootfs
         paths.append(kernel)
-    assert rootfs.read_bytes() == b"saved VM data"
+    assert previous.read_bytes() == b"saved VM data"
+    assert rootfs != previous
+    assert rootfs.read_bytes() == b"rootfs"
     assert paths[0] != paths[1]
     assert [path.read_bytes() for path in paths] == [b"before", b"after"]
 
-    with patch("tempfile.TemporaryDirectory", side_effect=PermissionError("read-only cache")):
+    rootfs.write_bytes(b"saved VM data")
+    with (
+        patch.object(builder, "check_docker", return_value=False),
+        patch("tempfile.TemporaryDirectory", side_effect=PermissionError("read-only cache")),
+    ):
         assert getattr(builder, recipe)(*args, name="upgrade-proof") == (kernel, rootfs)
 
     # Never share a writable Firecracker disk with a fresh QEMU recipe.
@@ -970,11 +970,12 @@ def test_explicit_previous_kernel_rejects_bad_bytes(tmp_path: Path, asset: str, 
     bad = tmp_path / "unchecked"
     bad.write_bytes(b"wrong kernel")
     with (
-        patch("celesto.images.published.ensure_base_kernel", return_value=bad),
+        patch("celesto.images.published.ensure_base_kernel", return_value=bad) as fetch,
         patch("urllib.request.urlopen", side_effect=AssertionError("unverified download")),
         pytest.raises(ImageError, match="SHA-256 mismatch"),
     ):
         builder._download_kernel(url, dest)
+    assert fetch.call_args.kwargs["cache_dir"] == tmp_path
     assert not dest.exists()
     assert dest.name.startswith("vmlinux-")
 

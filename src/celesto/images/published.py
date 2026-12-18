@@ -281,6 +281,13 @@ _PREVIOUS_CI_KERNELS: dict[Arch, BaseKernel] = {
 }
 
 
+# A candidate override can also point back to the previous published build.
+# Keep its URLs and checksums together for both launchers and image builders.
+if os.environ.get("CELESTO_KERNELS_RELEASE_TAG") == PREVIOUS_KERNEL_TAGS["amd64"]:
+    BASE_KERNELS["amd64"] = _PREVIOUS_BASE_KERNELS["amd64"]
+    CI_KERNELS["amd64"] = _PREVIOUS_CI_KERNELS["amd64"]
+
+
 def published_kernel_for_url(url: str) -> tuple[KernelProfile, BaseKernel, KernelFormat] | None:
     """Resolve the same pin for cache selection and verified downloads."""
     catalogs: tuple[tuple[KernelProfile, dict[Arch, BaseKernel]], ...] = (

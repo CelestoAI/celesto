@@ -94,6 +94,23 @@ class TestNaming:
         # not Celesto package releases.
         assert re.fullmatch(r"images-\d{4}\.\d{2}\.\d{2}\.\d+", IMAGES_RELEASE_TAG)
 
+    def test_previous_tag_override_preserves_amd64_checksums(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import runpy
+
+        monkeypatch.setenv("CELESTO_KERNELS_RELEASE_TAG", "kernels-2026.11.24.0")
+        module = runpy.run_path(str(published_module.__file__))
+        for catalog in ("BASE_KERNELS", "CI_KERNELS"):
+            entry = module[catalog]["amd64"]
+            previous = module["_PREVIOUS_" + catalog]["amd64"]
+            for fmt in ("elf", "image"):
+                assert entry.url_for(fmt) == previous.url_for(fmt)
+                assert entry.sha256_for(fmt) == previous.sha256_for(fmt)
+                _, resolved, _ = module["published_kernel_for_url"](entry.url_for(fmt))
+                assert resolved == previous
+        assert module["BASE_KERNELS"]["arm64"].elf_url == BASE_KERNELS["arm64"].elf_url
+
     def test_release_url_uses_env_override_when_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("CELESTO_IMAGES_RELEASE_TAG", "images-v0.0.16")
 
