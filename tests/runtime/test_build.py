@@ -36,6 +36,7 @@ def _ok_subprocess_run(
 ) -> subprocess.CompletedProcess[str]:
     image_id = "sha256:" + "a" * 64
     if cmd[:2] == ["docker", "build"]:
+        assert "-t" not in cmd
         Path(cmd[cmd.index("--iidfile") + 1]).write_text(image_id + "\n")
     if cmd[:2] == ["docker", "create"]:
         # The shared tag may already point at another same-name build.

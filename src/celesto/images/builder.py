@@ -2149,7 +2149,6 @@ done
         """Execute the Docker build and image conversion."""
         if type(rootfs_size_mb) is not int or rootfs_size_mb <= 0:
             raise ValueError("rootfs_size_mb must be a positive integer")
-        docker_tag = f"celesto-{name}"
         # Bake the guest agent into every image. Centralized here so all five
         # build_* recipes inherit it without each repeating the COPY; /init
         # launches it, and the host reaches it over vsock.
@@ -2185,7 +2184,9 @@ done
             # 1. Build Docker image
             logger.info("  [1/4] Building Docker image...")
             iidfile = tmp_path / ".image-id"
-            build_cmd = ["docker", "build", "--iidfile", str(iidfile), "-t", docker_tag]
+            # A second build can evict a local image by moving its tag.
+            # Leave it untagged and export only this invocation's image ID.
+            build_cmd = ["docker", "build", "--iidfile", str(iidfile)]
             if build_args:
                 for k, v in build_args.items():
                     build_cmd.extend(["--build-arg", f"{k}={v}"])
@@ -2198,7 +2199,6 @@ done
                 stderr=subprocess.PIPE,
             )
 
-            # The tag may have moved to another build of the same name.
             image_id = iidfile.read_text().strip()
             if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
                 raise ImageError("Docker did not return a valid image ID.")
