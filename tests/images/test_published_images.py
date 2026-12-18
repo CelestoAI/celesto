@@ -105,6 +105,10 @@ class TestNaming:
         )
         monkeypatch.setenv("CELESTO_KERNELS_RELEASE_TAG", "kernels-candidate")
         assert "/kernels-candidate/" in published_module._release_kernel_url("amd64", "elf")
+        assert (
+            f"/{published_module.ARM_KERNELS_RELEASE_TAG}/"
+            in published_module._release_kernel_url("arm64", "image")
+        )
         assert "/images-v0.0.16/" in published_module._release_asset_url(
             "linux-desktop", "amd64", "rootfs.ext4.zst"
         )
@@ -1055,7 +1059,7 @@ class TestBundledManifest:
             kernel_tag = (
                 published_module.KERNELS_RELEASE_TAG
                 if entry.arch == "amd64"
-                else "kernels-arm64-2026.10.29.0"
+                else "kernels-2026.12.18.0"
             )
             assert f"/{kernel_tag}/" in entry.kernel_url, (
                 f"{key} kernel_url doesn't reference /{kernel_tag}/"

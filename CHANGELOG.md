@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.17 — 2026-12-18
+
+### Changed
+
+- Update new AMD64 and ARM64 sandboxes and AMD64 GitHub CI guests to Linux 7.3.9. Existing saved VMs keep their original kernels.
+- Update the dashboard build to Vite 8.3.7.
+
 ## 0.1.16 — 2026-12-15
 
 ### Added

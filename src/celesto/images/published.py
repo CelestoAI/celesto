@@ -177,9 +177,9 @@ def _release_asset_url(preset: Preset, arch: Arch, suffix: str, os: Os = "ubuntu
 
 
 # Kernels have an independent release cadence from preset root filesystems.
-KERNELS_RELEASE_TAG = "kernels-2026.11.24.0"
-# ARM sandbox kernels have an independently qualified Linux 7.3 release.
-ARM_KERNELS_RELEASE_TAG = "kernels-arm64-2026.10.29.0"
+KERNELS_RELEASE_TAG = "kernels-2026.12.18.0"
+# Keep the ARM pin independent so AMD64 candidate overrides do not affect it.
+ARM_KERNELS_RELEASE_TAG = "kernels-2026.12.18.0"
 KernelProfile = Literal["sandbox", "github-ci"]
 
 
@@ -215,16 +215,16 @@ BASE_KERNELS: dict[Arch, BaseKernel] = {
     "amd64": BaseKernel(
         arch="amd64",
         elf_url=_release_kernel_url("amd64", "elf"),
-        elf_sha256="7b76732488158bfc5f21f17ee27ad48847efae5fca98aa137445110e7b2a6796",
+        elf_sha256="9959835bb7e15f7c7c7bb966760a065652bd335a41e44056d9c2070673a0a605",
         image_url=_release_kernel_url("amd64", "image"),
-        image_sha256="91ecb2b1403bdbf2cbf56598e7d78b762851ee3932e3cfe5e77bd12d93eed52b",
+        image_sha256="289ff78bc3e69a206f91e313eb0810b7e4f46ea72af60c60133899f9522d91b0",
     ),
     "arm64": BaseKernel(
         arch="arm64",
         elf_url=_release_kernel_url("arm64", "elf"),
-        elf_sha256="ca73ff604c483f0206b469c37bf7d9622bde9625f4c5ab9a917045c21c61bdea",
+        elf_sha256="ab78d1231bcea493fde0af810a7cde166098c054931ca7f0637a49ae47190c52",
         image_url=_release_kernel_url("arm64", "image"),
-        image_sha256="c6c9005b4c340c8c2b46922c33f56f064a580a650a31a7305ab9bbdcb117aa28",
+        image_sha256="9295b118bfec11d6bf314a3f11dff83715f49865f2699673d48ce6a26b661cae",
     ),
 }
 
@@ -233,9 +233,9 @@ CI_KERNELS: dict[Arch, BaseKernel] = {
     "amd64": BaseKernel(
         arch="amd64",
         elf_url=_release_kernel_url("amd64", "elf", profile="github-ci"),
-        elf_sha256="5abc587425457105f0d59e04acb3ba32ef8434e5b0c6c61696ec85e9e4c37fe7",
+        elf_sha256="a96f3b5cfeebe5855632640beedd83ba61d95ef850a345a3ebd75095b4ad5264",
         image_url=_release_kernel_url("amd64", "image", profile="github-ci"),
-        image_sha256="bc43c5da326f1ef4cdea5182d3cdcdd7bef3cb71fba2eb617a20c66487bb70e7",
+        image_sha256="b497de26d15e98879ac8db8709e26cd5d7ea26b117b2f38c0031c80f3ea90136",
     ),
 }
 
