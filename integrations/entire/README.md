@@ -15,6 +15,8 @@ The script has five minutes. A missing script or nonzero exit fails the check. T
 
 ## Register and run
 
+Use a Celesto key with `computers:read`, `computers:exec` and `computers:admin` for inspection, execution and deletion. If deletion fails, the runner attempts to stop the computer and fails the check. Inspect the Celesto dashboard and delete any remaining computer before retrying.
+
 1. In the owning Entire project, open **Settings → Plugins → Create plugin**. Choose **Celesto CI**, a permanent slug such as `celesto-ci`, and a logo. Keep the plugin private. Add the public half of an Ed25519 signing key and grant only `contents:read` and `checks:write`. [Entire registration guide](https://docs.entire.com/guides/api/plugins/register)
 
 1. Choose a dedicated HTTPS origin. Register its `/callback` as the post-install URL and `/webhook` as the webhook URL. Subscribe to ref events. Forward those paths, `/source` and `/install` to port 8080. Preserve Authorization headers and disable request header, body and query string logging. The sandbox must be able to reach this origin.

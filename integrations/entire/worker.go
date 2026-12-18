@@ -121,7 +121,7 @@ func report(inst *plugin.Installation, j job) error {
 }
 
 func (s *service) build(inst *plugin.Installation, j job) (plugin.Conclusion, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	dir, err := os.MkdirTemp("", "celesto-ci-")
 	if err != nil {
@@ -143,21 +143,23 @@ func (s *service) build(inst *plugin.Installation, j job) (plugin.Conclusion, st
 	token := plugin.NewState()
 	s.sources.Store(token, archive)
 	defer s.sources.Delete(token)
-	cmd := exec.CommandContext(ctx, "python3", "runner.py")
+	// The SDK bounds startup, both commands and deletion independently.
+	// Killing Python at the checkout deadline would bypass sandbox cleanup.
+	cmd := exec.Command("python3", "runner.py")
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"),
 		"CELESTO_API_KEY=" + os.Getenv("CELESTO_API_KEY"),
 		"PLUGIN_ORIGIN=" + s.origin, "SOURCE_TOKEN=" + token,
 	}
 	err = cmd.Run()
-	if ctx.Err() != nil {
-		return plugin.TimedOut, "Build exceeded ten minutes."
-	}
 	if err == nil {
 		return plugin.Success, ".celesto/ci.sh passed."
 	}
 	if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 2 {
 		return plugin.Failure, ".celesto/ci.sh failed. Run bash .celesto/ci.sh to reproduce."
+	}
+	if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 3 {
+		return plugin.Failure, "Cleanup failed. Check the Celesto dashboard for a remaining computer and verify computers:admin access."
 	}
 	return plugin.Failure, "Could not prepare or run the Celesto Cloud sandbox."
 }
