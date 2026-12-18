@@ -1902,13 +1902,12 @@ done
         arch = "amd64" if self._host_arch_key() == "x86_64" else "arm64"
         tag = "kernels-2026.11.24.0" if arch == "amd64" else "kernels-arm64-2026.10.29.0"
         prefix = f"https://github.com/CelestoAI/Celesto/releases/download/{tag}"
-        names = (
-            ["vmlinux-amd64", "vmlinux-github-ci-amd64"] if arch == "amd64" else ["vmlinux-arm64"]
-        )
-        legacy_urls = [f"{prefix}/{name}.{fmt}" for name in names for fmt in ("elf", "image")]
+        # 0.1.16 also distinguished ELF and Image. Never adopt its flat
+        # disk for a different format or profile that it would rebuild.
+        asset = kernel_url.rsplit("/", 1)[-1]
         return any(
             self._check_fingerprint(folder, {**data, "kernel_url": url})
-            for url in (kernel_url, *legacy_urls)
+            for url in (kernel_url, f"{prefix}/{asset}")
         )
 
     def _check_fingerprint(self, image_dir: Path, data: dict[str, typing.Any]) -> bool:
@@ -2185,7 +2184,8 @@ done
 
             # 1. Build Docker image
             logger.info("  [1/4] Building Docker image...")
-            build_cmd = ["docker", "build", "-t", docker_tag]
+            iidfile = tmp_path / ".image-id"
+            build_cmd = ["docker", "build", "--iidfile", str(iidfile), "-t", docker_tag]
             if build_args:
                 for k, v in build_args.items():
                     build_cmd.extend(["--build-arg", f"{k}={v}"])
@@ -2198,10 +2198,12 @@ done
                 stderr=subprocess.PIPE,
             )
 
-            # 2. Export rootfs from container
-            logger.info("  [2/4] Exporting rootfs...")
+            # The tag may have moved to another build of the same name.
+            image_id = iidfile.read_text().strip()
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+                raise ImageError("Docker did not return a valid image ID.")
             container_id = subprocess.run(
-                ["docker", "create", docker_tag],
+                ["docker", "create", image_id],
                 check=True,
                 capture_output=True,
                 text=True,

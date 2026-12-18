@@ -34,7 +34,12 @@ from celesto.runtime.boot_profiles import KernelBootProfile
 def _ok_subprocess_run(
     cmd: list[str], *args: object, **kwargs: object
 ) -> subprocess.CompletedProcess[str]:
+    image_id = "sha256:" + "a" * 64
+    if cmd[:2] == ["docker", "build"]:
+        Path(cmd[cmd.index("--iidfile") + 1]).write_text(image_id + "\n")
     if cmd[:2] == ["docker", "create"]:
+        # The shared tag may already point at another same-name build.
+        assert cmd[2] == image_id
         return subprocess.CompletedProcess(cmd, 0, stdout="container-id\n", stderr="")
     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -631,8 +636,8 @@ class TestBrowserImageBuilder:
         def _subprocess_side_effect(
             cmd: list[str], *args: object, **kwargs: object
         ) -> subprocess.CompletedProcess[str]:
-            if cmd[:2] == ["docker", "create"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout="container-id\n", stderr="")
+            if cmd[:2] in (["docker", "build"], ["docker", "create"]):
+                return _ok_subprocess_run(cmd, *args, **kwargs)
 
             if cmd[:2] == ["docker", "export"]:
                 tar_index = cmd.index("-o") + 1
@@ -703,8 +708,8 @@ class TestBrowserImageBuilder:
         def _subprocess_side_effect(
             cmd: list[str], *args: object, **kwargs: object
         ) -> subprocess.CompletedProcess[str]:
-            if cmd[:2] == ["docker", "create"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout="container-id\n", stderr="")
+            if cmd[:2] in (["docker", "build"], ["docker", "create"]):
+                return _ok_subprocess_run(cmd, *args, **kwargs)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         def _run_command_side_effect(
@@ -865,7 +870,7 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
         builder_mod, "_guest_agent_binary", lambda *args: _fake_guest_agent_binary(tmp_path)
     )
     monkeypatch.setattr(builder, "_host_arch_key", lambda: machine)
-    arch = "amd64" if machine == "x86_64" else "arm64"
+    arch: published.Arch = "amd64" if machine == "x86_64" else "arm64"
     old_tag = "kernels-2026.11.24.0" if arch == "amd64" else "kernels-arm64-2026.10.29.0"
     content = b"before"
     fail_build = False
@@ -940,6 +945,14 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
     with patch("tempfile.TemporaryDirectory", side_effect=PermissionError("read-only cache")):
         assert getattr(builder, recipe)(*args, name="upgrade-proof") == (kernel, rootfs)
 
+    if legacy:
+        # An older SDK treats a format switch as a cache miss. It can
+        # replace the flat disk, so a new QEMU image needs its own path.
+        image_url = published.BASE_KERNELS[arch].image_url
+        _, other_disk = getattr(builder, recipe)(*args, name="upgrade-proof", kernel_url=image_url)
+        assert other_disk != rootfs
+        assert rootfs.read_bytes() == b"saved VM data"
+
     fail_build = True
     with pytest.raises(ImageError, match="rootfs build failed"):
         getattr(builder, recipe)(*args, name="upgrade-proof", rootfs_size_mb=2049)
@@ -959,13 +972,8 @@ class TestDoBuildReplacesRootfsOnlyAfterSuccess:
 
     @staticmethod
     def _build(builder: ImageBuilder, image_dir: Path, *, preserve: bool = False) -> None:
-        def fake_run(
-            cmd: list[str], *args: object, **kwargs: object
-        ) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="container-id\n", stderr="")
-
         with (
-            patch("celesto.images.builder.subprocess.run", side_effect=fake_run),
+            patch("celesto.images.builder.subprocess.run", side_effect=_ok_subprocess_run),
             patch.object(ImageBuilder, "_loopfs_helper_path", return_value=None),
             patch(
                 "celesto.images.builder._guest_agent_binary",

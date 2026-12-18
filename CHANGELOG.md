@@ -11,7 +11,7 @@
 
 ### Fixed
 
-- Reuse cached Alpine, Debian and browser disks when only the published kernel changes. Upgrades from the default 0.1.16 kernel tags can refresh the kernel without Docker. New builds use separate disk paths so older SDKs cannot overwrite them. Removing a candidate tag override may require a fresh build.
+- Reuse cached Alpine, Debian and browser disks when only the published kernel changes. Upgrades from the default 0.1.16 kernel tags can refresh the kernel without Docker. New builds using published kernels get separate disk paths. Custom kernel URLs still use the shared disk path. Changing kernel formats or removing a candidate tag override may require a fresh build.
 
 ## 0.1.16 — 2026-12-15
 
