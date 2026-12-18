@@ -9,6 +9,10 @@
 - Update new AMD64 and ARM64 sandboxes and AMD64 GitHub CI guests to Linux 7.3.9. Existing saved VMs keep their original kernels.
 - Update the dashboard build to Vite 8.3.7.
 
+### Fixed
+
+- Reuse cached Alpine, Debian and browser disks when only the published kernel changes. Upgrades from 0.1.16 can refresh the kernel without Docker or replacing the disk used by a saved VM.
+
 ## 0.1.16 — 2026-12-15
 
 ### Added

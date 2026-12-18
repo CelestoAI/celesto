@@ -561,12 +561,13 @@ class TestBrowserImageBuilder:
 
         mock_do_build.side_effect = _fake_do_build
 
-        builder.build_browser_rootfs("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test")
-        builder.build_browser_rootfs("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test")
-        builder.build_browser_rootfs(
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test",
-            kernel_profile=KernelBootProfile.QEMU_DESKTOP_INITRAMFS,
-        )
+        with patch.object(builder, "_download_kernel"):
+            builder.build_browser_rootfs("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test")
+            builder.build_browser_rootfs("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test")
+            builder.build_browser_rootfs(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test",
+                kernel_profile=KernelBootProfile.QEMU_DESKTOP_INITRAMFS,
+            )
 
         assert mock_do_build.call_count == 2
 
@@ -848,8 +849,10 @@ class TestFingerprintWithContent:
     "recipe",
     ["build_alpine_ssh", "build_alpine_ssh_key", "build_debian_ssh_key", "build_browser_rootfs"],
 )
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
 def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
-    recipe: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    recipe: str, legacy: bool, machine: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Legacy recipe builders must not overwrite a saved VM's kernel either."""
     import hashlib
@@ -861,6 +864,9 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
     monkeypatch.setattr(
         builder_mod, "_guest_agent_binary", lambda *args: _fake_guest_agent_binary(tmp_path)
     )
+    monkeypatch.setattr(builder, "_host_arch_key", lambda: machine)
+    arch = "amd64" if machine == "x86_64" else "arm64"
+    old_tag = "kernels-2026.11.24.0" if arch == "amd64" else "kernels-arm64-2026.10.29.0"
     content = b"before"
     fail_build = False
 
@@ -878,11 +884,22 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
             raise ImageError("rootfs build failed")
         kernel_path.write_bytes(content)
         rootfs_path.write_bytes(b"rootfs")
-        builder._write_fingerprint(image_dir, kwargs["fingerprint_data"])
+        data = kwargs["fingerprint_data"]
+        if legacy:
+            # 0.1.16 hashed the complete published URL with the recipe.
+            data = {**data, "kernel_url": kwargs["kernel_url"]}
+        builder._write_fingerprint(image_dir, data)
 
     monkeypatch.setattr(builder, "_do_build", build)
-    paths = []
-    for content in (b"before", b"after"):
+    paths: list[Path] = []
+    download = tmp_path / "download"
+    monkeypatch.setattr(published, "ensure_base_kernel", lambda *a, **kw: download)
+    for tag, content in [(old_tag, b"before"), ("kernels-next", b"after")]:
+        download.write_bytes(content)
+        # Exercise a URL change on upgrade and a digest-only refresh thereafter.
+        prefix = (
+            f"https://github.com/CelestoAI/Celesto/releases/download/{tag if legacy else 'fixed'}"
+        )
         digest = hashlib.sha256(content).hexdigest()
         monkeypatch.setattr(
             published,
@@ -890,8 +907,8 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
             {
                 arch: published.BaseKernel(
                     arch=arch,
-                    elf_url="https://example.invalid/kernel.elf",
-                    image_url="https://example.invalid/kernel.image",
+                    elf_url=f"{prefix}/vmlinux-{arch}.elf",
+                    image_url=f"{prefix}/vmlinux-{arch}.image",
                     elf_sha256=digest,
                     image_sha256=digest,
                 )
@@ -903,7 +920,12 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
             if recipe == "build_alpine_ssh"
             else ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test",)
         )
-        paths.append(getattr(builder, recipe)(*args, name="upgrade-proof")[0])
+        with patch.object(builder, "check_docker", return_value=not paths):
+            kernel, rootfs = getattr(builder, recipe)(*args, name="upgrade-proof")
+        if not paths:
+            rootfs.write_bytes(b"saved VM data")
+        paths.append(kernel)
+    assert rootfs.read_bytes() == b"saved VM data"
     assert paths[0] != paths[1]
     assert [path.read_bytes() for path in paths] == [b"before", b"after"]
 
@@ -911,7 +933,7 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
     with pytest.raises(ImageError, match="rootfs build failed"):
         getattr(builder, recipe)(*args, name="upgrade-proof", rootfs_size_mb=2049)
     assert [path.read_bytes() for path in paths] == [b"before", b"after"]
-    assert (paths[0].parent / "rootfs.ext4").read_bytes() == b"rootfs"
+    assert (paths[0].parent / "rootfs.ext4").read_bytes() == b"saved VM data"
 
 
 class TestDoBuildReplacesRootfsOnlyAfterSuccess:

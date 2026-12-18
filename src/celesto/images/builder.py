@@ -546,7 +546,7 @@ class ImageBuilder:
         rootfs_path = image_dir / "rootfs.ext4"
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
-        kernel_path = self._kernel_cache_path(image_dir, resolved_kernel_url)
+        kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
 
         # The /init script runs as PID 1 inside the VM and brings up SSH.
         init_script = self._default_init_script()
@@ -586,21 +586,16 @@ RUN chmod +x /init
         fingerprint_data = self._fingerprint_with_content(
             {
                 "rootfs_size_mb": rootfs_size_mb,
-                "kernel_url": resolved_kernel_url,
+                **kernel_inputs,
                 "kernel_profile": kernel_profile.value,
                 "ssh_password": ssh_password,
             },
             dockerfile_content,
             init_script,
         )
-        if (
-            kernel_path.exists()
-            and rootfs_path.exists()
-            and self._check_fingerprint(image_dir, fingerprint_data)
-        ):
-            logger.info("Image '%s' already exists and fingerprint matches at %s", name, image_dir)
-            return (kernel_path, rootfs_path)
 
+        if self._reuse_rootfs(rootfs_path, fingerprint_data, resolved_kernel_url, kernel_path):
+            return (kernel_path, rootfs_path)
         if not self.check_docker():
             raise self.docker_requirement_error()
 
@@ -653,7 +648,7 @@ RUN chmod +x /init
         rootfs_path = image_dir / "rootfs.ext4"
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
-        kernel_path = self._kernel_cache_path(image_dir, resolved_kernel_url)
+        kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
 
         init_script = self._default_init_script()
 
@@ -693,25 +688,16 @@ RUN chmod +x /init
         fingerprint_data = self._fingerprint_with_content(
             {
                 "rootfs_size_mb": rootfs_size_mb,
-                "kernel_url": resolved_kernel_url,
+                **kernel_inputs,
                 "kernel_profile": kernel_profile.value,
             },
             dockerfile_content,
             init_script,
         )
 
-        if kernel_path.exists() and rootfs_path.exists():
-            if self._check_fingerprint(image_dir, fingerprint_data):
-                logger.info(
-                    "Image '%s' already exists and fingerprint matches at %s", name, image_dir
-                )
-                return (kernel_path, rootfs_path)
-
-            if not self.check_docker():
-                raise self.docker_requirement_error()
-
-            logger.info("Inputs changed for image '%s'. Rebuilding...", name)
-        elif not self.check_docker():
+        if self._reuse_rootfs(rootfs_path, fingerprint_data, resolved_kernel_url, kernel_path):
+            return (kernel_path, rootfs_path)
+        if not self.check_docker():
             raise self.docker_requirement_error()
 
         logger.info("Building Alpine key-only SSH image '%s'...", name)
@@ -764,7 +750,7 @@ RUN chmod +x /init
         rootfs_path = image_dir / "rootfs.ext4"
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
-        kernel_path = self._kernel_cache_path(image_dir, resolved_kernel_url)
+        kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
 
         init_script = self._default_init_script()
 
@@ -800,7 +786,7 @@ RUN chmod +x /init
         fingerprint_data = self._fingerprint_with_content(
             {
                 "rootfs_size_mb": rootfs_size_mb,
-                "kernel_url": resolved_kernel_url,
+                **kernel_inputs,
                 "kernel_profile": kernel_profile.value,
                 "base_image": base_image,
             },
@@ -808,18 +794,9 @@ RUN chmod +x /init
             init_script,
         )
 
-        if kernel_path.exists() and rootfs_path.exists():
-            if self._check_fingerprint(image_dir, fingerprint_data):
-                logger.info(
-                    "Image '%s' already exists and fingerprint matches at %s", name, image_dir
-                )
-                return (kernel_path, rootfs_path)
-
-            if not self.check_docker():
-                raise self.docker_requirement_error()
-
-            logger.info("Inputs changed for image '%s'. Rebuilding...", name)
-        elif not self.check_docker():
+        if self._reuse_rootfs(rootfs_path, fingerprint_data, resolved_kernel_url, kernel_path):
+            return (kernel_path, rootfs_path)
+        if not self.check_docker():
             raise self.docker_requirement_error()
 
         logger.info("Building Debian key-only SSH image '%s'...", name)
@@ -864,16 +841,13 @@ RUN chmod +x /init
         - ffmpeg for optional session recording
         - Guest helper scripts for starting/stopping browser sessions
         """
-        if not self.check_docker():
-            raise self.docker_requirement_error()
-
         key_value = self._resolve_public_key(ssh_public_key)
 
         image_dir = self.cache_dir / name
         rootfs_path = image_dir / "rootfs.ext4"
 
         resolved_kernel_url = self._resolve_kernel_url(kernel_profile, kernel_url)
-        kernel_path = self._kernel_cache_path(image_dir, resolved_kernel_url)
+        kernel_path, kernel_inputs = self._kernel_cache_inputs(image_dir, resolved_kernel_url)
 
         init_script = self._default_init_script()
 
@@ -1404,7 +1378,7 @@ RUN chmod +x /init
         fingerprint_data = self._fingerprint_with_content(
             {
                 "rootfs_size_mb": rootfs_size_mb,
-                "kernel_url": resolved_kernel_url,
+                **kernel_inputs,
                 "kernel_profile": kernel_profile.value,
                 "base_image": base_image,
                 "image_type": "computer-linux-desktop-v1" if desktop else "browser-chromium-v5",
@@ -1418,14 +1392,10 @@ RUN chmod +x /init
             init_script,
         )
 
-        if kernel_path.exists() and rootfs_path.exists():
-            if self._check_fingerprint(image_dir, fingerprint_data):
-                logger.info(
-                    "Image '%s' already exists and fingerprint matches at %s", name, image_dir
-                )
-                return (kernel_path, rootfs_path)
-
-            logger.info("Inputs changed for browser image '%s'. Rebuilding...", name)
+        if self._reuse_rootfs(rootfs_path, fingerprint_data, resolved_kernel_url, kernel_path):
+            return (kernel_path, rootfs_path)
+        if not self.check_docker():
+            raise self.docker_requirement_error()
 
         logger.info("Building browser image '%s'...", name)
         image_dir.mkdir(parents=True, exist_ok=True)
@@ -1882,6 +1852,42 @@ done
             "_guest_agent_source_sha256": _guest_agent_source_digest(),
         }
 
+    def _reuse_rootfs(
+        self,
+        rootfs_path: Path,
+        data: dict[str, typing.Any],
+        kernel_url: str,
+        kernel_path: Path,
+    ) -> bool:
+        """Refresh a published kernel without replacing a saved VM's backing disk."""
+        if not rootfs_path.is_file():
+            return False
+        folder = rootfs_path.parent
+        if "kernel_url" in data:
+            # Unpinned overrides share vmlinux.bin and must still match the URL.
+            return kernel_path.is_file() and self._check_fingerprint(folder, data)
+
+        if not self._check_fingerprint(folder, data):
+            # 0.1.16 stored only a hash, including the release URL. Reconstruct
+            # its inputs exactly, retaining all recipe and guest-agent checks.
+            arch = "amd64" if self._host_arch_key() == "x86_64" else "arm64"
+            tag = "kernels-2026.11.24.0" if arch == "amd64" else "kernels-arm64-2026.10.29.0"
+            prefix = f"https://github.com/CelestoAI/Celesto/releases/download/{tag}"
+            names = (
+                ["vmlinux-amd64", "vmlinux-github-ci-amd64"]
+                if arch == "amd64"
+                else ["vmlinux-arm64"]
+            )
+            legacy_urls = [f"{prefix}/{name}.{fmt}" for name in names for fmt in ("elf", "image")]
+            if not any(
+                self._check_fingerprint(folder, {**data, "kernel_url": url})
+                for url in (kernel_url, *legacy_urls)
+            ):
+                return False
+
+        self._download_kernel(kernel_url, kernel_path)
+        return True
+
     def _check_fingerprint(self, image_dir: Path, data: dict[str, typing.Any]) -> bool:
         """Check if the cached image fingerprint matches the current build inputs."""
         fingerprint_file = image_dir / ".fingerprint"
@@ -1909,17 +1915,21 @@ done
         return hashlib.sha256(json_str.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _kernel_cache_path(image_dir: Path, url: str) -> Path:
-        """Keep published kernel bytes stable for previously created VMs."""
+    def _kernel_cache_inputs(image_dir: Path, url: str) -> tuple[Path, dict[str, str]]:
+        """Only custom URLs need to invalidate a fixed-name kernel cache.
+
+        Published kernels have their own digest paths. Their URLs are not
+        inputs to the root filesystem, which a saved VM may still use.
+        """
         from celesto.images.published import BASE_KERNELS, CI_KERNELS
 
         for catalog in (BASE_KERNELS, CI_KERNELS):
             for entry in catalog.values():
                 for fmt in ("elf", "image"):
                     if url == entry.url_for(fmt):
-                        return image_dir / f"vmlinux-{entry.sha256_for(fmt)}.bin"
+                        return image_dir / f"vmlinux-{entry.sha256_for(fmt)}.bin", {}
         # Unpinned caller overrides retain their existing cache contract.
-        return image_dir / "vmlinux.bin"
+        return image_dir / "vmlinux.bin", {"kernel_url": url}
 
     def _download_kernel(self, url: str, dest: Path) -> None:
         """Download kernel image to *dest*.
