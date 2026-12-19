@@ -10,6 +10,10 @@ python -m celesto_core
 
 The command prints a capability report. Rebuild the local extension after changing its Rust source before judging a behavior.
 
+The [native process validation notes](native-process-validation.md) describe
+the disabled process foundation and launch recovery, its merge requirements,
+and the separate QEMU migration and qualification required before activation.
+
 ## Where to work
 
 The package, its public Python modules, migration notes, and release versioning live in [`celesto-core/README.md`](../../celesto-core/README.md). The top-level package declares it as a workspace dependency in [`pyproject.toml`](../../pyproject.toml), while Celesto's integration coverage is in [`tests/api/test_celesto_core.py`](../../tests/api/test_celesto_core.py).
