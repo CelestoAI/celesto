@@ -84,25 +84,43 @@ Run it:
 node quickstart.mjs
 ```
 
-## Check prepaid credit
+## Can your balance cover the next CI run?
 
-Use the workspace's default API key in a trusted environment for balance and
-auto top-up reads. The key has permissions beyond billing. Rates are public.
+Show your team the remaining credit, runner prices and auto top-up status in
+your release dashboard. Before starting a large batch, they can decide whether
+to run everything now, split the batch or add credit to avoid interruptions.
+
+For example, **105 Large jobs running for 30 minutes each cost $4.20** at
+$0.08 per runner-hour. With $5 in prepaid credit, that leaves $0.80 for retries
+and other work. Allow for the remaining time on active jobs. The balance
+includes recorded usage and reserves no credit.
+
+Run this check on a trusted server. Rates are public. The balance and auto
+top-up checks use your workspace's default API key, which has permissions
+beyond billing. Keep it out of browser code and pull request jobs.
 
 ```js
 import { Billing } from "@celestoai/sdk";
 
+const rates = await Billing.rates();
+const large = rates.find((rate) => rate.id === "large");
+if (large) console.log(`Large runner: $${large.hourlyRateUsd}/hour`);
+
 const balance = await Billing.balance();
 if (balance.available && balance.prepaidCreditRemainingUsd !== null) {
-  console.log(balance.prepaidCreditRemainingUsd);
+  console.log(`Prepaid credit: $${balance.prepaidCreditRemainingUsd}`);
+} else {
+  console.log("Prepaid balance unavailable. Check Billing before starting.");
 }
-console.log(await Billing.rates());
-console.log((await Billing.autoTopup()).enabled);
+
+const topup = await Billing.autoTopup();
+console.log("Auto top-up enabled:", topup.enabled);
+if (topup.pausedReason) console.log("Paused:", topup.pausedReason);
+console.log("Monthly limit reached:", topup.monthlyLimitReached);
 ```
 
-USD amounts are decimal strings. The balance reflects recorded usage on active
-jobs. Allow for remaining runtime and retries since a check reserves no credit.
-The UTC monthly limit covers automatic purchases only.
+The SDK returns USD amounts as decimal strings. The monthly limit covers
+automatic purchases only. Manual purchases can take total spending above it.
 
 ## Computers
 
