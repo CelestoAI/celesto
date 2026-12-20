@@ -172,8 +172,8 @@ your balance, runner prices and automatic top-ups from the terminal before you
 start a batch. Use the numbers to decide whether to run everything now, split
 the batch or add credit first.
 
-For example, **105 Large jobs running for 30 minutes each cost $4.20** at
-$0.08 per runner-hour. With $5 in prepaid credit, that leaves $0.80 for retries
+For example, **40 Large jobs running for 30 minutes each cost $1.60** at
+$0.08 per runner-hour. With $2 in prepaid credit, that leaves $0.40 for retries
 and other work. A balance check includes recorded usage, but it reserves no
 credit. Allow for the time left on jobs already running.
 
@@ -198,7 +198,7 @@ or use Python to calculate the cost at the current rate.
 ```python
 from celesto import Billing
 
-jobs = 105
+jobs = 40
 minutes_per_job = 30
 rates = {rate.id: rate.hourly_rate_usd for rate in Billing.rates()}
 estimate = rates["large"] * jobs * minutes_per_job / 60

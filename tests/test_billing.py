@@ -38,17 +38,17 @@ def test_prepaid_credit_is_exact_and_separate_from_rewards(
     data = {
         "available": True,
         "state": "paid",
-        "prepaid_credit_remaining_usd": "4.999999999999999999",
-        "promotional_credit_remaining_usd": "50",
+        "prepaid_credit_remaining_usd": "12.345678901234567891",
+        "promotional_credit_remaining_usd": "25",
     }
     cloud["/v1/billing/usage-overview"] = httpx.Response(200, json=data)
     balance = Billing.balance(base_url="https://api.example.test", organization_id="workspace")
-    assert balance.prepaid_credit_remaining_usd == Decimal("4.999999999999999999")
+    assert balance.prepaid_credit_remaining_usd == Decimal("12.345678901234567891")
     cloud["/v1/billing/usage-overview"] = httpx.Response(200, json=data)
     assert main(["billing", "balance", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["command"] == "billing.balance"
-    assert result["data"]["prepaid_credit_remaining_usd"] == "4.999999999999999999"
+    assert result["data"]["prepaid_credit_remaining_usd"] == "12.345678901234567891"
 
 
 @pytest.mark.parametrize(("amount", "display"), [(None, "unavailable"), ("0", "$0")])
@@ -82,10 +82,10 @@ def test_auto_topup_limits_exclude_manual_purchases_and_omit_card(
 ) -> None:
     data = {
         "enabled": True,
-        "threshold_usd": "5.00",
-        "amount_usd": "50.00",
-        "monthly_limit_usd": "1000.00",
-        "month_charged_usd": "1000.00",
+        "threshold_usd": "10.00",
+        "amount_usd": "25.00",
+        "monthly_limit_usd": "250.00",
+        "month_charged_usd": "250.00",
         "monthly_limit_reached": True,
         "paused_reason": None,
     }

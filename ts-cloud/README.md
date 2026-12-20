@@ -90,8 +90,8 @@ Show your team the remaining credit, runner prices and auto top-up status in
 your release dashboard. Before starting a large batch, they can decide whether
 to run everything now, split the batch or add credit to avoid interruptions.
 
-For example, **105 Large jobs running for 30 minutes each cost $4.20** at
-$0.08 per runner-hour. With $5 in prepaid credit, that leaves $0.80 for retries
+For example, **40 Large jobs running for 30 minutes each cost $1.60** at
+$0.08 per runner-hour. With $2 in prepaid credit, that leaves $0.40 for retries
 and other work. Allow for the remaining time on active jobs. The balance
 includes recorded usage and reserves no credit.
 

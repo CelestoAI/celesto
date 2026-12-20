@@ -10,20 +10,20 @@ it("reads exact prepaid credit and automatic purchases for the selected workspac
     assert.equal(headers.get("X-Current-Organization"), "workspace");
     if (input === "https://api.celesto.ai/v1/billing/usage-overview") {
       return Response.json({
-        available: true, state: "paid", prepaid_credit_remaining_usd: "4.999999999999999999",
+        available: true, state: "paid", prepaid_credit_remaining_usd: "12.345678901234567891",
       });
     }
     assert.equal(input, "https://api.celesto.ai/v1/billing/usage-auto-topup");
     return Response.json({
-      enabled: true, threshold_usd: "5", amount_usd: "50", monthly_limit_usd: "1000",
-      month_charged_usd: "1000", monthly_limit_reached: true, payment_method_label: "private",
+      enabled: true, threshold_usd: "10", amount_usd: "25", monthly_limit_usd: "250",
+      month_charged_usd: "250", monthly_limit_reached: true, payment_method_label: "private",
     });
   };
   const config = { apiKey: "test-key", organizationId: "workspace", fetch };
-  assert.equal((await Billing.balance(config)).prepaidCreditRemainingUsd, "4.999999999999999999");
+  assert.equal((await Billing.balance(config)).prepaidCreditRemainingUsd, "12.345678901234567891");
   assert.deepEqual(await Billing.autoTopup(config), {
-    enabled: true, thresholdUsd: "5", amountUsd: "50", monthlyLimitUsd: "1000",
-    monthChargedUsd: "1000", monthlyLimitReached: true, pausedReason: null,
+    enabled: true, thresholdUsd: "10", amountUsd: "25", monthlyLimitUsd: "250",
+    monthChargedUsd: "250", monthlyLimitReached: true, pausedReason: null,
   });
 });
 
