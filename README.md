@@ -165,6 +165,25 @@ celesto computer delete agent-job --json
 
 Use unique names for concurrent jobs. Prefer `exec` for automation; reserve `shell`, `ssh`, and `desktop` for interactive work. Commands return a nonzero exit code on failure, and JSON errors include a recovery command when Celesto can provide one.
 
+## Check prepaid Cloud credit
+
+Use the workspace's default API key with `celesto auth login` or `CELESTO_API_KEY`
+in a trusted environment. The key has permissions beyond billing.
+
+```python
+from celesto import Billing
+
+balance = Billing.balance()
+if balance.available and balance.prepaid_credit_remaining_usd is not None:
+    print(balance.prepaid_credit_remaining_usd)  # Decimal USD after recorded usage
+print({rate.id: rate.hourly_rate_usd for rate in Billing.rates()})
+print(Billing.auto_topup().enabled)
+```
+
+These reads reserve no future runtime. Monthly auto top-up limits cover
+automatic purchases only. See [CLI billing checks](docs/reference/cli.md#check-cloud-billing)
+for JSON output and budgeting for concurrent jobs.
+
 ## Run Pi in Celesto Cloud
 
 Run Pi's coding tools in a Celesto computer while keeping its interface and model authentication local:

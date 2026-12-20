@@ -84,6 +84,26 @@ Run it:
 node quickstart.mjs
 ```
 
+## Check prepaid credit
+
+Use the workspace's default API key in a trusted environment for balance and
+auto top-up reads. The key has permissions beyond billing. Rates are public.
+
+```js
+import { Billing } from "@celestoai/sdk";
+
+const balance = await Billing.balance();
+if (balance.available && balance.prepaidCreditRemainingUsd !== null) {
+  console.log(balance.prepaidCreditRemainingUsd);
+}
+console.log(await Billing.rates());
+console.log((await Billing.autoTopup()).enabled);
+```
+
+USD amounts are decimal strings. The balance reflects recorded usage on active
+jobs. Allow for remaining runtime and retries since a check reserves no credit.
+The UTC monthly limit covers automatic purchases only.
+
 ## Computers
 
 A computer is a disposable cloud machine for your app or agent. By default,

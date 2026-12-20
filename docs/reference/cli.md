@@ -99,6 +99,35 @@ Cloud `list` requests at most 50 computers by default; add `--limit NUMBER` to r
 The existing `open`, `logs`, and `templates` commands remain local-only.
 See [Run locally or in the cloud](../local-first.md) for setup, examples, and current cloud limits.
 
+## Check Cloud billing
+
+```bash
+celesto billing rates
+celesto billing balance --json
+celesto billing auto-topup --json
+```
+
+All three commands support `--json`. Rates are public. For workspace reads, use
+`celesto auth login` or set `CELESTO_API_KEY` with the workspace's default API key.
+This key has broader permissions. Keep it in a trusted service outside PR jobs.
+Scoped computer and cache keys cannot read billing.
+
+- **rates** returns `data.rates`, with `id` and `hourly_rate_usd` for each size.
+  [CI runners](https://celesto.ai/docs/ci#sizes-and-prices) are billed by the second.
+- **balance** returns `data.available`, `data.state`, and `data.prepaid_credit_remaining_usd`.
+  Check availability and treat a null amount as unknown. The balance accounts
+  for recorded usage on running jobs. Concurrent workflows can see the same
+  balance. Allow for remaining runtime and retries, since a check reserves no credit.
+- **auto-topup** shows the threshold, purchase amount, pause reason, monthly
+  limit and automatic purchases this month. The threshold includes unrestricted
+  rewards. The limit counts pending automatic purchases, excludes manual purchases,
+  and resets on the first of the month at 00:00 UTC. Existing credit stays usable.
+
+JSON amounts are decimal strings in USD. A successful read can report zero
+credit. If credit runs out, new jobs can queue and active jobs can stop at their
+next funding check. For manual purchases, use **Add credit** in
+[Settings → Billing](https://celesto.ai/settings/billing).
+
 ## Read the Celesto Bazel cache from your laptop
 
 Builds on your laptop can reuse what Celesto CI already built. Bazel only reads the cache; it never gets your API key:
