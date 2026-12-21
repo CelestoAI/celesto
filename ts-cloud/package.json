@@ -1,6 +1,6 @@
 {
   "name": "@celestoai/sdk",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Run and manage Celesto Cloud computers from Node.js",
   "license": "Apache-2.0",
   "repository": {
