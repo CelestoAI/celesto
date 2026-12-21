@@ -979,6 +979,357 @@ def test_usage_errors_name_the_ci_command(
     assert payload["error"]["recovery"] == f"Run '{recovery}' for usage."
 
 
+CI_USAGE = "/v1/billing/usage/ci"
+# The backend's answer for the rows in its own CI usage test (backend
+# tests/e2e/test_ci_usage.py): money is a decimal string with every digit.
+USAGE: dict[str, Any] = {
+    "from_day": "2026-11-29",
+    "to_day": "2026-12-02",
+    "billed_seconds": 6900,
+    "estimated_cost_usd": "0.3500000000000",
+    "daily": [
+        {"day": "2026-11-29", "seconds": 1800, "estimated_cost_usd": "0.1800000000"},
+        {"day": "2026-11-30", "seconds": 3600, "estimated_cost_usd": "0.1200000000"},
+        {"day": "2026-12-01", "seconds": 900, "estimated_cost_usd": "0.0300000000"},
+        {"day": "2026-12-02", "seconds": 600, "estimated_cost_usd": "0.0200000000"},
+    ],
+    "by_repository": [
+        {"repository": "example/api", "seconds": 2400, "estimated_cost_usd": "0.2000000000000"},
+        {"repository": "example/web", "seconds": 3600, "estimated_cost_usd": "0.1200000000"},
+        {"repository": None, "seconds": 900, "estimated_cost_usd": "0.0300000000"},
+    ],
+    "running_now": [
+        {
+            "size_id": "standard",
+            "started_at": "2026-12-02T10:00:00Z",
+            "hourly_cost_usd": "0.36",
+            "accrued_cost_usd": "0.054",
+        }
+    ],
+}
+USAGE_FOOTER = [
+    (
+        "Runners are billed only while they run a job. Totals update about every 15 minutes "
+        "and are estimates before credit, not an invoice."
+    ),
+    "Daily figures: add --json. Credit balance: celesto billing balance",
+]
+
+
+def test_usage_prints_billed_runtime_and_cost_by_repository(backend: Backend, run: Runner) -> None:
+    backend.serve(CI_USAGE, USAGE)
+    result = run("usage", "--from", "2026-11-29", "--to", "2026-12-02")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "CI usage from 2026-11-29 to 2026-12-02 (UTC)",
+        "Billed runtime:  1h 55m",
+        "Estimated cost:  $0.35",
+        "",
+        "REPOSITORY             RUNTIME  ESTIMATED COST",
+        "example/api             40m 0s           $0.20",
+        "example/web              1h 0m           $0.12",
+        "Unattributed CI usage   15m 0s           $0.03",
+        "",
+        "Running now: 1 CI runner on a job. Part of its time may already be in the totals above.",
+        "",
+        *USAGE_FOOTER,
+    ]
+    assert backend.requests == [
+        {
+            "path": CI_USAGE,
+            "query": {"from": "2026-11-29", "to": "2026-12-02"},
+            "authorization": "Bearer cel_test_key",
+        }
+    ]
+
+
+def test_usage_json_is_the_backend_answer_unchanged(backend: Backend, run: Runner) -> None:
+    backend.serve(CI_USAGE, USAGE)
+    result = run("usage", "--json")
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert (payload["ok"], payload["command"], payload["error"]) == (True, "ci.usage", None)
+    # The same body the hosted MCP's ci_usage tool returns: no rounding, no floats.
+    assert payload["data"] == USAGE
+    # No dates given: the backend picks this UTC month so far.
+    assert backend.requests[0]["query"] == {}
+
+
+@pytest.mark.parametrize(
+    ("amount", "shown"),
+    [
+        ("123456789012345678901234567.125", "$123,456,789,012,345,678,901,234,567.13"),
+        ("99999999999999999999999999.995", "$100,000,000,000,000,000,000,000,000.00"),
+        ("1E+30", "$1,000,000,000,000,000,000,000,000,000,000.00"),
+    ],
+)
+def test_usage_keeps_precise_times_and_large_amounts(
+    backend: Backend, run: Runner, amount: str, shown: str
+) -> None:
+    runner = {**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00.123456+05:30"}
+    answer = {**USAGE, "estimated_cost_usd": amount, "running_now": [runner]}
+    backend.serve(CI_USAGE, answer)
+    assert json.loads(run("usage", "--json").output)["data"] == answer
+    result = run("usage")
+    assert result.exit_code == 0
+    assert f"Estimated cost:  {shown}" in result.output
+
+
+def test_usage_without_ci_runtime_says_so(backend: Backend, run: Runner) -> None:
+    nothing = {
+        **USAGE,
+        "billed_seconds": 0,
+        "estimated_cost_usd": "0",
+        "daily": [],
+        "by_repository": [],
+        "running_now": [],
+    }
+    backend.serve(CI_USAGE, nothing)
+    result = run("usage", "--to", "2026-12-02")
+    assert result.exit_code == 0
+    assert result.output.splitlines() == [
+        "No billed CI runtime from 2026-11-29 to 2026-12-02 (UTC).",
+        "",
+        *USAGE_FOOTER,
+    ]
+    assert backend.requests[0]["query"] == {"to": "2026-12-02"}
+    assert json.loads(run("usage", "--json").output)["data"] == nothing
+
+
+def test_usage_shows_a_cost_even_without_runtime(backend: Backend, run: Runner) -> None:
+    answer = {**USAGE, "billed_seconds": 0, "estimated_cost_usd": "1.23", "by_repository": []}
+    backend.serve(CI_USAGE, {**answer, "daily": [], "running_now": []})
+    lines = run("usage").output.splitlines()
+    assert lines[1:3] == ["Billed runtime:  0s", "Estimated cost:  $1.23"]
+    assert not any(line.startswith("REPOSITORY") for line in lines)
+
+
+def test_usage_with_no_totals_shows_a_live_runner_alone(backend: Backend, run: Runner) -> None:
+    empty = {**USAGE, "billed_seconds": 0, "estimated_cost_usd": "0", "daily": []}
+    backend.serve(CI_USAGE, {**empty, "by_repository": []})
+    assert run("usage").output.splitlines() == [
+        "No billed CI runtime from 2026-11-29 to 2026-12-02 (UTC).",
+        "",
+        "Running now: 1 CI runner on a job.",
+        "",
+        *USAGE_FOOTER,
+    ]
+
+
+def test_usage_rounds_only_for_people(backend: Backend, run: Runner) -> None:
+    repositories = [
+        {"repository": "acme/big", "seconds": 4_000_000, "estimated_cost_usd": "1234.565"},
+        {"repository": "acme/tiny", "seconds": 7, "estimated_cost_usd": "0.0007"},
+    ]
+    backend.serve(
+        CI_USAGE,
+        {
+            **USAGE,
+            "billed_seconds": 4_000_007,
+            "estimated_cost_usd": "1234.5657",
+            "by_repository": repositories,
+            "running_now": [],
+        },
+    )
+    lines = run("usage").output.splitlines()
+    assert lines[1:3] == ["Billed runtime:  1111h 6m", "Estimated cost:  $1,234.57"]
+    assert lines[5:7] == [
+        "acme/big    1111h 6m       $1,234.57",
+        "acme/tiny         7s          <$0.01",
+    ]
+    assert json.loads(run("usage", "--json").output)["data"]["by_repository"] == repositories
+
+
+@pytest.mark.parametrize(
+    ("args", "status", "detail", "code", "message"),
+    [
+        (
+            ("--from", "2026-12-02", "--to", "2026-12-01"),
+            422,
+            "to must not be before from",
+            "invalid_date_range",
+            "--from 2026-12-02 is after --to 2026-12-01. "
+            "Run 'celesto ci usage --from 2026-12-01 --to 2026-12-02'.",
+        ),
+        (
+            ("--from", "2026-12-31", "--to", "2026-01-01"),
+            422,
+            "to must not be before from",
+            "invalid_date_range",
+            "--from 2026-12-31 is after --to 2026-01-01. "
+            "Run 'celesto ci usage --from 2026-01-01 --to 2026-04-02'. "
+            "A range can cover at most 92 days, so read the rest in further ranges.",
+        ),
+        (
+            ("--from", "2026-01-01", "--to", "2026-12-31"),
+            422,
+            "Date range is limited to 92 days",
+            "date_range_too_long",
+            "A range can cover at most 92 days. Start with 'celesto ci usage --from 2026-01-01 "
+            "--to 2026-04-02', then read the rest in further ranges of up to 92 days.",
+        ),
+        # The deployed API hides why: rollup history is being prepared, or prices are unavailable.
+        (
+            (),
+            502,
+            "Upstream service unavailable",
+            "ci_usage_unavailable",
+            "CI usage is temporarily unavailable. Retry in a few minutes.",
+        ),
+        (
+            (),
+            503,
+            "Service temporarily unavailable",
+            "ci_usage_unavailable",
+            "CI usage is temporarily unavailable. Retry in a few minutes.",
+        ),
+        (
+            (),
+            503,
+            "Spend history is being prepared",
+            "ci_usage_unavailable",
+            "CI usage is temporarily unavailable. Retry in a few minutes.",
+        ),
+        (
+            (),
+            404,
+            "Not Found",
+            "ci_usage_unsupported",
+            "This Celesto server doesn't report CI usage yet. "
+            "See CI usage on the dashboard's Usage page.",
+        ),
+        (
+            (),
+            403,
+            NAMED_KEY_REFUSAL["detail"],
+            "api_key_endpoint_not_allowed",
+            "This API key can't read CI usage. "
+            "Run 'celesto auth login' with your dashboard's default API key.",
+        ),
+        (
+            (),
+            500,
+            "Internal Server Error",
+            "http_500",
+            "Celesto CI returned HTTP 500. Retry, then check 'celesto auth status'.",
+        ),
+    ],
+)
+def test_usage_refusals_are_errors_with_a_next_step(
+    backend: Backend,
+    run: Runner,
+    args: tuple[str, ...],
+    status: int,
+    detail: Any,
+    code: str,
+    message: str,
+) -> None:
+    backend.serve(CI_USAGE, {"detail": detail}, status=status)
+    assert _error(run("usage", *args, "--json")) == {"code": code, "message": message}
+
+
+def test_usage_json_prints_only_the_fields_it_checked(backend: Backend, run: Runner) -> None:
+    backend.serve(CI_USAGE, {**USAGE, "internal_note": "not for output"})
+    assert json.loads(run("usage", "--json").output)["data"] == USAGE
+
+
+def test_usage_json_writes_values_exactly_as_sent(backend: Backend, run: Runner) -> None:
+    runner = {**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00.123+00:00"}
+    day = {**USAGE["daily"][0], "estimated_cost_usd": "0.00000001", "note": "dropped"}
+    answer = {**USAGE, "daily": [day], "running_now": [runner]}
+    backend.serve(CI_USAGE, answer)
+    data = json.loads(run("usage", "--json").output)["data"]
+    assert data["running_now"][0]["started_at"] == "2026-12-02T10:00:00.123+00:00"
+    assert data["daily"] == [{key: value for key, value in day.items() if key != "note"}]
+
+
+@pytest.mark.parametrize("args", [("--from", "9999-12-31"), ("--to", "9999-12-31")])
+def test_usage_handles_the_last_representable_day(
+    backend: Backend, run: Runner, args: tuple[str, ...]
+) -> None:
+    backend.serve(CI_USAGE, {"detail": "to must not be before from"}, status=422)
+    assert _error(run("usage", *args, "--json"))["code"] == "invalid_date_range"
+
+
+def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) -> None:
+    from datetime import UTC, datetime
+
+    backend.serve(CI_USAGE, {"detail": "to must not be before from"}, status=422)
+    today = datetime.now(UTC).date()
+    assert _error(run("usage", "--from", "2999-01-01", "--json"))["message"] == (
+        f"--from 2999-01-01 is after today ({today}, UTC). "
+        "Run 'celesto ci usage' for this month so far."
+    )
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"estimated_cost_usd": "-1"},
+        {"estimated_cost_usd": "NaN"},
+        {"estimated_cost_usd": "lots"},
+        {"estimated_cost_usd": "1_2.3"},
+        {"estimated_cost_usd": "-0.00"},
+        {"estimated_cost_usd": " 0.35"},
+        {"estimated_cost_usd": "1E+31"},
+        {"estimated_cost_usd": "0E+999999999999999999"},
+        {"billed_seconds": True},
+        {"billed_seconds": "6900"},
+        {"estimated_cost_usd": 0.35},
+        {"from_day": 0},
+        {"to_day": "2026-12-02T00:00:00"},
+        {"from_day": "2026-W49"},
+        {"to_day": "20261202"},
+        {"daily": [{"day": "2026-W49-1", "seconds": 1800, "estimated_cost_usd": "0.18"}]},
+        {"daily": [{"day": 0, "seconds": 1800, "estimated_cost_usd": "0.18"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "0"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": 1764669600}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00+00:90"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T24:00:00Z"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02 10:00:00Z"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-W49-3T10:00:00Z"}]},
+        {"daily": [{"day": "2026-11-29", "seconds": 1800, "estimated_cost_usd": 0.18}]},
+        {"by_repository": [{"repository": "acme/api", "seconds": 1}]},
+        *(
+            {"by_repository": [{"repository": name, "seconds": 1, "estimated_cost_usd": "0.01"}]}
+            for name in (
+                "",
+                "   ",
+                "acme/é",
+                "acme/\x1b[31mapi",
+                "acme/api\nTotal: $0",
+                "acme/\ud800",
+            )
+        ),
+        {"running_now": None},
+    ],
+)
+def test_usage_rejects_answers_it_cannot_trust(
+    backend: Backend, run: Runner, broken: dict[str, Any]
+) -> None:
+    backend.serve(CI_USAGE, {**USAGE, **broken})
+    for args in (("usage", "--json"), ("usage",)):
+        result = run(*args)
+        assert result.exit_code == 1
+    assert _error(run("usage", "--json"))["code"] == "cloud_invalid_response"
+
+
+@pytest.mark.parametrize("value", ["2026-13-01", "2026-02-30", "12/01/2026", "2026-1-1", "today"])
+def test_usage_refuses_a_date_it_cannot_read(
+    backend: Backend, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    capsys.readouterr()
+    assert main(["ci", "usage", "--from", value, "--json"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["command"] == "ci.usage"
+    assert payload["error"]["message"] == (
+        "Invalid value for '--from': use a date as YYYY-MM-DD, for example 2026-12-01."
+    )
+    assert payload["error"]["recovery"] == "Run 'celesto ci usage --help' for usage."
+    assert backend.requests == []
+
+
 # `celesto ci status`: did CI pass for one exact commit.
 #
 # Ways it can go wrong, each covered below:
@@ -1625,7 +1976,7 @@ def test_status_resolves_a_pull_request_only_to_the_named_target(
             403,
             {"error_code": "api_key_endpoint_not_allowed", "message": "server text"},
             "api_key_endpoint_not_allowed",
-            "This API key can't read CI jobs. "
+            "This API key can't read CI status. "
             "Run 'celesto auth login' with your dashboard's default API key.",
         ),
         (

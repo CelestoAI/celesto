@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.metadata
+import re
 import shlex
+from datetime import date
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -377,7 +379,7 @@ def billing_auto_topup(json_output: bool) -> int:
 
 @cli.group(context_settings=CONTEXT_SETTINGS)
 def ci() -> None:
-    """See your Celesto CI jobs, their logs, whether a commit passed, and machine sizes."""
+    """See Celesto CI jobs and logs, whether a commit passed, machine sizes and billed usage."""
 
 
 def _at_most(limit: int) -> Any:
@@ -470,6 +472,49 @@ def ci_logs(job_id: int, step: int | None, json_output: bool) -> Any:
     from celesto.cli import ci as handlers
 
     return handlers.run_logs(job_id=job_id, step=step, json_output=json_output)
+
+
+def _utc_day(_ctx: click.Context, _param: click.Parameter, value: str | None) -> date | None:
+    """A UTC calendar day written as YYYY-MM-DD."""
+    if value is None:
+        return None
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return date.fromisoformat(value)
+    except ValueError:
+        pass
+    raise click.BadParameter("use a date as YYYY-MM-DD, for example 2026-12-01.")
+
+
+@ci.command("usage")
+@click.option(
+    "--from",
+    "from_day",
+    default=None,
+    callback=_utc_day,
+    metavar="YYYY-MM-DD",
+    help="First UTC day. Default: the first of the --to month.",
+)
+@click.option(
+    "--to",
+    "to_day",
+    default=None,
+    callback=_utc_day,
+    metavar="YYYY-MM-DD",
+    help="Last UTC day, included. Default: today, or 91 days after --from if that is earlier.",
+)
+@json_option
+def ci_usage(from_day: date | None, to_day: date | None, json_output: bool) -> Any:
+    """Show billed CI runtime and its estimated cost, by repository.
+
+    Covers this UTC month so far unless you pass --from or --to; a range covers
+    at most 92 days, both ends included. Runners are billed only while they run
+    a job.
+    """
+    _before_command(json_output=json_output)
+    from celesto.cli import ci as handlers
+
+    return handlers.run_usage(from_day=from_day, to_day=to_day, json_output=json_output)
 
 
 def _check_repository(_ctx: click.Context, param: click.Parameter, value: str) -> str:

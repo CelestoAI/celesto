@@ -4,6 +4,7 @@
 
 ### Added
 
+- See billed CI runtime and estimated cost by repository with `celesto ci usage`. The default range is this UTC month so far; `--from` and `--to` pick other UTC days. `--json` adds daily figures and the runners working on a job now.
 - `celesto ci status --repo OWNER/REPO --sha SHA` says whether the branch's required checks passed for that exact commit: `passed`, `failed`, `pending`, `no_run`, `permission_denied` or `indeterminate`, with a link to each required check. It exits 0 only for `passed`, never substitutes another commit, and supports `--json`. `--pr NUMBER --target head|merged` resolves a pull request to one named commit. Requires a Celesto backend with the commit-status route.
 
 ## 0.1.18 — 2026-12-21
