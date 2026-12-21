@@ -1182,7 +1182,13 @@ def test_status_refuses_an_answer_about_another_commit(backend: Backend, run: Ru
         _error(run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json"))
         == INVALID_RESPONSE
     )
-    pull = {"number": 7, "target": "head", "head_sha": POST_MERGE, "merge_commit_sha": None}
+    pull = {
+        "number": 7,
+        "target": "head",
+        "head_sha": POST_MERGE,
+        "merge_commit_sha": None,
+        "base_branch": "main",
+    }
     head = {**PASSED, "source": "pull_request_head", "pull_request": pull}
     backend.serve(STATUS, _asked(head, 7, "merged"))
     merged = run("status", "--repo", "acme/api", "--pr", "7", "--target", "merged", "--json")
@@ -1260,6 +1266,7 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
         "state": "open",
         "head_sha": PRE_MERGE,
         "merge_commit_sha": POST_MERGE,
+        "base_branch": "main",
     }
     merged = _asked(
         {**PASSED, "source": "pull_request_merge_commit", "pull_request": pull}, 7, "merged"
@@ -1271,11 +1278,30 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     # A resolved commit that is not a full SHA.
     short = {**pull, "state": "merged", "merge_commit_sha": "2222222"}
     assert refused({**merged, "sha": "2222222", "pull_request": short}, *by_merge)
+    # Without --branch, rules of another branch than the pull request's base.
+    based = {**merged, "pull_request": {**pull, "state": "merged", "base_branch": "release/v2"}}
+    assert refused(based, *by_merge)
+    # Rules that weren't read, or a required check passed overall while one of its results did not.
+    for status in ("permission_denied", "none_configured"):
+        assert refused({**PASSED, "rules": {**PASSED["rules"], "status": status}}, *exact)
+    tests = PASSED["required"][0]
+    failing = {**tests["results"][0], "outcome": "failed", "conclusion": "failure"}
+    mixed = {**tests, "results": [*tests["results"], failing]}
+    assert refused({**PASSED, "required": [mixed, PASSED["required"][1]]}, *exact)
+    assert refused(
+        {**PASSED, "required": [{**tests, "results": []}, PASSED["required"][1]]}, *exact
+    )
 
 
 def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run: Runner) -> None:
     pending = _answer("pending", PRE_MERGE, "Still running.", [])
-    pull = {"number": 8, "target": "head", "head_sha": PRE_MERGE, "merge_commit_sha": None}
+    pull = {
+        "number": 8,
+        "target": "head",
+        "head_sha": PRE_MERGE,
+        "merge_commit_sha": None,
+        "base_branch": "release/v2",
+    }
     backend.serve(
         STATUS,
         _asked(
@@ -1501,6 +1527,13 @@ def test_status_resolves_a_pull_request_only_to_the_named_target(
             {"error_code": "github_rate_limited", "message": "server text"},
             "github_rate_limited",
             "GitHub's rate limit for Celesto CI is used up. Retry in a few minutes.",
+        ),
+        (
+            504,
+            {"error_code": "github_timeout", "message": "server text"},
+            "github_timeout",
+            "GitHub took too long to list this commit's checks. In a minute, run "
+            f"'celesto ci status --repo acme/api --sha {POST_MERGE}' again.",
         ),
         (
             403,

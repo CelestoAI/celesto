@@ -360,12 +360,14 @@ memory, sticky disks, cross-job log search.
 - Why: "no checks" or "checks unreadable" must not read as success.
 - Implementation: `passed`, `failed`, `pending`, `no_run`, `permission_denied`,
   `indeterminate`. GitHub's rules apply: success, neutral and skipped pass
-  (with warnings); an Actions check counts only from its workflow's latest run
-  and from events GitHub accepts for required checks; within one workflow run
-  the latest run attempt counts (read from the Actions job) when it reran
-  every job of that name, and two jobs with one name, runs Celesto can't
-  order, or the same check in separate workflow runs that disagree are
-  unknown; an app-specific rule counts
+  (with warnings); an Actions check (app id 15368) counts only from its
+  workflow's latest run (highest run number) and from events GitHub accepts
+  for required checks; within one workflow run the latest run attempt counts
+  (read from the Actions job of that workflow run) when it reran every job of
+  that name, and two jobs with one name, runs Celesto can't order, or the
+  same check in separate workflow runs that disagree are unknown; a workflow
+  run that is running a rerun, or a newer run that hasn't reported a check
+  yet, is pending; an app-specific rule counts
   only that app's runs, but a failing same-name status makes it unknown; an
   any-source rule needs every check run and status of that name to pass. No
   required checks, a check that never reported while nothing runs, or
@@ -376,8 +378,10 @@ memory, sticky disks, cross-job log search.
   non-passing answer into exit 0. The CLI accepts an answer only when it
   echoes the request made, for the requested repository, source, commit and
   `--branch` rules (and, for `--pr`,
-  that pull request's own full head or merge commit, merged for `merged`),
-  and a `passed` answer only when every required check it lists passed. Each
+  that pull request's own full head or merge commit, merged for `merged`,
+  with its base branch's rules unless `--branch` was given), and a `passed`
+  answer only when the rules were read and every required check it lists
+  passed in every result. Each
   result of a check is printed with its own outcome and link.
 - Tests: one CLI test per non-passing verdict; backend rule tests.
 

@@ -176,9 +176,13 @@ reason:
   triggered by `push`, `pull_request`, `pull_request_review`,
   `pull_request_target`, `deployment`, `deployment_status` or `merge_group`.
   A check from a `workflow_dispatch` run, for example, doesn't count, and the
-  output warns.
+  output warns. A workflow's latest run is its highest run number. While that
+  run is still running, a required check only an earlier run reported is
+  `pending`.
 - Within one workflow run, the latest run attempt counts (Celesto reads each
-  job's attempt with **Actions: read**); the output lists the earlier results.
+  job's attempt with **Actions: read**, at most 20 jobs per answer); the
+  output lists the earlier results. While a workflow run is running a rerun,
+  its checks are `pending`.
   Two jobs with one name, an attempt that reran only some of them, or results
   Celesto can't order by attempt, that disagree are `indeterminate`, as is the
   same check in separate workflow runs that disagree. A rule
@@ -189,8 +193,9 @@ reason:
 - Evidence Celesto can't read completely is `indeterminate`, never `passed`:
   more rules, check runs or statuses than it reads, a list that kept changing
   while Celesto read it, an entry without its name or ID, or a ruleset that
-  requires workflows. A failure in check runs Celesto couldn't read completely
-  is `indeterminate` too, since a run it didn't read may have replaced it.
+  requires workflows. A failure in check runs or statuses Celesto couldn't
+  read completely is `indeterminate` too, since a result it didn't read may
+  have replaced it.
 - `--pr NUMBER --target head|merged` resolves a pull request to its current head
   commit or to the commit its merge created. It never uses GitHub's test merge
   commit. If the head moves while checks are read, the answer stays about the
@@ -204,6 +209,8 @@ reason:
   to ask again about the same commit and rules.
 - A non-passing answer exits 1 even when the reader closes early
   (`celesto ci status ... | head -1`).
+- If GitHub takes more than 20 seconds to answer, the command fails with
+  `github_timeout` and prints the same command to run again in a minute.
 
 The repository must run on Celesto CI for your organization; others answer
 `repository_not_found`. Use your dashboard's default API key, as for

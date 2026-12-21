@@ -607,8 +607,9 @@ def _answers_request(
 ) -> bool:
     """Whether the answer is about the request, repository, commit and branch rules asked for.
 
-    A passed answer must also show every required check passed: it can't pass
-    with no required checks or with one that did not pass.
+    A passed answer must also show the rules were read and every required
+    check passed, in every result given for it: it can't pass with no
+    required checks or with one that did not pass.
     """
     if (
         not isinstance(data.get("repository"), str)
@@ -618,19 +619,18 @@ def _answers_request(
     asked = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
     if data.get("requested") != asked:
         return False
+    rules = data.get("rules")
     if data.get("verdict") == "passed":
         required = data.get("required")
         if (
-            not isinstance(required, list)
+            not isinstance(rules, dict)
+            or rules.get("status") != "ok"
+            or not isinstance(required, list)
             or not required
-            or any(
-                not isinstance(entry, dict) or entry.get("outcome") != "passed"
-                for entry in required
-            )
+            or not all(_required_passed(entry) for entry in required)
         ):
             return False
     # Rules are read only for a resolved commit; they must be the --branch rules asked for.
-    rules = data.get("rules")
     rules_asked = branch is None or (isinstance(rules, dict) and rules.get("branch") == branch)
     resolved = data.get("sha")
     if sha is not None:
@@ -655,6 +655,13 @@ def _answers_request(
         or (target == "merged" and pull.get("state") != "merged")
     ):
         return False
+    # Without --branch the rules are the pull request's base branch's.
+    if branch is None and not (
+        isinstance(rules, dict)
+        and isinstance(pull.get("base_branch"), str)
+        and rules.get("branch") == pull["base_branch"]
+    ):
+        return False
     return (
         rules_asked
         and isinstance(resolved, str)
@@ -663,8 +670,26 @@ def _answers_request(
     )
 
 
+def _required_passed(entry: Any) -> bool:
+    """A required check that passed, by its own outcome and each result listed for it."""
+    if not isinstance(entry, dict) or entry.get("outcome") != "passed":
+        return False
+    results = entry.get("results")
+    return (
+        isinstance(results, list)
+        and bool(results)
+        and all(
+            isinstance(result, dict) and result.get("outcome") == "passed" for result in results
+        )
+    )
+
+
 def _status_errors(
-    repository: str, sha: str | None, pull_request: int | None, branch: str | None
+    repository: str,
+    sha: str | None,
+    pull_request: int | None,
+    target: str | None,
+    branch: str | None,
 ) -> Callable[[int, bytes], CIError | None]:
     """The commit-status route's own error codes, each with this CLI's recovery."""
 
@@ -713,6 +738,12 @@ def _status_errors(
         if status_code == 503 and code == "github_rate_limited":
             return CIError(
                 code, "GitHub's rate limit for Celesto CI is used up. Retry in a few minutes."
+            )
+        if status_code == 504 and code == "github_timeout":
+            return CIError(
+                code,
+                "GitHub took too long to list this commit's checks. In a minute, run "
+                f"'{_status_command(repository, sha, pull_request, target, branch)}' again.",
             )
         if status_code == 404 and detail == "Not Found":
             # A backend without this route answers FastAPI's plain 404.
@@ -785,7 +816,7 @@ def _status(
         json_output,
         lambda connection: connection.get(
             endpoint,
-            interpret=_status_errors(repository, sha, pull_request, branch),
+            interpret=_status_errors(repository, sha, pull_request, target, branch),
             repository=repository,
             sha=sha or UNSET,
             pull_request=pull_request if pull_request is not None else UNSET,
