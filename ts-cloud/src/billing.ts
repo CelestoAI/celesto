@@ -1,4 +1,4 @@
-import { resolveClientConfig } from "./core/auth";
+import { resolveClientConfig, resolvePublicBaseUrl } from "./core/auth";
 import { buildRequestContext, ClientConfig } from "./core/config";
 import { CelestoError } from "./core/errors";
 import { request } from "./core/http";
@@ -60,7 +60,8 @@ export class Billing {
 
   /** Public rates for new runners and computers. Credentials are omitted. */
   static async rates(config: ClientConfig = {}): Promise<Rate[]> {
-    const { fetch, baseUrl, timeoutMs, userAgent } = config;
+    const { fetch, timeoutMs, userAgent } = config;
+    const baseUrl = await resolvePublicBaseUrl(config);
     const context = buildRequestContext({ fetch, baseUrl, timeoutMs, userAgent });
     const data = await request<unknown>(context, { method: "GET", path: "/v1/billing/sizes" });
     if (!Array.isArray(data) || !data.length) invalid();

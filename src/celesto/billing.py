@@ -19,7 +19,7 @@ from _celesto_cloud_api.api.billing import (
     get_usage_overview_v1_billing_usage_overview_get as overview,
 )
 from _celesto_cloud_api.types import UNSET
-from celesto._cloud import _DEFAULT_CLOUD_BASE_URL, _CloudComputer
+from celesto._cloud import _CloudComputer, _resolve_cloud_connection
 from celesto.exceptions import CloudOperationError
 
 T = TypeVar("T")
@@ -101,8 +101,10 @@ class Billing:
             return _read(client, request, TypeAdapter(Balance))
 
     @staticmethod
-    def rates(*, base_url: str = _DEFAULT_CLOUD_BASE_URL) -> list[Rate]:
-        """Fetch current public rates without sending credentials."""
+    def rates(*, base_url: str | None = None) -> list[Rate]:
+        """Fetch public rates from the selected API without sending credentials."""
+        if base_url is None:
+            _, base_url = _resolve_cloud_connection()
         with httpx.Client(base_url=base_url, timeout=30) as client:
             request = sizes._get_kwargs(price_version=UNSET)
             return _read(client, request, TypeAdapter(Annotated[list[Rate], Field(min_length=1)]))

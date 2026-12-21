@@ -77,6 +77,43 @@ def test_rates_are_public(
     assert json.loads(capsys.readouterr().out)["data"]["rates"] == rates
 
 
+def test_rates_follow_saved_login_without_sending_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("CELESTO_API_KEY", raising=False)
+    monkeypatch.setattr(_credentials, "CREDENTIALS_PATH", tmp_path / "credentials")
+    _credentials.write_credentials(api_key="test-key", email="", base_url="https://saved.test")
+    hosts: list[str] = []
+
+    def respond(client: httpx.Client, request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        assert "authorization" not in request.headers
+        return httpx.Response(200, json=[{"id": "large", "hourly_rate_usd": "0.08"}])
+
+    monkeypatch.setattr(httpx.Client, "_send_single_request", respond)
+    assert main(["billing", "rates", "--json"]) == 0
+    Billing.rates(base_url="https://explicit.test")
+    monkeypatch.setenv("CELESTO_API_KEY", "environment-key")
+    Billing.rates()
+    assert hosts == ["saved.test", "explicit.test", "api.celesto.ai"]
+
+
+@pytest.mark.parametrize("action", ["balance", "auto-topup"])
+def test_invalid_saved_url_returns_login_error(
+    cloud: dict[str, httpx.Response],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    monkeypatch.delenv("CELESTO_API_KEY")
+    _credentials.CREDENTIALS_PATH.write_text(json.dumps({"api_key": "test-key", "base_url": 7}))
+    assert main(["billing", action, "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["command"] == f"billing.{action}"
+    assert result["error"]["code"] == "not_logged_in"
+    assert "celesto auth login" in result["error"]["message"]
+
+
 def test_auto_topup_limits_exclude_manual_purchases_and_omit_card(
     cloud: dict[str, httpx.Response], capsys: pytest.CaptureFixture[str]
 ) -> None:
