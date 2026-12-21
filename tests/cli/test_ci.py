@@ -1274,8 +1274,16 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
         "merge_commit_sha": POST_MERGE,
         "base_branch": "main",
     }
+    based_rules = {**PASSED["rules"], "branch_source": "pull_request_base"}
     merged = _asked(
-        {**PASSED, "source": "pull_request_merge_commit", "pull_request": pull}, 7, "merged"
+        {
+            **PASSED,
+            "source": "pull_request_merge_commit",
+            "pull_request": pull,
+            "rules": based_rules,
+        },
+        7,
+        "merged",
     )
     by_merge = ("--pr", "7", "--target", "merged")
     assert refused(merged, *by_merge)
@@ -1287,6 +1295,31 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     # Without --branch, rules of another branch than the pull request's base.
     based = {**merged, "pull_request": {**pull, "state": "merged", "base_branch": "release/v2"}}
     assert refused(based, *by_merge)
+    # Rules that don't name their branch, or name another reason it was chosen.
+    shipped = {**merged, "pull_request": {**pull, "state": "merged"}}
+    for rules in (
+        {"status": "ok"},
+        {**based_rules, "branch": ""},
+        {**based_rules, "branch_source": "default_branch"},
+    ):
+        assert refused({**shipped, "rules": rules}, *by_merge), rules
+    sha_rules = PASSED["rules"]
+    for rules in (
+        {**sha_rules, "branch": None},
+        {**sha_rules, "branch": ""},
+        {**sha_rules, "branch_source": None},
+    ):
+        assert refused({**PASSED, "rules": rules}, *exact), rules
+    # JSON true is not pull request 1, in the echoed request or in the pull request read.
+    first = _asked(
+        {**shipped, "pull_request": {**pull, "number": 1, "state": "merged"}}, 1, "merged"
+    )
+    backend.serve(STATUS, first)
+    first_pr = ("--pr", "1", "--target", "merged")
+    assert run("status", "--repo", "acme/api", *first_pr).exit_code == 0
+    assert refused({**first, "requested": {**first["requested"], "pull_request": True}}, *first_pr)
+    truthy = {**first, "pull_request": {**first["pull_request"], "number": True}}
+    assert refused(truthy, *first_pr)
     # Rules that weren't read, or a required check passed overall while one of its results did not.
     for status in ("permission_denied", "none_configured"):
         assert refused({**PASSED, "rules": {**PASSED["rules"], "status": status}}, *exact)

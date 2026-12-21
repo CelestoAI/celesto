@@ -617,14 +617,26 @@ def _answers_request(
     ):
         return False
     asked = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
-    if data.get("requested") != asked:
+    requested = data.get("requested")
+    # Compared by type too: JSON true is not pull request 1.
+    if not isinstance(requested, dict) or requested.keys() != asked.keys():
+        return False
+    if not all(_same(requested[key], value) for key, value in asked.items()):
         return False
     rules = data.get("rules")
     if data.get("verdict") == "passed":
         required = data.get("required")
+        # The rules that passed must name their branch and why it was chosen.
+        if branch is not None:
+            branch_source = "requested"
+        else:
+            branch_source = "default_branch" if sha is not None else "pull_request_base"
         if (
             not isinstance(rules, dict)
             or rules.get("status") != "ok"
+            or not isinstance(rules.get("branch"), str)
+            or not rules["branch"]
+            or rules.get("branch_source") != branch_source
             or not isinstance(required, list)
             or not required
             or not all(_required_passed(entry) for entry in required)
@@ -644,13 +656,13 @@ def _answers_request(
         # Any pull request the answer names must still be this one.
         named = pull is None or (
             isinstance(pull, dict)
-            and pull.get("number") == pull_request
+            and _same(pull.get("number"), pull_request)
             and pull.get("target") == target
         )
         return named and data.get("verdict") != "passed"
     if (
         not isinstance(pull, dict)
-        or pull.get("number") != pull_request
+        or not _same(pull.get("number"), pull_request)
         or pull.get("target") != target
         or (target == "merged" and pull.get("state") != "merged")
     ):
@@ -668,6 +680,11 @@ def _answers_request(
         and _FULL_SHA.fullmatch(resolved) is not None
         and resolved == pull.get("head_sha" if target == "head" else "merge_commit_sha")
     )
+
+
+def _same(value: Any, expected: Any) -> bool:
+    """Equal and of the same type: JSON true must not stand for 1."""
+    return type(value) is type(expected) and value == expected
 
 
 # GitHub counts these check run conclusions as passing a required check.

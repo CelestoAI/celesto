@@ -215,7 +215,8 @@ reason:
   with when to run it again.
 - The CLI accepts `passed` only when every required check's results show it:
   a finished check run that ended success, neutral or skipped, or a commit
-  status in state success. Any other answer is `cloud_invalid_response`.
+  status in state success, and the answer names the branch whose rules it
+  read. Any other answer is `cloud_invalid_response`.
 
 The repository must run on Celesto CI for your organization; others answer
 `repository_not_found`. Use your dashboard's default API key, as for

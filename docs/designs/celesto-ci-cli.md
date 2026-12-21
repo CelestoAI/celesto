@@ -364,10 +364,11 @@ memory, sticky disks, cross-job log search.
   workflow's latest run (highest run number) and from events GitHub accepts
   for required checks; within one workflow run the latest run attempt counts
   (read from the Actions job of that workflow run) when it reran every job of
-  that name, and two jobs with one name, runs Celesto can't order, or the
-  same check in separate workflow runs that disagree are unknown; a workflow
-  run that is running a rerun, or a newer run that hasn't reported a check
-  yet, is pending; an app-specific rule counts
+  that name, and two jobs with one name, runs Celesto can't order, the
+  same check in separate workflow runs that disagree, or a finished rerun
+  whose jobs the check-run listing doesn't all include yet are unknown; a
+  workflow run that is running a rerun, or a newer run that hasn't reported a
+  check yet, is pending; an app-specific rule counts
   only that app's runs, but a failing same-name status makes it unknown; an
   any-source rule needs every check run and status of that name to pass. No
   required checks, a check that never reported while nothing runs, or
@@ -380,9 +381,12 @@ memory, sticky disks, cross-job log search.
   `--branch` rules (and, for `--pr`,
   that pull request's own full head or merge commit, merged for `merged`,
   with its base branch's rules unless `--branch` was given), and a `passed`
-  answer only when the rules were read and every required check it lists
+  answer only when the rules were read for a named branch, chosen for the
+  reason the request implies (`requested` with `--branch`, else the pull
+  request's base or the default branch), and every required check it lists
   passed in every result, each backed by its own evidence (a completed check
-  run with a passing conclusion, or a commit status in state success). Each
+  run with a passing conclusion, or a commit status in state success). Pull
+  request numbers must be JSON integers: `true` is not pull request 1. Each
   result of a check is printed with its own outcome and link.
 - Tests: one CLI test per non-passing verdict; backend rule tests.
 
