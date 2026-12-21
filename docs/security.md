@@ -22,6 +22,8 @@ Existing running sessions do not acquire these protections automatically. Stop a
 
 SSH rejects unknown or changed server keys before sending credentials. Updated managed Linux images publish their public host key through their local boot console; Celesto uses that trusted channel to identify the guest. Custom, Windows, or older images need a trusted `known_hosts` entry. Set `CELESTO_SSH_KNOWN_HOSTS` to a file provisioned through a trusted console or image-building process. Do not populate it from an unverified network scan.
 
+Managed Linux images built with this init script generate a fresh Ed25519 host key in memory on each cold boot. Restoring a running snapshot retains its key. Ed25519 signatures are not quantum-resistant. Migrating host authentication requires support in both the guest OpenSSH server and the clients that verify the console key, including Paramiko.
+
 Collected SSH command output is limited to 8 MiB. Use streaming output or write a large result to a file when needed. Streaming commands retain their execution deadline even while output arrives continuously.
 
 ## Limit browsing to public websites

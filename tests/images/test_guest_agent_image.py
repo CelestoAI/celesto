@@ -491,3 +491,64 @@ def test_do_build_bakes_agent_into_context(
     )
     assert captured["agent_present"] is True
     assert captured["agent_bytes"] == b"rust-agent"
+
+
+@pytest.mark.parametrize("preset", [False, True])
+def test_cold_boot_publishes_only_the_fresh_sshd_key(tmp_path: Path, preset: bool) -> None:
+    script = (
+        (_REPO_ROOT / "scripts/ci/preset-init.sh").read_text()
+        if preset
+        else ImageBuilder()._default_init_script()
+    )
+    # Run the actual boot commands with a persistent disk and a fresh /run.
+    keys = script[
+        script.index('log_ts "ssh-hostkey-check-start"') : script.index(
+            'log_ts "ssh-authkey-inject-start"'
+        )
+    ]
+    start = script.split('echo "Celesto init complete:', 1)[0].rstrip().rsplit("\n\n", 1)[-1]
+    shell = (keys + start).replace("/etc/ssh/", "etc/ssh/").replace("/run/", "run/")
+    shell = shell.replace("/usr/sbin/sshd", "record_sshd")
+    shell = shell.replace("/proc/mounts", "mounts")
+    mounts = tmp_path / "mounts"
+    mounts.write_text("tmpfs /run tmpfs rw 0 0\n")
+    disk = tmp_path / "etc/ssh"
+    disk.mkdir(parents=True)
+    stale = disk / "ssh_host_ed25519_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", stale], check=True)
+
+    def boot() -> list[str]:
+        result = subprocess.run(
+            ["sh", "-c", 'log_ts() { :; }\nrecord_sshd() { echo "sshd $*"; }\n' + shell + "\nwait"],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return [
+            line
+            for line in result.stdout.splitlines()
+            if line.startswith(("CELESTO_SSH_HOST_KEY ", "sshd "))
+        ]
+
+    identities = set()
+    for index in range(2):
+        runtime = tmp_path / "run"
+        runtime.mkdir()
+        marker, invocation = boot()
+        assert marker.split()[2] != stale.with_suffix(".pub").read_text().split()[1]
+        assert " -h " in invocation
+        key = Path(invocation.split(" -h ")[1])
+        assert key.parent == Path("run")
+        public = subprocess.check_output(["ssh-keygen", "-y", "-f", tmp_path / key], text=True)
+        assert marker == "CELESTO_SSH_HOST_KEY " + " ".join(public.split()[:2])
+        identities.add(marker)
+        runtime.rename(tmp_path / f"boot-{index}")
+    assert len(identities) == 2
+    # With no writable runtime directory, never serve the disk key.
+    assert boot() == []
+    # A failed tmpfs mount leaves a writable directory on the persistent disk.
+    runtime.mkdir()
+    mounts.write_text("/dev/vda / ext4 rw 0 0\n")
+    assert boot() == []
+    assert not list(runtime.iterdir())
