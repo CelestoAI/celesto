@@ -381,7 +381,8 @@ memory, sticky disks, cross-job log search.
   that pull request's own full head or merge commit, merged for `merged`,
   with its base branch's rules unless `--branch` was given), and a `passed`
   answer only when the rules were read and every required check it lists
-  passed in every result. Each
+  passed in every result, each backed by its own evidence (a completed check
+  run with a passing conclusion, or a commit status in state success). Each
   result of a check is printed with its own outcome and link.
 - Tests: one CLI test per non-passing verdict; backend rule tests.
 

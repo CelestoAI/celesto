@@ -1175,6 +1175,12 @@ def test_status_refuses_an_answer_about_another_commit(backend: Backend, run: Ru
         _error(run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json"))
         == INVALID_RESPONSE
     )
+    # An answer without a readable verdict is refused, not a crash.
+    without = {key: value for key, value in PASSED.items() if key != "verdict"}
+    for broken in (without, {**PASSED, "verdict": ["passed"]}):
+        backend.serve(STATUS, _asked(broken, sha=POST_MERGE))
+        answer = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
+        assert (answer.exit_code, _error(answer)) == (1, INVALID_RESPONSE)
     # Asked for a merge commit, answered about the pull request head: refused.
     # An answer to another request, even about the same commit: refused.
     backend.serve(STATUS, _asked(PASSED, sha=PRE_MERGE))
@@ -1291,6 +1297,23 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     assert refused(
         {**PASSED, "required": [{**tests, "results": []}, PASSED["required"][1]]}, *exact
     )
+    # A result marked passed whose own evidence says otherwise, or gives none.
+    shown = tests["results"][0]
+    for contradiction in (
+        {**shown, "conclusion": "failure"},
+        {**shown, "status": "in_progress"},
+        {**shown, "kind": "status", "status": "failure", "conclusion": None},
+        {"outcome": "passed"},
+    ):
+        claimed = {**tests, "results": [contradiction]}
+        assert refused({**PASSED, "required": [claimed, PASSED["required"][1]]}, *exact), (
+            contradiction
+        )
+    status_pass = {**shown, "kind": "status", "app": None, "status": "success", "conclusion": None}
+    backend.serve(
+        STATUS, {**PASSED, "required": [{**tests, "results": [status_pass]}, PASSED["required"][1]]}
+    )
+    assert run("status", "--repo", "acme/api", *exact).exit_code == 0
 
 
 def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run: Runner) -> None:
@@ -1383,7 +1406,12 @@ def test_status_keeps_a_failing_exit_code_when_the_reader_closes(
     backend: Backend, tmp_path: Path
 ) -> None:
     """`celesto ci status ... | head -0` must still fail a release script for a failed commit."""
-    backend.answer(STATUS, _by_sha)
+    broken_sha = "a" * 40
+    # An answer whose verdict isn't a string must fail quietly too, not crash on the closed pipe.
+    broken = {**_asked(PASSED, sha=broken_sha), "sha": broken_sha, "verdict": ["passed"]}
+    backend.answer(
+        STATUS, lambda query: (200, broken) if query.get("sha") == broken_sha else _by_sha(query)
+    )
     home = tmp_path / "home"
     (home / ".celesto").mkdir(parents=True)
     (home / ".celesto" / "credentials").write_text(_credentials.CREDENTIALS_PATH.read_text())
@@ -1404,6 +1432,7 @@ def test_status_keeps_a_failing_exit_code_when_the_reader_closes(
         ("passed", POST_MERGE, []),
         ("failed json", PRE_MERGE, ["--json"]),
         ("passed json", POST_MERGE, ["--json"]),
+        ("broken json", broken_sha, ["--json"]),
     ]:
         read, write = os.pipe()
         os.close(read)  # The reader is gone before anything is written.
@@ -1419,8 +1448,15 @@ def test_status_keeps_a_failing_exit_code_when_the_reader_closes(
         finally:
             os.close(write)
         codes[name] = process.returncode
+        assert b"Traceback" not in process.stderr, (name, process.stderr)
     # The validated verdict decides the exit code, however far the output got.
-    assert codes == {"failed": 1, "passed": 0, "failed json": 1, "passed json": 0}
+    assert codes == {
+        "failed": 1,
+        "passed": 0,
+        "failed json": 1,
+        "passed json": 0,
+        "broken json": 1,
+    }
 
 
 @pytest.mark.parametrize(
@@ -1520,13 +1556,21 @@ def test_status_resolves_a_pull_request_only_to_the_named_target(
             {"error_code": "rate_limited", "message": "server text"},
             "rate_limited",
             "Too many CI status checks for your organization in the last minute. "
-            "Retry in a minute.",
+            f"In a minute, run 'celesto ci status --repo acme/api --sha {POST_MERGE}' again.",
         ),
         (
             503,
             {"error_code": "github_rate_limited", "message": "server text"},
             "github_rate_limited",
-            "GitHub's rate limit for Celesto CI is used up. Retry in a few minutes.",
+            "GitHub's rate limit for Celesto CI is used up. "
+            f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE}' again in a few minutes.",
+        ),
+        (
+            503,
+            {"error_code": "github_rate_limited", "message": "server text", "retry_after": 120},
+            "github_rate_limited",
+            "GitHub's rate limit for Celesto CI is used up. "
+            f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE}' again in 120 seconds.",
         ),
         (
             504,

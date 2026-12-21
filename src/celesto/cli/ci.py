@@ -670,18 +670,28 @@ def _answers_request(
     )
 
 
+# GitHub counts these check run conclusions as passing a required check.
+_PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+
+
 def _required_passed(entry: Any) -> bool:
-    """A required check that passed, by its own outcome and each result listed for it."""
+    """A required check that passed, by its outcome and the evidence of each of its results."""
     if not isinstance(entry, dict) or entry.get("outcome") != "passed":
         return False
     results = entry.get("results")
-    return (
-        isinstance(results, list)
-        and bool(results)
-        and all(
-            isinstance(result, dict) and result.get("outcome") == "passed" for result in results
+    return isinstance(results, list) and bool(results) and all(map(_result_passed, results))
+
+
+def _result_passed(result: Any) -> bool:
+    """A passing result whose own evidence says so: a finished check run that GitHub counts as
+    passing, or a commit status in state success."""
+    if not isinstance(result, dict) or result.get("outcome") != "passed":
+        return False
+    if result.get("kind") == "check_run":
+        return (
+            result.get("status") == "completed" and result.get("conclusion") in _PASSING_CONCLUSIONS
         )
-    )
+    return result.get("kind") == "status" and result.get("status") == "success"
 
 
 def _status_errors(
@@ -729,21 +739,29 @@ def _status_errors(
                 f"Run '{_status_command(repository, None, pull_request, 'head', branch)}' "
                 "for its head commit.",
             )
+        again = _status_command(repository, sha, pull_request, target, branch)
         if status_code == 429 and code == "rate_limited":
             return CIError(
                 code,
                 "Too many CI status checks for your organization in the last minute. "
-                "Retry in a minute.",
+                f"In a minute, run '{again}' again.",
             )
         if status_code == 503 and code == "github_rate_limited":
+            wait = detail.get("retry_after") if isinstance(detail, dict) else None
+            when = (
+                f"in {wait} seconds"
+                if type(wait) is int and 0 < wait <= 86400
+                else "in a few minutes"
+            )
             return CIError(
-                code, "GitHub's rate limit for Celesto CI is used up. Retry in a few minutes."
+                code,
+                f"GitHub's rate limit for Celesto CI is used up. Run '{again}' again {when}.",
             )
         if status_code == 504 and code == "github_timeout":
             return CIError(
                 code,
-                "GitHub took too long to list this commit's checks. In a minute, run "
-                f"'{_status_command(repository, sha, pull_request, target, branch)}' again.",
+                "GitHub took too long to list this commit's checks. "
+                f"In a minute, run '{again}' again.",
             )
         if status_code == 404 and detail == "Not Found":
             # A backend without this route answers FastAPI's plain 404.
@@ -827,10 +845,12 @@ def _status(
     if data is None:
         outcome["exit_code"] = code
         return
-    verdict = data["verdict"]
+    verdict = data.get("verdict")
     # Only an answer about exactly the requested repository and commit may pass.
-    if verdict not in VERDICT_STYLES or not _answers_request(
-        data, repository, sha, pull_request, target, branch
+    if (
+        not isinstance(verdict, str)
+        or verdict not in VERDICT_STYLES
+        or not _answers_request(data, repository, sha, pull_request, target, branch)
     ):
         outcome["exit_code"] = _fail(command, _invalid_response(), json_output=json_output)
         return
