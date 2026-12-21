@@ -3705,7 +3705,11 @@ modprobe 9pnet_virtio""".strip()
 
     def _refresh_info(self) -> None:
         """Refresh the cached VMInfo from the state store."""
-        self._info = self._sdk.get(self._vm_id)
+        info = self._sdk.get(self._vm_id)
+        # Another handle may have restarted this VM at the same SSH endpoint.
+        if self._ssh is not None and info.pid != self._info.pid:
+            self._reset_runtime_state()
+        self._info = info
 
     def _ssh_endpoint(self) -> tuple[str, int]:
         """Return the preferred host/port endpoint for guest SSH.

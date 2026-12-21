@@ -508,7 +508,9 @@ def test_cold_boot_publishes_only_the_fresh_sshd_key(tmp_path: Path, preset: boo
             'log_ts "ssh-authkey-inject-start"'
         )
     ]
-    start = script.split('echo "Celesto init complete:', 1)[0].rstrip().rsplit("\n\n", 1)[-1]
+    start = script[
+        script.index('if [ -n "$HOSTKEY" ]; then') : script.index('log_ts "init-complete"')
+    ]
     shell = (keys + start).replace("/etc/ssh/", "etc/ssh/").replace("/run/", "run/")
     shell = shell.replace("/usr/sbin/sshd", "record_sshd")
     shell = shell.replace("/proc/mounts", "mounts")
@@ -525,6 +527,7 @@ def test_cold_boot_publishes_only_the_fresh_sshd_key(tmp_path: Path, preset: boo
 log_ts() { :; }
 record_sshd() {
     if [ "$1" = -T ]; then
+        [ -f etc/ssh/sshd_config ] || return 1
         echo "hostkey $3"
         cat etc/ssh/sshd_config
     else
@@ -572,4 +575,8 @@ record_sshd() {
     # Explicit HostKey entries are additive even when sshd receives -h.
     mounts.write_text("tmpfs /run tmpfs rw 0 0\n")
     config.write_text("HostKey /etc/ssh/ssh_host_ed25519_key\n")
+    assert boot() == []
+    runtime.rename(tmp_path / "extra-key")
+    runtime.mkdir()
+    config.rename(disk / "disabled-config")
     assert boot() == []

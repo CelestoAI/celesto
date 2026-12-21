@@ -217,8 +217,10 @@ if grep -q ' /run tmpfs ' /proc/mounts &&
     read -r KEY_TYPE KEY_DATA _ < "$HOSTKEY.pub" && [ -n "$KEY_DATA" ]; then
     # -h adds to HostKey directives, including those in included files.
     # Check the effective configuration before publishing the boot identity.
-    if SSHD_CONFIG=$(/usr/sbin/sshd -T -h "$HOSTKEY") &&
-        HOSTKEYS=$(printf '%s\n' "$SSHD_CONFIG" | awk 'tolower($1) == "hostkey" {print $2}') &&
+    if ! SSHD_CONFIG=$(/usr/sbin/sshd -T -h "$HOSTKEY"); then
+        HOSTKEY=
+        echo "Celesto init: SSH disabled. Check the sshd configuration error above." >&2
+    elif HOSTKEYS=$(printf '%s\n' "$SSHD_CONFIG" | awk 'tolower($1) == "hostkey" {print $2}') &&
         [ "$HOSTKEYS" = "$HOSTKEY" ]; then
         echo "CELESTO_SSH_HOST_KEY $KEY_TYPE $KEY_DATA"
     else

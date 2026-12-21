@@ -626,23 +626,26 @@ def test_managed_vm_waits_for_delayed_boot_identity(
                 vm._ssh.close()
 
 
-@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("start_mode", ["sync", "async", "external", "same_boot"])
 @pytest.mark.asyncio
-async def test_cold_start_reconnects_with_new_console_key(
-    tmp_path: Path, asynchronous: bool
+async def test_refresh_accepts_new_console_key_only_after_restart(
+    tmp_path: Path, start_mode: str
 ) -> None:
-    """Another process stopped the VM. Its old client still pins the previous boot."""
+    """The endpoint can stay the same across boots. Within a boot, its pin must not change."""
     vm = _managed_vm(tmp_path)
     console = tmp_path / f"{vm.vm_id}.log"
     old = paramiko.RSAKey.generate(1024)
     console.write_text(f"CELESTO_SSH_HOST_KEY {old.get_name()} {old.get_base64()}\n")
     config = SimpleNamespace(guest_os=GuestOS.ALPINE, env_vars={}, workspace_mounts=[])
-    running = SimpleNamespace(status=VMState.RUNNING, config=config)
+    vm._info = cast(VMInfo, SimpleNamespace(status=VMState.RUNNING, config=config, pid=100))
+    running = SimpleNamespace(status=VMState.RUNNING, config=config, pid=200)
+    stopped = SimpleNamespace(status=VMState.STOPPED, config=config, pid=None)
+    refreshed = {"external": running, "same_boot": vm._info}.get(start_mode, stopped)
     vm._sdk = cast(
         CelestoManager,
         SimpleNamespace(
             data_dir=tmp_path,
-            get=Mock(return_value=SimpleNamespace(status=VMState.STOPPED, config=config)),
+            get=Mock(return_value=refreshed),
             start=Mock(return_value=running),
             async_start=AsyncMock(return_value=running),
         ),
@@ -651,19 +654,24 @@ async def test_cold_start_reconnects_with_new_console_key(
         vm._ssh_key_path = None
         vm._ssh = vm._new_ssh_client(host="127.0.0.1", port=port)
         vm._control_channel = vm._ssh
-        vm.refresh()
         key = " ".join(known.read_text().split()[1:])
         console.write_text(f"CELESTO_SSH_HOST_KEY {key}\n")
-        if asynchronous:
+        vm.refresh()
+        if start_mode == "async":
             await vm.async_start()
-        else:
+        elif start_mode == "sync":
             vm.start()
         try:
             errors: list[str] = []
-            assert vm._attempt_ssh_candidates(
+            connected = vm._attempt_ssh_candidates(
                 [("127.0.0.1", port, None)], deadline=time.monotonic() + 2, errors=errors
-            ), errors
-            assert authenticated == ["root"]
+            )
+            if start_mode == "same_boot":
+                assert not connected
+                assert not authenticated
+            else:
+                assert connected, errors
+                assert authenticated == ["root"]
         finally:
             if vm._ssh is not None:
                 vm._ssh.close()
