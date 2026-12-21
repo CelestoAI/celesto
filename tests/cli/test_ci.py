@@ -991,6 +991,14 @@ def test_usage_errors_name_the_ci_command(
 STATUS = "/v1/integrations/github/actions/commit-status"
 PRE_MERGE, POST_MERGE = "1" * 40, "2" * 40
 CHECKS_URL = "https://github.com/acme/api/runs/"
+RERUN_WARNING = (
+    "Required check 'tests' ran 2 times for this commit (failure, then success); "
+    "the newest run counts."
+)
+NOT_DEPLOYMENT = (
+    "This describes the CI checks GitHub reports for this commit. "
+    "It does not show that the commit was deployed."
+)
 
 
 def _required(
@@ -1008,6 +1016,7 @@ def _required(
                 "app": "github-actions",
                 "status": "completed" if conclusion else "in_progress",
                 "conclusion": conclusion,
+                "outcome": outcome,
                 "url": f"{CHECKS_URL}{run_id}",
                 "attempts": extra.pop("attempts", 1),
                 "earlier": extra.pop("earlier", []),
@@ -1055,8 +1064,7 @@ def _answer(
             "checks": f"https://github.com/acme/api/commit/{sha}/checks",
         },
         "checked_at": "2026-12-21T10:00:00Z",
-        "note": "This describes the CI checks GitHub reports for this commit. "
-        "It does not show that the commit was deployed.",
+        "note": NOT_DEPLOYMENT,
         **extra,
     }
 
@@ -1070,8 +1078,7 @@ PASSED = _answer(
         _required("build", "passed", "skipped", 11),
     ],
     warnings=[
-        "Required check 'tests' ran 2 times for this commit (failure, then success); "
-        "the newest run counts.",
+        RERUN_WARNING,
         "Required check 'build' ended skipped; GitHub counts that as passing.",
     ],
 )
@@ -1111,12 +1118,10 @@ def test_status_passes_only_for_the_exact_commit_asked(backend: Backend, run: Ru
         "REQUIRED CHECK  RESULT               FROM            LINK",
         f"tests           passed, run 2 times  github-actions  {CHECKS_URL}13",
         f"build           passed (skipped)     github-actions  {CHECKS_URL}11",
-        "Warning: Required check 'tests' ran 2 times for this commit (failure, then success); "
-        "the newest run counts.",
+        f"Warning: {RERUN_WARNING}",
         "Warning: Required check 'build' ended skipped; GitHub counts that as passing.",
         f"Checks:      https://github.com/acme/api/commit/{POST_MERGE}/checks",
-        "This describes the CI checks GitHub reports for this commit. "
-        "It does not show that the commit was deployed.",
+        NOT_DEPLOYMENT,
     ]
     # The pre-merge commit has its own, opposite answer: never the other commit's.
     failed = run("status", "--repo", "acme/api", "--sha", PRE_MERGE, "--json")
@@ -1138,14 +1143,139 @@ def test_status_passes_only_for_the_exact_commit_asked(backend: Backend, run: Ru
     assert {request["authorization"] for request in backend.requests} == {"Bearer cel_test_key"}
 
 
+INVALID_RESPONSE = {
+    "code": "cloud_invalid_response",
+    "message": "Celesto returned an invalid response. "
+    "Retry, or run 'celesto update' if it keeps happening.",
+}
+
+
 def test_status_refuses_an_answer_about_another_commit(backend: Backend, run: Runner) -> None:
-    # Whatever the server says, an answer for a different SHA must not pass.
+    # Whatever the server says, an answer for another commit or repository must not pass.
     backend.serve(STATUS, PASSED)
-    assert _error(run("status", "--repo", "acme/api", "--sha", PRE_MERGE, "--json")) == {
-        "code": "cloud_invalid_response",
-        "message": "Celesto returned an invalid response. "
-        "Retry, or run 'celesto update' if it keeps happening.",
-    }
+    assert (
+        _error(run("status", "--repo", "acme/api", "--sha", PRE_MERGE, "--json"))
+        == INVALID_RESPONSE
+    )
+    backend.serve(STATUS, {**PASSED, "repository": "acme/other"})
+    assert (
+        _error(run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json"))
+        == INVALID_RESPONSE
+    )
+    # Asked for a merge commit, answered about the pull request head: refused.
+    pull = {"number": 7, "target": "head", "head_sha": POST_MERGE, "merge_commit_sha": None}
+    head = {**PASSED, "source": "pull_request_head", "pull_request": pull}
+    backend.serve(STATUS, head)
+    merged = run("status", "--repo", "acme/api", "--pr", "7", "--target", "merged", "--json")
+    assert _error(merged) == INVALID_RESPONSE
+    # The right target but another commit than the pull request's own.
+    backend.serve(STATUS, {**head, "pull_request": {**pull, "head_sha": PRE_MERGE}})
+    moved = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
+    assert _error(moved) == INVALID_RESPONSE
+    # A capitalised repository name is still the same repository.
+    backend.serve(STATUS, {**PASSED, "repository": "Acme/API"})
+    assert run("status", "--repo", "acme/api", "--sha", POST_MERGE).exit_code == 0
+
+
+def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run: Runner) -> None:
+    pending = _answer("pending", PRE_MERGE, "Still running.", [])
+    pull = {"number": 8, "target": "head", "head_sha": PRE_MERGE, "merge_commit_sha": None}
+    backend.serve(
+        STATUS,
+        {
+            **pending,
+            "source": "pull_request_head",
+            "pull_request": pull,
+            "rules": {
+                **pending["rules"],
+                "branch": "release/v2",
+                "branch_source": "pull_request_base",
+            },
+        },
+    )
+    by_pr = json.loads(
+        run("status", "--repo", "acme/api", "--pr", "8", "--target", "head", "--json").output
+    )
+    # Pinned to the commit read and the PR's base, so a moved head can't change the answer.
+    assert by_pr["error"]["recovery"] == (
+        f"Run 'celesto ci status --repo acme/api --sha {PRE_MERGE} --branch release/v2' "
+        "again when the checks finish."
+    )
+    backend.serve(STATUS, pending)
+    args = ["--sha", PRE_MERGE, "--branch", "release v2", "--json"]
+    by_sha = json.loads(run("status", "--repo", "acme/api", *args).output)
+    assert by_sha["error"]["recovery"] == (
+        f"Run 'celesto ci status --repo acme/api --sha {PRE_MERGE} --branch 'release v2'' "
+        "again when the checks finish."
+    )
+    assert backend.requests[-1]["query"]["branch"] == "release v2"
+
+
+def test_status_shows_each_result_of_a_check_with_its_own_outcome(
+    backend: Backend, run: Runner
+) -> None:
+    check = _required("build", "unknown", "success", 2)
+    check["results"][0]["outcome"] = "passed"
+    check["results"].append(
+        {
+            "kind": "status",
+            "app": None,
+            "status": "failure",
+            "conclusion": None,
+            "outcome": "failed",
+            "url": "https://ci.example.com/build",
+            "attempts": 1,
+            "earlier": [],
+        }
+    )
+    check["note"] = "A commit status with this name is not passing."
+    backend.serve(STATUS, _answer("indeterminate", POST_MERGE, "Can't tell.", [check]))
+    lines = run("status", "--repo", "acme/api", "--sha", POST_MERGE).output.splitlines()
+    table = lines[lines.index("") + 5 :][:4]
+    assert table == [
+        "REQUIRED CHECK  RESULT   FROM            LINK",
+        "build           unknown",
+        f"                passed   github-actions  {CHECKS_URL}2",
+        "                failed   status          https://ci.example.com/build",
+    ]
+
+
+def test_status_keeps_a_failing_exit_code_when_the_reader_closes(
+    backend: Backend, tmp_path: Path
+) -> None:
+    """`celesto ci status ... | head -0` must still fail a release script for a failed commit."""
+    backend.answer(STATUS, _by_sha)
+    home = tmp_path / "home"
+    (home / ".celesto").mkdir(parents=True)
+    (home / ".celesto" / "credentials").write_text(_credentials.CREDENTIALS_PATH.read_text())
+    env = {key: value for key, value in os.environ.items() if key != "CELESTO_API_KEY"}
+    env["HOME"] = str(home)
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; from celesto.cli.main import main; sys.exit(main())",
+        "ci",
+        "status",
+        "--repo",
+        "acme/api",
+    ]
+    codes = {}
+    for name, sha in [("failed", PRE_MERGE), ("passed", POST_MERGE)]:
+        read, write = os.pipe()
+        os.close(read)  # The reader is gone before anything is written.
+        try:
+            process = subprocess.run(
+                [*command, "--sha", sha],
+                stdout=write,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=60,
+                check=False,
+            )
+        finally:
+            os.close(write)
+        codes[name] = process.returncode
+    assert codes == {"failed": 1, "passed": 0}
 
 
 @pytest.mark.parametrize(
@@ -1291,7 +1421,12 @@ def test_status_strips_control_characters_from_github_names(backend: Backend, ru
         "failed",
         PRE_MERGE,
         "1 of 1 required checks failed for 1111111 in acme/api: \x1b[2Jtests.",
-        [_required("\x1b]0;owned\x07tests\r", "failed", "failure", 1)],
+        [
+            {
+                **_required("\x1b]0;owned\x07tests\r", "failed", "failure", 1),
+                "outcome": "\x1b[2Jfailed",
+            }
+        ],
         warnings=["\x1b[31mred\x1b[0m"],
     )
     backend.serve(STATUS, answer)
@@ -1313,6 +1448,7 @@ def test_status_strips_control_characters_from_github_names(backend: Backend, ru
         (["--pr", "8"], "--pr needs --target head"),
         (["--sha", POST_MERGE, "--target", "head"], "--target only applies with --pr"),
         (["--pr", "8", "--target", "test-merge"], "'test-merge' is not one of 'head', 'merged'"),
+        (["--sha", POST_MERGE, "--branch", " "], "--branch needs a branch name"),
         ([], "Give either --sha SHA or --pr NUMBER"),
     ],
 )

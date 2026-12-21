@@ -497,6 +497,17 @@ def _check_sha(_ctx: click.Context, param: click.Parameter, value: str | None) -
     return value.lower()
 
 
+def _check_branch(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    if value is not None and not value.strip():
+        raise click.BadParameter(
+            "--branch needs a branch name, for example main. "
+            "Leave it out to use the default rules.",
+            param=param,
+        )
+    checked: str | None = _at_most(255)(ctx, param, value)
+    return checked
+
+
 @ci.command("status")
 @click.option(
     "--repo",
@@ -524,7 +535,7 @@ def _check_sha(_ctx: click.Context, param: click.Parameter, value: str | None) -
 @click.option(
     "--branch",
     default=None,
-    callback=_at_most(255),
+    callback=_check_branch,
     help="Branch whose required checks apply. Defaults to the PR's base or the default branch.",
 )
 @json_option

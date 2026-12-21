@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 from collections.abc import Callable
@@ -555,6 +556,7 @@ BRANCH_SOURCES = {
     "pull_request_base": "pull request base",
 }
 _CONTROL = dict.fromkeys([*range(0x20), 0x7F, *range(0x80, 0xA0)])
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def _plain(value: Any) -> str:
@@ -563,18 +565,73 @@ def _plain(value: Any) -> str:
 
 
 def _status_command(
-    repository: str, sha: str | None, pull_request: int | None, target: str | None
+    repository: str,
+    sha: str | None,
+    pull_request: int | None,
+    target: str | None,
+    branch: str | None = None,
 ) -> str:
     parts = ["celesto", "ci", "status", "--repo", shlex.quote(repository)]
     if sha:
         parts += ["--sha", sha]
     else:
         parts += ["--pr", str(pull_request), "--target", str(target)]
+    if branch:
+        parts += ["--branch", shlex.quote(_plain(branch))]
     return " ".join(parts)
 
 
+def _retry_command(repository: str, data: dict[str, Any], requested: dict[str, Any]) -> str:
+    """The command that asks again about the same commit under the same rules."""
+    resolved = data.get("sha")
+    rules: dict[str, Any] = data["rules"] if isinstance(data.get("rules"), dict) else {}
+    branch = requested["branch"]
+    if branch is None and rules.get("branch_source") == "pull_request_base":
+        # A pull request's base set the rules; --sha alone would use the default branch's.
+        branch = rules.get("branch") if isinstance(rules.get("branch"), str) else None
+    if isinstance(resolved, str) and _FULL_SHA.fullmatch(resolved):
+        return _status_command(repository, resolved, None, None, branch)
+    return _status_command(
+        repository, requested["sha"], requested["pull_request"], requested["target"], branch
+    )
+
+
+def _answers_request(
+    data: dict[str, Any],
+    repository: str,
+    sha: str | None,
+    pull_request: int | None,
+    target: str | None,
+) -> bool:
+    """Whether the answer is about the repository and the exact commit asked for."""
+    if (
+        not isinstance(data.get("repository"), str)
+        or data["repository"].lower() != repository.lower()
+    ):
+        return False
+    resolved = data.get("sha")
+    if sha is not None:
+        return data.get("source") == "sha" and resolved == sha
+    source = "pull_request_head" if target == "head" else "pull_request_merge_commit"
+    if data.get("source") != source:
+        return False
+    if resolved is None:
+        # The pull request could not be read, so no commit was checked.
+        return data.get("verdict") != "passed"
+    pull = data.get("pull_request")
+    if (
+        not isinstance(pull, dict)
+        or pull.get("number") != pull_request
+        or pull.get("target") != target
+    ):
+        return False
+    return isinstance(resolved, str) and resolved == pull.get(
+        "head_sha" if target == "head" else "merge_commit_sha"
+    )
+
+
 def _status_errors(
-    repository: str, sha: str | None, pull_request: int | None
+    repository: str, sha: str | None, pull_request: int | None, branch: str | None
 ) -> Callable[[int, bytes], CIError | None]:
     """The commit-status route's own error codes, each with this CLI's recovery."""
 
@@ -604,7 +661,7 @@ def _status_errors(
                 code,
                 f"Pull request #{pull_request} in {repository} is not merged, "
                 "so it has no merge commit. "
-                f"Run '{_status_command(repository, None, pull_request, 'head')}' "
+                f"Run '{_status_command(repository, None, pull_request, 'head', branch)}' "
                 "for its head commit.",
             )
         if status_code == 429 and code == "rate_limited":
@@ -644,18 +701,49 @@ def run_status(
     json_output: bool,
 ) -> int:
     """Handle ``celesto ci status``: the verdict for one exact commit."""
+    command = "ci.status"
+    # A closed reader (`| head`) must never turn a non-passing answer or an error into success.
+    exit_code = 1
+    try:
+        exit_code = _status(
+            command,
+            repository=repository,
+            sha=sha,
+            pull_request=pull_request,
+            target=target,
+            branch=branch,
+            json_output=json_output,
+        )
+        sys.stdout.flush()
+        return exit_code
+    except BrokenPipeError:
+        from celesto.cli.main import _suppress_broken_pipe
+
+        _suppress_broken_pipe()
+        return exit_code
+
+
+def _status(
+    command: str,
+    *,
+    repository: str,
+    sha: str | None,
+    pull_request: int | None,
+    target: str | None,
+    branch: str | None,
+    json_output: bool,
+) -> int:
     from _celesto_cloud_api.api.git_hub_actions_on_celesto import (
         commit_status_v1_integrations_github_actions_commit_status_get as endpoint,
     )
     from _celesto_cloud_api.types import UNSET
 
-    command = "ci.status"
     code, data = _run(
         command,
         json_output,
         lambda connection: connection.get(
             endpoint,
-            interpret=_status_errors(repository, sha, pull_request),
+            interpret=_status_errors(repository, sha, pull_request, branch),
             repository=repository,
             sha=sha or UNSET,
             pull_request=pull_request if pull_request is not None else UNSET,
@@ -666,9 +754,10 @@ def run_status(
     if data is None:
         return code
     verdict = data["verdict"]
-    resolved = data.get("sha")
-    # Only an answer about exactly the requested commit may pass.
-    if verdict not in VERDICT_STYLES or (sha is not None and resolved != sha):
+    # Only an answer about exactly the requested repository and commit may pass.
+    if verdict not in VERDICT_STYLES or not _answers_request(
+        data, repository, sha, pull_request, target
+    ):
         return _fail(command, _invalid_response(), json_output=json_output)
     passed = verdict == "passed"
     exit_code = 0 if passed else 1
@@ -677,14 +766,34 @@ def run_status(
         if not passed:
             error = {"code": f"ci_{verdict}", "message": str(data.get("summary") or "")}
             if verdict == "pending":
+                requested = {
+                    "sha": sha,
+                    "pull_request": pull_request,
+                    "target": target,
+                    "branch": branch,
+                }
                 error["recovery"] = (
-                    f"Run '{_status_command(repository, sha, pull_request, target)}' "
+                    f"Run '{_retry_command(repository, data, requested)}' "
                     "again when the checks finish."
                 )
         emit_json(command, exit_code, data=data, error=error)
         return exit_code
     _print_status(data)
     return exit_code
+
+
+def _result_cells(result: dict[str, Any], outcome: str) -> list[str]:
+    """RESULT, FROM and LINK for one check run or commit status."""
+    text = outcome
+    if result.get("conclusion") in {"skipped", "neutral"} and outcome == "passed":
+        text += f" ({result['conclusion']})"
+    if isinstance(result.get("attempts"), int) and result["attempts"] > 1:
+        text += f", run {result['attempts']} times"
+    return [
+        text,
+        _plain(result.get("app") or result.get("kind") or "-"),
+        _plain(result.get("url") or "-"),
+    ]
 
 
 def _print_status(data: dict[str, Any]) -> None:
@@ -723,21 +832,23 @@ def _print_status(data: dict[str, Any]) -> None:
         print()
         table = [["REQUIRED CHECK", "RESULT", "FROM", "LINK"]]
         for entry in required:
-            results = entry.get("results") or []
-            first = results[0] if results else {}
-            result = str(entry.get("outcome") or "")
-            if first.get("conclusion") in {"skipped", "neutral"} and result == "passed":
-                result += f" ({first['conclusion']})"
-            if (first.get("attempts") or 1) > 1:
-                result += f", run {first['attempts']} times"
+            outcome = _plain(entry.get("outcome"))
+            results = [result for result in entry.get("results") or [] if isinstance(result, dict)]
+            # One row when a single result decides the outcome; otherwise each result
+            # gets its own row, outcome and link under the check's overall outcome.
+            if len(results) == 1 and _plain(results[0].get("outcome") or outcome) == outcome:
+                table.append([_plain(entry.get("name")), *_result_cells(results[0], outcome)])
+                continue
             table.append(
                 [
                     _plain(entry.get("name")),
-                    result,
-                    _plain(first.get("app") or first.get("kind") or "-"),
-                    _plain(first.get("url") or "-"),
+                    outcome,
+                    "-" if not results else "",
+                    "-" if not results else "",
                 ]
             )
+            for result in results:
+                table.append(["", *_result_cells(result, _plain(result.get("outcome") or outcome))])
         widths = [max(len(row[i]) for row in table) for i in range(3)]
         for row in table:
             print(

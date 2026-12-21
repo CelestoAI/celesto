@@ -171,10 +171,15 @@ reason:
   so the answer is always about one fixed commit.
 - `--branch` picks whose required checks apply. It defaults to the repository's
   default branch.
-- A required check that ran more than once counts its newest run; the output
-  lists the earlier results. A rule that names an app counts only that app's
-  check runs. A rule for any source needs every check run and commit status of
-  that name to pass.
+- A rerun counts its newest attempt; the output lists the earlier results. The
+  same check in separate workflow runs that disagree is `indeterminate`. A rule
+  that names an app counts only that app's check runs, and a failing commit
+  status of the same name makes it `indeterminate`. A rule for any source needs
+  every check run and commit status of that name to pass. When several results
+  decide a check, each gets its own row, outcome and link.
+- Evidence Celesto can't read completely is `indeterminate`, never `passed`:
+  more rules, check runs or statuses than it reads, or a ruleset that requires
+  workflows.
 - `--pr NUMBER --target head|merged` resolves a pull request to its current head
   commit or to the commit its merge created. It never uses GitHub's test merge
   commit. If the head moves while checks are read, the answer stays about the
@@ -183,7 +188,10 @@ reason:
   `--sha` instead.
 - `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
   `required` with links, `warnings`, `permission` and `links`. A non-passing
-  answer also sets `error.code` to `ci_<verdict>`.
+  answer also sets `error.code` to `ci_<verdict>`; `pending` adds the command
+  to ask again about the same commit and rules.
+- A non-passing answer exits 1 even when the reader closes early
+  (`celesto ci status ... | head -1`).
 
 The repository must run on Celesto CI for your organization; others answer
 `repository_not_found`. Use your dashboard's default API key, as for
