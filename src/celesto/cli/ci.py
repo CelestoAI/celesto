@@ -564,10 +564,14 @@ USAGE_BACKWARDS = "to must not be before from"
 USAGE_TOO_LONG = f"Date range is limited to {USAGE_RANGE_LIMIT_DAYS} days"
 
 
+# Money is sent as a decimal string; a JSON number would already have lost digits.
+# Decimal alone would also take "1_2.3", " 12.3", "-0" or non-ASCII digits.
+_DECIMAL = re.compile(r"[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?")
+
+
 def _decimal_text(value: object) -> object:
-    # Money is sent as a decimal string; a JSON number would already have lost digits.
-    if not isinstance(value, str):
-        raise ValueError("money must be a decimal string")
+    if not isinstance(value, str) or not _DECIMAL.fullmatch(value):
+        raise ValueError("money must be a decimal string such as 12.34")
     return value
 
 
@@ -646,6 +650,25 @@ class _Usage(BaseModel):
     daily: list[_UsageDay]
     by_repository: list[_UsageRepository]
     running_now: list[_UsageRunner]
+
+
+_USAGE_ROWS: dict[str, type[BaseModel]] = {
+    "daily": _UsageDay,
+    "by_repository": _UsageRepository,
+    "running_now": _UsageRunner,
+}
+
+
+def _as_sent(data: dict[str, Any]) -> dict[str, Any]:
+    """The checked fields of a validated answer, written exactly as the server sent them."""
+
+    def checked(item: dict[str, Any], model: type[BaseModel]) -> dict[str, Any]:
+        return {name: item[name] for name in model.model_fields}
+
+    sent = checked(data, _Usage)
+    for name, model in _USAGE_ROWS.items():
+        sent[name] = [checked(row, model) for row in data[name]]
+    return sent
 
 
 def _days_after(day: date, days: int) -> date:
@@ -744,7 +767,7 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
     except ValidationError:
         return _fail(command, _invalid_response(), json_output=json_output)
     if json_output:
-        emit_json(command, 0, data=usage.model_dump(mode="json"))
+        emit_json(command, 0, data=_as_sent(data))
         return 0
     span = f"{usage.from_day.isoformat()} to {usage.to_day.isoformat()} (UTC)"
     if usage.billed_seconds == 0 and not usage.by_repository:

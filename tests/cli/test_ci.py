@@ -1206,6 +1206,16 @@ def test_usage_json_prints_only_the_fields_it_checked(backend: Backend, run: Run
     assert json.loads(run("usage", "--json").output)["data"] == USAGE
 
 
+def test_usage_json_writes_values_exactly_as_sent(backend: Backend, run: Runner) -> None:
+    runner = {**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00.123+00:00"}
+    day = {**USAGE["daily"][0], "estimated_cost_usd": "0.00000001", "note": "dropped"}
+    answer = {**USAGE, "daily": [day], "running_now": [runner]}
+    backend.serve(CI_USAGE, answer)
+    data = json.loads(run("usage", "--json").output)["data"]
+    assert data["running_now"][0]["started_at"] == "2026-12-02T10:00:00.123+00:00"
+    assert data["daily"] == [{key: value for key, value in day.items() if key != "note"}]
+
+
 @pytest.mark.parametrize("args", [("--from", "9999-12-31"), ("--to", "9999-12-31")])
 def test_usage_handles_the_last_representable_day(
     backend: Backend, run: Runner, args: tuple[str, ...]
@@ -1231,6 +1241,9 @@ def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) ->
         {"estimated_cost_usd": "-1"},
         {"estimated_cost_usd": "NaN"},
         {"estimated_cost_usd": "lots"},
+        {"estimated_cost_usd": "1_2.3"},
+        {"estimated_cost_usd": "-0.00"},
+        {"estimated_cost_usd": " 0.35"},
         {"estimated_cost_usd": "1E+31"},
         {"estimated_cost_usd": "0E+999999999999999999"},
         {"billed_seconds": True},
