@@ -75,6 +75,8 @@ class _Connection:
         list_field: str | None = None,
         known: dict[tuple[int, str | None], CIError] | None = None,
         subject: str = "CI jobs",
+        wait: float | None = None,
+        timed_out: CIError | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """GET one CI route.
@@ -83,15 +85,23 @@ class _Connection:
         names a field the answer must carry as a list. ``known`` maps a status
         and the backend's exact ``detail`` text, or ``None`` for any detail, to
         the error to report; ``subject`` names what a refused API key can't read.
+        ``wait`` is how many seconds the server may stay silent once connected,
+        instead of the client's limit; ``timed_out`` is the error to report then.
         """
         if job_id is not None:
             kwargs["job_id"] = job_id
         request = endpoint._get_kwargs(
             x_current_organization=self._transport._organization, **kwargs
         )
+        client = self._transport._client.get_httpx_client()
+        if wait is not None:
+            limits = client.timeout.as_dict()
+            request["timeout"] = httpx.Timeout(**{**limits, "read": wait})
         try:
-            response = self._transport._client.get_httpx_client().request(**request)
+            response = client.request(**request)
         except httpx.TransportError as exc:
+            if timed_out is not None and isinstance(exc, httpx.ReadTimeout):
+                raise timed_out from None
             raise CIError(
                 "cloud_transport_error",
                 f"Could not reach Celesto ({type(exc).__name__}). Check your connection and retry.",
@@ -562,6 +572,10 @@ def run_logs(*, job_id: int, step: int | None, json_output: bool) -> int:
 USAGE_RANGE_LIMIT_DAYS = 92
 USAGE_BACKWARDS = "to must not be before from"
 USAGE_TOO_LONG = f"Date range is limited to {USAGE_RANGE_LIMIT_DAYS} days"
+# A range the backend hasn't added up recently can take over 30 seconds, the
+# client's limit. It then keeps the result for up to 5 minutes, so a retry is
+# usually quick.
+USAGE_WAIT_SECONDS = 60
 
 
 # Money is sent as a decimal string; a JSON number would already have lost digits.
@@ -684,8 +698,13 @@ def _days_after(day: date, days: int) -> date:
     return day + timedelta(days=days) if (date.max - day).days >= days else date.max
 
 
-def _usage_command(first: date, last: date) -> str:
-    return f"celesto ci usage --from {first.isoformat()} --to {last.isoformat()}"
+def _usage_command(first: date | None, last: date | None) -> str:
+    command = "celesto ci usage"
+    if first:
+        command += f" --from {first.isoformat()}"
+    if last:
+        command += f" --to {last.isoformat()}"
+    return command
 
 
 def _runtime(seconds: int) -> str:
@@ -766,6 +785,12 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
             known=known,
             missing=unsupported,
             subject="CI usage",
+            wait=USAGE_WAIT_SECONDS,
+            timed_out=CIError(
+                "ci_usage_timeout",
+                f"Celesto didn't respond for {USAGE_WAIT_SECONDS} seconds. "
+                f"Wait a minute, then run '{_usage_command(from_day, to_day)}' again.",
+            ),
         ),
     )
     if data is None:
