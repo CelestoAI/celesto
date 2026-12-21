@@ -1091,6 +1091,18 @@ FAILED = _answer(
 )
 
 
+def _asked(
+    answer: dict[str, Any],
+    pull_request: int | None = None,
+    target: str | None = None,
+    branch: str | None = None,
+    sha: str | None = None,
+) -> dict[str, Any]:
+    """The answer, echoing the request the CLI made (the backend's `requested`)."""
+    requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
+    return {**answer, "requested": requested}
+
+
 def _by_sha(query: dict[str, str]) -> tuple[int, Any]:
     answers = {POST_MERGE: PASSED, PRE_MERGE: FAILED}
     sha = query.get("sha")
@@ -1164,28 +1176,57 @@ def test_status_refuses_an_answer_about_another_commit(backend: Backend, run: Ru
         == INVALID_RESPONSE
     )
     # Asked for a merge commit, answered about the pull request head: refused.
+    # An answer to another request, even about the same commit: refused.
+    backend.serve(STATUS, _asked(PASSED, sha=PRE_MERGE))
+    assert (
+        _error(run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json"))
+        == INVALID_RESPONSE
+    )
     pull = {"number": 7, "target": "head", "head_sha": POST_MERGE, "merge_commit_sha": None}
     head = {**PASSED, "source": "pull_request_head", "pull_request": pull}
-    backend.serve(STATUS, head)
+    backend.serve(STATUS, _asked(head, 7, "merged"))
     merged = run("status", "--repo", "acme/api", "--pr", "7", "--target", "merged", "--json")
     assert _error(merged) == INVALID_RESPONSE
     # The right target but another commit than the pull request's own.
-    backend.serve(STATUS, {**head, "pull_request": {**pull, "head_sha": PRE_MERGE}})
+    backend.serve(
+        STATUS, _asked({**head, "pull_request": {**pull, "head_sha": PRE_MERGE}}, 7, "head")
+    )
     moved = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
     assert _error(moved) == INVALID_RESPONSE
     # An unresolved answer may not describe another pull request's results.
-    unresolved = {
+    unresolved: dict[str, Any] = {
         **PASSED,
         "verdict": "permission_denied",
+        "summary": "Celesto's GitHub App can't read pull request #7 in acme/api.",
         "sha": None,
         "source": "pull_request_head",
+        "rules": None,
+        "required": [],
+        "permission": {"needed": "pull_requests:read", "reading": "pull request #7"},
     }
-    backend.serve(STATUS, {**unresolved, "pull_request": {**pull, "number": 9}})
+    backend.serve(STATUS, _asked({**unresolved, "pull_request": {**pull, "number": 9}}, 7, "head"))
     other_pr = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
     assert _error(other_pr) == INVALID_RESPONSE
-    backend.serve(STATUS, {**unresolved, "pull_request": None})
+    backend.serve(STATUS, _asked({**unresolved, "pull_request": None}, 9, "head"))
+    asked_other = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
+    assert _error(asked_other) == INVALID_RESPONSE
+    # A real denial says how to check the exact commit instead, with or without --branch.
+    backend.serve(STATUS, _asked({**unresolved, "pull_request": None}, 7, "head"))
     unread = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
-    assert json.loads(unread.output)["error"]["code"] == "ci_permission_denied"
+    assert json.loads(unread.output)["error"] == {
+        "code": "ci_permission_denied",
+        "message": "Celesto's GitHub App can't read pull request #7 in acme/api.",
+        "recovery": "Run 'celesto ci status --repo acme/api --sha <sha>' "
+        "with the full SHA of the commit to check.",
+    }
+    backend.serve(STATUS, _asked({**unresolved, "pull_request": None}, 7, "head", "release"))
+    args = ["--pr", "7", "--target", "head", "--branch", "release"]
+    text = run("status", "--repo", "acme/api", *args)
+    assert (text.exit_code, text.output.splitlines()[-1]) == (
+        1,
+        "Run 'celesto ci status --repo acme/api --sha <sha> --branch release' "
+        "with the full SHA of the commit to check.",
+    )
     # A capitalised repository name is still the same repository.
     backend.serve(STATUS, {**PASSED, "repository": "Acme/API"})
     assert run("status", "--repo", "acme/api", "--sha", POST_MERGE).exit_code == 0
@@ -1204,9 +1245,13 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     pending = _required("tests", "pending", None, 13)
     assert refused({**PASSED, "required": [pending, PASSED["required"][1]]}, *exact)
     # Rules of another branch than --branch asked for.
-    assert refused(PASSED, *exact, "--branch", "release/v2")
+    assert refused(
+        _asked(PASSED, sha=POST_MERGE, branch="release/v2"), *exact, "--branch", "release/v2"
+    )
     released = {**PASSED["rules"], "branch": "release/v2", "branch_source": "requested"}
-    backend.serve(STATUS, {**PASSED, "rules": released})
+    backend.serve(
+        STATUS, _asked({**PASSED, "rules": released}, sha=POST_MERGE, branch="release/v2")
+    )
     assert run("status", "--repo", "acme/api", *exact, "--branch", "release/v2").exit_code == 0
     # A merge commit from a pull request that is not merged.
     pull = {
@@ -1216,7 +1261,9 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
         "head_sha": PRE_MERGE,
         "merge_commit_sha": POST_MERGE,
     }
-    merged = {**PASSED, "source": "pull_request_merge_commit", "pull_request": pull}
+    merged = _asked(
+        {**PASSED, "source": "pull_request_merge_commit", "pull_request": pull}, 7, "merged"
+    )
     by_merge = ("--pr", "7", "--target", "merged")
     assert refused(merged, *by_merge)
     backend.serve(STATUS, {**merged, "pull_request": {**pull, "state": "merged"}})
@@ -1231,16 +1278,20 @@ def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run
     pull = {"number": 8, "target": "head", "head_sha": PRE_MERGE, "merge_commit_sha": None}
     backend.serve(
         STATUS,
-        {
-            **pending,
-            "source": "pull_request_head",
-            "pull_request": pull,
-            "rules": {
-                **pending["rules"],
-                "branch": "release/v2",
-                "branch_source": "pull_request_base",
+        _asked(
+            {
+                **pending,
+                "source": "pull_request_head",
+                "pull_request": pull,
+                "rules": {
+                    **pending["rules"],
+                    "branch": "release/v2",
+                    "branch_source": "pull_request_base",
+                },
             },
-        },
+            8,
+            "head",
+        ),
     )
     by_pr = json.loads(
         run("status", "--repo", "acme/api", "--pr", "8", "--target", "head", "--json").output
@@ -1252,10 +1303,14 @@ def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run
     )
     backend.serve(
         STATUS,
-        {
-            **pending,
-            "rules": {**pending["rules"], "branch": "release v2", "branch_source": "requested"},
-        },
+        _asked(
+            {
+                **pending,
+                "rules": {**pending["rules"], "branch": "release v2", "branch_source": "requested"},
+            },
+            sha=PRE_MERGE,
+            branch="release v2",
+        ),
     )
     args = ["--sha", PRE_MERGE, "--branch", "release v2", "--json"]
     by_sha = json.loads(run("status", "--repo", "acme/api", *args).output)

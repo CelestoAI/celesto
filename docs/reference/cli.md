@@ -171,24 +171,33 @@ reason:
   so the answer is always about one fixed commit.
 - `--branch` picks whose required checks apply. With `--sha` it defaults to the
   repository's default branch; with `--pr`, to the pull request's base branch.
+- A GitHub Actions check counts as GitHub counts it for a required check: only
+  from the latest workflow run of its workflow, and only when that run was
+  triggered by `push`, `pull_request`, `pull_request_review`,
+  `pull_request_target`, `deployment`, `deployment_status` or `merge_group`.
+  A check from a `workflow_dispatch` run, for example, doesn't count, and the
+  output warns.
 - Within one workflow run, the latest run attempt counts (Celesto reads each
   job's attempt with **Actions: read**); the output lists the earlier results.
-  Two jobs with one name, or results Celesto can't order by attempt, that
-  disagree are `indeterminate`, as is the same check in separate workflow runs
-  that disagree. A rule
+  Two jobs with one name, an attempt that reran only some of them, or results
+  Celesto can't order by attempt, that disagree are `indeterminate`, as is the
+  same check in separate workflow runs that disagree. A rule
   that names an app counts only that app's check runs, and a failing commit
   status of the same name makes it `indeterminate`. A rule for any source needs
   every check run and commit status of that name to pass. When several results
   decide a check, each gets its own row, outcome and link.
 - Evidence Celesto can't read completely is `indeterminate`, never `passed`:
   more rules, check runs or statuses than it reads, a list that kept changing
-  while Celesto read it, or a ruleset that requires workflows.
+  while Celesto read it, an entry without its name or ID, or a ruleset that
+  requires workflows. A failure in check runs Celesto couldn't read completely
+  is `indeterminate` too, since a run it didn't read may have replaced it.
 - `--pr NUMBER --target head|merged` resolves a pull request to its current head
   commit or to the commit its merge created. It never uses GitHub's test merge
   commit. If the head moves while checks are read, the answer stays about the
-  commit it read and warns. Celesto's GitHub App does not have **Pull requests:
-  read**, so on a private repository `--pr` answers `permission_denied`; use
-  `--sha` instead.
+  commit it read and warns, as it does if the pull request's base changes.
+  Celesto's GitHub App does not have **Pull requests: read**, so on a private
+  repository `--pr` answers `permission_denied` and prints the `--sha` command
+  to use instead.
 - `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
   `required` with links, `warnings`, `permission` and `links`. A non-passing
   answer also sets `error.code` to `ci_<verdict>`; `pending` adds the command

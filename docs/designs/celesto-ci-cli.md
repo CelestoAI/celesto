@@ -360,18 +360,22 @@ memory, sticky disks, cross-job log search.
 - Why: "no checks" or "checks unreadable" must not read as success.
 - Implementation: `passed`, `failed`, `pending`, `no_run`, `permission_denied`,
   `indeterminate`. GitHub's rules apply: success, neutral and skipped pass
-  (with warnings); within one workflow run the latest run attempt counts
-  (read from the Actions job), and two jobs with one name, runs Celesto can't
+  (with warnings); an Actions check counts only from its workflow's latest run
+  and from events GitHub accepts for required checks; within one workflow run
+  the latest run attempt counts (read from the Actions job) when it reran
+  every job of that name, and two jobs with one name, runs Celesto can't
   order, or the same check in separate workflow runs that disagree are
   unknown; an app-specific rule counts
   only that app's runs, but a failing same-name status makes it unknown; an
   any-source rule needs every check run and status of that name to pass. No
   required checks, a check that never reported while nothing runs, or
-  incomplete evidence is `indeterminate`. JSON sets `error.code` to
+  incomplete evidence (including a failure a run Celesto didn't read may have
+  replaced) is `indeterminate`. JSON sets `error.code` to
   `ci_<verdict>` for every non-passing answer; `pending` adds the command to
   ask again about the same commit and rules. A closed reader never turns a
-  non-passing answer into exit 0. The CLI accepts an answer only for the
-  requested repository, source, commit and `--branch` rules (and, for `--pr`,
+  non-passing answer into exit 0. The CLI accepts an answer only when it
+  echoes the request made, for the requested repository, source, commit and
+  `--branch` rules (and, for `--pr`,
   that pull request's own full head or merge commit, merged for `merged`),
   and a `passed` answer only when every required check it lists passed. Each
   result of a check is printed with its own outcome and link.
@@ -386,8 +390,8 @@ memory, sticky disks, cross-job log search.
   used. If the head moves during the read the answer stays about the commit read
   and warns. Reading a PR needs Pull requests: read (or Contents: read), which
   the Celesto CI App does not request, so on private repositories `--pr`
-  answers `permission_denied` naming `pull_requests:read`. Granting it is an
-  operator decision outside this change.
+  answers `permission_denied` naming `pull_requests:read`, with the `--sha`
+  command as recovery. Granting it is an operator decision outside this change.
 - Tests: PR target CLI test; backend PR head/merged/moving-head tests.
 
 ### D-24: The CLI's API snapshot adds only the commit-status path

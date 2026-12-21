@@ -605,7 +605,7 @@ def _answers_request(
     target: str | None,
     branch: str | None,
 ) -> bool:
-    """Whether the answer is about the repository, commit and branch rules asked for.
+    """Whether the answer is about the request, repository, commit and branch rules asked for.
 
     A passed answer must also show every required check passed: it can't pass
     with no required checks or with one that did not pass.
@@ -614,6 +614,9 @@ def _answers_request(
         not isinstance(data.get("repository"), str)
         or data["repository"].lower() != repository.lower()
     ):
+        return False
+    asked = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
+    if data.get("requested") != asked:
         return False
     if data.get("verdict") == "passed":
         required = data.get("required")
@@ -626,13 +629,12 @@ def _answers_request(
             )
         ):
             return False
-    if branch is not None:
-        rules = data.get("rules")
-        if not isinstance(rules, dict) or rules.get("branch") != branch:
-            return False
+    # Rules are read only for a resolved commit; they must be the --branch rules asked for.
+    rules = data.get("rules")
+    rules_asked = branch is None or (isinstance(rules, dict) and rules.get("branch") == branch)
     resolved = data.get("sha")
     if sha is not None:
-        return data.get("source") == "sha" and resolved == sha
+        return data.get("source") == "sha" and resolved == sha and rules_asked
     source = "pull_request_head" if target == "head" else "pull_request_merge_commit"
     if data.get("source") != source:
         return False
@@ -654,7 +656,8 @@ def _answers_request(
     ):
         return False
     return (
-        isinstance(resolved, str)
+        rules_asked
+        and isinstance(resolved, str)
         and _FULL_SHA.fullmatch(resolved) is not None
         and resolved == pull.get("head_sha" if target == "head" else "merge_commit_sha")
     )
@@ -803,6 +806,13 @@ def _status(
     passed = verdict == "passed"
     exit_code = outcome["exit_code"] = 0 if passed else 1
     recovery = None
+    permission = data["permission"] if isinstance(data.get("permission"), dict) else {}
+    if verdict == "permission_denied" and permission.get("needed") == "pull_requests:read":
+        # Without Pull requests: read, the pull request can't be resolved; the commit can.
+        recovery = (
+            f"Run '{_status_command(repository, '<sha>', None, None, branch)}' "
+            "with the full SHA of the commit to check."
+        )
     if verdict == "pending":
         requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
         recovery = (
