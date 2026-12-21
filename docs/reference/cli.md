@@ -169,8 +169,8 @@ reason:
 
 - `--sha` takes the full 40-character SHA. Branch names and short SHAs are refused,
   so the answer is always about one fixed commit.
-- `--branch` picks whose required checks apply. It defaults to the repository's
-  default branch.
+- `--branch` picks whose required checks apply. With `--sha` it defaults to the
+  repository's default branch; with `--pr`, to the pull request's base branch.
 - A rerun counts its newest attempt; the output lists the earlier results. The
   same check in separate workflow runs that disagree is `indeterminate`. A rule
   that names an app counts only that app's check runs, and a failing commit

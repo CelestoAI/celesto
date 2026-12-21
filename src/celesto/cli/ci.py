@@ -761,24 +761,23 @@ def _status(
         return _fail(command, _invalid_response(), json_output=json_output)
     passed = verdict == "passed"
     exit_code = 0 if passed else 1
+    recovery = None
+    if verdict == "pending":
+        requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
+        recovery = (
+            f"Run '{_retry_command(repository, data, requested)}' again when the checks finish."
+        )
     if json_output:
         error = None
         if not passed:
             error = {"code": f"ci_{verdict}", "message": str(data.get("summary") or "")}
-            if verdict == "pending":
-                requested = {
-                    "sha": sha,
-                    "pull_request": pull_request,
-                    "target": target,
-                    "branch": branch,
-                }
-                error["recovery"] = (
-                    f"Run '{_retry_command(repository, data, requested)}' "
-                    "again when the checks finish."
-                )
+            if recovery:
+                error["recovery"] = recovery
         emit_json(command, exit_code, data=data, error=error)
         return exit_code
     _print_status(data)
+    if recovery:
+        print(recovery)
     return exit_code
 
 

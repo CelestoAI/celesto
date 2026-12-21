@@ -1209,6 +1209,9 @@ def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run
         "again when the checks finish."
     )
     assert backend.requests[-1]["query"]["branch"] == "release v2"
+    # Text output gives the same command.
+    text = run("status", "--repo", "acme/api", "--sha", PRE_MERGE, "--branch", "release v2")
+    assert (text.exit_code, text.output.splitlines()[-1]) == (1, by_sha["error"]["recovery"])
 
 
 def test_status_shows_each_result_of_a_check_with_its_own_outcome(
