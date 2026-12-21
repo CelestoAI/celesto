@@ -366,7 +366,9 @@ memory, sticky disks, cross-job log search.
   (read from the Actions job of that workflow run) when it reran every job of
   that name, and two jobs with one name, runs Celesto can't order, the
   same check in separate workflow runs that disagree, or a finished rerun
-  whose jobs the check-run listing doesn't all include yet are unknown; a
+  whose latest attempt's job list (carried-over jobs included) the check runs
+  don't all match yet are unknown, as is any required check of a job's name
+  the check runs lack; a
   workflow run that is running a rerun, or a newer run that hasn't reported a
   check yet, is pending; an app-specific rule counts
   only that app's runs, but a failing same-name status makes it unknown; an
@@ -385,7 +387,10 @@ memory, sticky disks, cross-job log search.
   reason the request implies (`requested` with `--branch`, else the pull
   request's base or the default branch), and every required check it lists
   passed in every result, each backed by its own evidence (a completed check
-  run with a passing conclusion, or a commit status in state success). Pull
+  run with a passing conclusion, or a commit status in state success; only
+  check runs for a check required from one app), and every required check is
+  named and the rules branch isn't blank. `indeterminate`, like `pending`,
+  prints the command to ask again. Pull
   request numbers must be JSON integers: `true` is not pull request 1. Each
   result of a check is printed with its own outcome and link.
 - Tests: one CLI test per non-passing verdict; backend rule tests.

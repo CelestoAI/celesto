@@ -179,21 +179,26 @@ reason:
   output warns. A workflow's latest run is its highest run number. While that
   run is still running, a required check only an earlier run reported is
   `pending`.
-- Within one workflow run, the latest run attempt counts (Celesto reads each
-  job's attempt with **Actions: read**, at most 20 jobs per answer); the
-  output lists the earlier results. While a workflow run is running a rerun,
-  its checks are `pending`.
-  Two jobs with one name, an attempt that reran only some of them, or results
-  Celesto can't order by attempt, that disagree are `indeterminate`, as is the
-  same check in separate workflow runs that disagree. A rule
+- Within one workflow run, the latest run attempt counts; the output lists the
+  earlier results. For a finished rerun, Celesto reads GitHub's list of that
+  attempt's jobs (**Actions: read**, for up to 10 workflow runs per answer),
+  which includes jobs carried over from earlier attempts. A job that list
+  shows but the check runs don't yet, or that disagrees with its check run, makes
+  that run's checks, and any required check of its name, `indeterminate`.
+  Elsewhere Celesto looks up each job's attempt, at most 20 lookups per answer.
+  While a workflow run is running a rerun, its checks are `pending`.
+  Two jobs with one name in the latest attempt, or results Celesto can't order
+  by attempt, that disagree are `indeterminate`, as is the same check in
+  separate workflow runs that disagree. A rule
   that names an app counts only that app's check runs, and a failing commit
   status of the same name makes it `indeterminate`. A rule for any source needs
   every check run and commit status of that name to pass. When several results
   decide a check, each gets its own row, outcome and link.
 - Evidence Celesto can't read completely is `indeterminate`, never `passed`:
   more rules, check runs or statuses than it reads, a list that kept changing
-  while Celesto read it, an entry without its name or ID, or a ruleset that
-  requires workflows. A failure in check runs or statuses Celesto couldn't
+  while Celesto read it, workflow runs, commit statuses or required checks
+  that changed while it read the checks, an entry without its name or ID, or a
+  ruleset that requires workflows. A failure in check runs or statuses Celesto couldn't
   read completely is `indeterminate` too, since a result it didn't read may
   have replaced it.
 - `--pr NUMBER --target head|merged` resolves a pull request to its current head
@@ -205,17 +210,18 @@ reason:
   to use instead.
 - `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
   `required` with links, `warnings`, `permission` and `links`. A non-passing
-  answer also sets `error.code` to `ci_<verdict>`; `pending` adds the command
-  to ask again about the same commit and rules.
+  answer also sets `error.code` to `ci_<verdict>`; `pending` and
+  `indeterminate` add the command to ask again about the same commit and rules.
 - A non-passing answer exits 1 even when the reader closes early
   (`celesto ci status ... | head -1`).
 - If GitHub takes more than 20 seconds to answer, the command fails with
   `github_timeout` and prints the same command to run again in a minute.
   Rate limits (`rate_limited`, `github_rate_limited`) print the same command
   with when to run it again.
-- The CLI accepts `passed` only when every required check's results show it:
-  a finished check run that ended success, neutral or skipped, or a commit
-  status in state success, and the answer names the branch whose rules it
+- The CLI accepts `passed` only when every required check is named and its
+  results show it passed: a finished check run that ended success, neutral or
+  skipped, or a commit status in state success (only check runs for a check
+  required from one app). The answer must also name the branch whose rules it
   read. Any other answer is `cloud_invalid_response`.
 
 The repository must run on Celesto CI for your organization; others answer

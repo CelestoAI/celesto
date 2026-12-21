@@ -1342,11 +1342,19 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
         assert refused({**PASSED, "required": [claimed, PASSED["required"][1]]}, *exact), (
             contradiction
         )
+    # A check required from any app may pass on a commit status; one required from an app may not,
+    # since GitHub doesn't say which app posted a status.
     status_pass = {**shown, "kind": "status", "app": None, "status": "success", "conclusion": None}
-    backend.serve(
-        STATUS, {**PASSED, "required": [{**tests, "results": [status_pass]}, PASSED["required"][1]]}
-    )
+    by_status = {**tests, "results": [status_pass]}
+    assert refused({**PASSED, "required": [by_status, PASSED["required"][1]]}, *exact)
+    any_app = {**by_status, "app_id": None}
+    backend.serve(STATUS, {**PASSED, "required": [any_app, PASSED["required"][1]]})
     assert run("status", "--repo", "acme/api", *exact).exit_code == 0
+    # A required check without a name or with an app id GitHub never uses, or a blank rules branch.
+    for entry in ({**tests, "name": " "}, {**tests, "name": None}, {**tests, "app_id": True}):
+        unnamed = {**PASSED, "required": [entry, PASSED["required"][1]]}
+        assert refused(unnamed, *exact), entry
+    assert refused({**PASSED, "rules": {**PASSED["rules"], "branch": "  "}}, *exact)
 
 
 def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run: Runner) -> None:
@@ -1513,11 +1521,12 @@ def test_status_exits_non_zero_unless_ci_passed(
     payload = json.loads(result.output)
     assert (result.exit_code, payload["ok"], payload["data"]) == (1, False, answer)
     expected: dict[str, Any] = {"code": code, "message": f"Why it is {verdict}."}
+    again = f"celesto ci status --repo acme/api --sha {POST_MERGE} --branch main"
     if verdict == "pending":
-        expected["recovery"] = (
-            f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE} --branch main' "
-            "again when the checks finish."
-        )
+        expected["recovery"] = f"Run '{again}' again when the checks finish."
+    if verdict == "indeterminate":
+        expected["recovery"] = f"Run '{again}' again in a minute."
+        assert human.output.splitlines()[-1] == expected["recovery"]
     assert payload["error"] == expected
 
 

@@ -635,7 +635,7 @@ def _answers_request(
             not isinstance(rules, dict)
             or rules.get("status") != "ok"
             or not isinstance(rules.get("branch"), str)
-            or not rules["branch"]
+            or not rules["branch"].strip()
             or rules.get("branch_source") != branch_source
             or not isinstance(required, list)
             or not required
@@ -692,11 +692,21 @@ _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 
 def _required_passed(entry: Any) -> bool:
-    """A required check that passed, by its outcome and the evidence of each of its results."""
+    """A named required check that passed, by its outcome and the evidence of each of its results.
+
+    A check required from one app passes only on that app's check runs:
+    GitHub doesn't say which app posted a commit status.
+    """
     if not isinstance(entry, dict) or entry.get("outcome") != "passed":
         return False
-    results = entry.get("results")
-    return isinstance(results, list) and bool(results) and all(map(_result_passed, results))
+    name, app_id, results = entry.get("name"), entry.get("app_id"), entry.get("results")
+    if not isinstance(name, str) or not name.strip():
+        return False
+    if app_id is not None and (type(app_id) is not int or app_id < 1):
+        return False
+    if not isinstance(results, list) or not results or not all(map(_result_passed, results)):
+        return False
+    return app_id is None or all(result.get("kind") == "check_run" for result in results)
 
 
 def _result_passed(result: Any) -> bool:
@@ -881,11 +891,14 @@ def _status(
             f"Run '{_status_command(repository, '<sha>', None, None, branch)}' "
             "with the full SHA of the commit to check."
         )
+    requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
     if verdict == "pending":
-        requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
         recovery = (
             f"Run '{_retry_command(repository, data, requested)}' again when the checks finish."
         )
+    if verdict == "indeterminate":
+        # The summary says what is missing; GitHub may list it in a minute.
+        recovery = f"Run '{_retry_command(repository, data, requested)}' again in a minute."
     if json_output:
         error = None
         if not passed:
