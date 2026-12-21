@@ -1,4 +1,4 @@
-"""Handlers for ``celesto ci``: Celesto CI jobs, logs and machine sizes."""
+"""Handlers for ``celesto ci``: Celesto CI jobs, logs, machine sizes and billed usage."""
 
 from __future__ import annotations
 
@@ -7,11 +7,14 @@ import os
 import shlex
 import sys
 from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from functools import wraps
 from types import ModuleType
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
+from pydantic import BaseModel, Field, StrictInt, StrictStr, ValidationError
 from rich.table import Table
 from rich.text import Text
 
@@ -60,12 +63,16 @@ class _Connection:
         job_id: int | None = None,
         missing: CIError | None = None,
         list_field: str | None = None,
+        known: dict[tuple[int, str | None], CIError] | None = None,
+        subject: str = "CI jobs",
         **kwargs: Any,
     ) -> dict[str, Any]:
         """GET one CI route.
 
         ``missing`` replaces the job-not-found error for a 404; ``list_field``
-        names a field the answer must carry as a list.
+        names a field the answer must carry as a list. ``known`` maps a status
+        and the backend's exact ``detail`` text, or ``None`` for any detail, to
+        the error to report; ``subject`` names what a refused API key can't read.
         """
         if job_id is not None:
             kwargs["job_id"] = job_id
@@ -83,7 +90,9 @@ class _Connection:
             raise missing
         # The client follows no redirects, so a 3xx is an answer we can't use, not data.
         if not 200 <= response.status_code < 300:
-            raise _api_error(response.status_code, response.content, job_id=job_id)
+            raise _api_error(
+                response.status_code, response.content, job_id=job_id, known=known, subject=subject
+            )
         try:
             body = response.json()
         except ValueError:
@@ -111,7 +120,14 @@ GITHUB_ACCESS_DENIED = "GitHub access is unavailable. Check the App installation
 GITHUB_UNAVAILABLE = "GitHub is unavailable. Try again."
 
 
-def _api_error(status_code: int, content: bytes, *, job_id: int | None = None) -> CIError:
+def _api_error(
+    status_code: int,
+    content: bytes,
+    *,
+    job_id: int | None = None,
+    known: dict[tuple[int, str | None], CIError] | None = None,
+    subject: str = "CI jobs",
+) -> CIError:
     # Interpret only known statuses and public error codes; never print
     # arbitrary server text, which can echo credentials.
     if status_code == 404 and job_id is not None:
@@ -124,6 +140,10 @@ def _api_error(status_code: int, content: bytes, *, job_id: int | None = None) -
     except (ValueError, RecursionError):
         body = None
     detail = body.get("detail") if isinstance(body, dict) else None
+    if known and isinstance(detail, str) and (status_code, detail) in known:
+        return known[(status_code, detail)]
+    if known and (status_code, None) in known:
+        return known[(status_code, None)]
     code = detail.get("error_code") if isinstance(detail, dict) else None
     # CELESTO_API_KEY wins over the stored login, so logging in again
     # cannot replace a key that came from the environment.
@@ -131,10 +151,10 @@ def _api_error(status_code: int, content: bytes, *, job_id: int | None = None) -
     if status_code == 403 and code == "api_key_endpoint_not_allowed":
         return CIError(
             code,
-            "This API key can't read CI jobs. Set CELESTO_API_KEY to your dashboard's "
+            f"This API key can't read {subject}. Set CELESTO_API_KEY to your dashboard's "
             "default API key, or unset it and run 'celesto auth login'."
             if from_environment
-            else "This API key can't read CI jobs. "
+            else f"This API key can't read {subject}. "
             "Run 'celesto auth login' with your dashboard's default API key.",
         )
     if status_code == 502 and detail == GITHUB_ACCESS_DENIED:
@@ -523,4 +543,159 @@ def run_logs(*, job_id: int, step: int | None, json_output: bool) -> int:
             print(line.get("text", ""))
     for warning in data["warnings"]:
         console_stderr().print(Text(warning, style="yellow"))
+    return 0
+
+
+# The backend's exact 422 texts (usage_spend_service.py). Its 503s (history
+# being prepared, prices unavailable) reach clients as a generic
+# "Service temporarily unavailable", so every 503 reads as unavailable.
+USAGE_RANGE_LIMIT_DAYS = 92
+USAGE_BACKWARDS = "to must not be before from"
+USAGE_TOO_LONG = f"Date range is limited to {USAGE_RANGE_LIMIT_DAYS} days"
+
+_USD = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+_SECONDS = Annotated[StrictInt, Field(ge=0)]
+
+
+class _UsageAmount(BaseModel):
+    seconds: _SECONDS
+    estimated_cost_usd: _USD
+
+
+class _UsageDay(_UsageAmount):
+    day: date
+
+
+class _UsageRepository(_UsageAmount):
+    repository: StrictStr | None
+
+
+class _UsageRunner(BaseModel):
+    size_id: StrictStr
+    started_at: datetime
+    hourly_cost_usd: _USD
+    accrued_cost_usd: _USD
+
+
+class _Usage(BaseModel):
+    """What the text output reads; ``--json`` prints the backend's answer unchanged."""
+
+    from_day: date
+    to_day: date
+    billed_seconds: _SECONDS
+    estimated_cost_usd: _USD
+    daily: list[_UsageDay]
+    by_repository: list[_UsageRepository]
+    running_now: list[_UsageRunner]
+
+
+def _usage_command(first: date, last: date) -> str:
+    return f"celesto ci usage --from {first.isoformat()} --to {last.isoformat()}"
+
+
+def _runtime(seconds: int) -> str:
+    """Whole seconds as the dashboard's Usage page writes them."""
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60}s"
+    return f"{seconds // 3600}h {seconds % 3600 // 60}m"
+
+
+def _usd(amount: Decimal) -> str:
+    """Dollars and cents as the dashboard's Usage page writes them; --json keeps every digit."""
+    if 0 < amount < Decimal("0.01"):
+        return "<$0.01"
+    return f"${amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,}"
+
+
+@_handler("ci.usage")
+def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) -> int:
+    """Handle ``celesto ci usage``: billed CI runtime and its estimated cost for a UTC day range."""
+    from _celesto_cloud_api.api.billing import get_ci_usage_v1_billing_usage_ci_get as endpoint
+    from _celesto_cloud_api.types import UNSET
+
+    command = "ci.usage"
+    today = datetime.now(UTC).date()
+    last = to_day or today
+    # The backend fills a missing --to with today and a missing --from with the
+    # first of the --to month, so only these two ranges can be refused.
+    backwards = (
+        f"--from {from_day} is after --to {to_day}. Run '{_usage_command(to_day, from_day)}'."
+        if from_day and to_day
+        else f"--from {from_day} is after today ({today}, UTC). "
+        "Run 'celesto ci usage' for this month so far."
+    )
+    first = from_day or last.replace(day=1)
+    longest = first + timedelta(days=USAGE_RANGE_LIMIT_DAYS - 1)
+    unavailable = "CI usage is temporarily unavailable. Retry in a few minutes."
+    known: dict[tuple[int, str | None], CIError] = {
+        (422, USAGE_BACKWARDS): CIError("invalid_date_range", backwards),
+        (422, USAGE_TOO_LONG): CIError(
+            "date_range_too_long",
+            f"A range can cover at most {USAGE_RANGE_LIMIT_DAYS} days. "
+            f"Run '{_usage_command(first, longest)}', then the rest as a second range.",
+        ),
+        (503, None): CIError("ci_usage_unavailable", unavailable),
+    }
+    unsupported = CIError(
+        "ci_usage_unsupported",
+        "This Celesto server doesn't report CI usage yet. "
+        "See CI usage on the dashboard's Usage page.",
+    )
+
+    code, data = _run(
+        command,
+        json_output,
+        lambda connection: connection.get(
+            endpoint,
+            from_=from_day or UNSET,
+            to=to_day or UNSET,
+            known=known,
+            missing=unsupported,
+            subject="CI usage",
+        ),
+    )
+    if data is None:
+        return code
+    try:
+        usage = _Usage.model_validate(data)
+    except ValidationError:
+        return _fail(command, _invalid_response(), json_output=json_output)
+    if json_output:
+        emit_json(command, 0, data=data)
+        return 0
+    span = f"{usage.from_day.isoformat()} to {usage.to_day.isoformat()} (UTC)"
+    if usage.billed_seconds == 0 and not usage.by_repository:
+        print(f"No billed CI runtime from {span}.")
+    else:
+        print(f"CI usage from {span}")
+        print(f"Billed runtime:  {_runtime(usage.billed_seconds)}")
+        print(f"Estimated cost:  {_usd(usage.estimated_cost_usd)}")
+        rows = [
+            [
+                row.repository or "Unattributed CI usage",
+                _runtime(row.seconds),
+                _usd(row.estimated_cost_usd),
+            ]
+            for row in usage.by_repository
+        ]
+        header = ["REPOSITORY", "RUNTIME", "ESTIMATED COST"]
+        widths = [max(len(row[i]) for row in [header, *rows]) for i in range(len(header))]
+        print()
+        for row in [header, *rows]:
+            print(f"{row[0]:<{widths[0]}}  {row[1]:>{widths[1]}}  {row[2]:>{widths[2]}}")
+    if usage.running_now:
+        count = len(usage.running_now)
+        print()
+        print(
+            f"Running now: {count} CI runner{'s' if count != 1 else ''} on a job. "
+            "Shown live and never added to the totals."
+        )
+    print()
+    print(
+        "Runners are billed only while they run a job. Totals update about every 15 minutes "
+        "and are estimates before credit, not an invoice."
+    )
+    print("Daily figures: add --json. Credit balance: celesto billing balance")
     return 0
