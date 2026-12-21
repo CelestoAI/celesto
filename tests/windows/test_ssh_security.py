@@ -637,15 +637,16 @@ async def test_refresh_accepts_new_console_key_only_after_restart(
     old = paramiko.RSAKey.generate(1024)
     console.write_text(f"CELESTO_SSH_HOST_KEY {old.get_name()} {old.get_base64()}\n")
     config = SimpleNamespace(guest_os=GuestOS.ALPINE, env_vars={}, workspace_mounts=[])
-    vm._info = cast(VMInfo, SimpleNamespace(status=VMState.RUNNING, config=config, pid=100))
+    previous = SimpleNamespace(status=VMState.RUNNING, config=config, pid=100)
     running = SimpleNamespace(status=VMState.RUNNING, config=config, pid=200)
     stopped = SimpleNamespace(status=VMState.STOPPED, config=config, pid=None)
-    refreshed = {"external": running, "same_boot": vm._info}.get(start_mode, stopped)
+    # Local starts must discard the pin themselves, without a preceding PID refresh.
+    vm._info = cast(VMInfo, stopped if start_mode in {"sync", "async"} else previous)
     vm._sdk = cast(
         CelestoManager,
         SimpleNamespace(
             data_dir=tmp_path,
-            get=Mock(return_value=refreshed),
+            get=Mock(return_value=previous if start_mode == "same_boot" else running),
             start=Mock(return_value=running),
             async_start=AsyncMock(return_value=running),
         ),
@@ -656,11 +657,12 @@ async def test_refresh_accepts_new_console_key_only_after_restart(
         vm._control_channel = vm._ssh
         key = " ".join(known.read_text().split()[1:])
         console.write_text(f"CELESTO_SSH_HOST_KEY {key}\n")
-        vm.refresh()
         if start_mode == "async":
             await vm.async_start()
         elif start_mode == "sync":
             vm.start()
+        else:
+            vm.refresh()
         try:
             errors: list[str] = []
             connected = vm._attempt_ssh_candidates(

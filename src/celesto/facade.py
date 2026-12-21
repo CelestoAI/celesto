@@ -3707,7 +3707,7 @@ modprobe 9pnet_virtio""".strip()
         """Refresh the cached VMInfo from the state store."""
         info = self._sdk.get(self._vm_id)
         # Another handle may have restarted this VM at the same SSH endpoint.
-        if self._ssh is not None and info.pid != self._info.pid:
+        if getattr(self, "_ssh", None) is not None and info.pid != self._info.pid:
             self._reset_runtime_state()
         self._info = info
 
