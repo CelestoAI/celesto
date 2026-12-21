@@ -929,6 +929,7 @@ def _answers_request(
     if (
         not isinstance(data.get("repository"), str)
         or data["repository"].lower() != repository.lower()
+        or not _links_agree(data, data["repository"])
     ):
         return False
     asked = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
@@ -962,7 +963,12 @@ def _answers_request(
     rules_asked = branch is None or (isinstance(rules, dict) and rules.get("branch") == branch)
     resolved = data.get("sha")
     if sha is not None:
-        return data.get("source") == "sha" and resolved == sha and rules_asked
+        return (
+            data.get("source") == "sha"
+            and resolved == sha
+            and rules_asked
+            and data.get("pull_request") is None
+        )
     source = "pull_request_head" if target == "head" else "pull_request_merge_commit"
     if data.get("source") != source:
         return False
@@ -1008,34 +1014,55 @@ _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 
 _OUTCOMES = ("passed", "failed", "pending", "unknown")
+# The backend lists at most this many checks, required ones first, and counts the rest left out.
+_MAX_LISTED_CHECKS = 100
+_RULESET_SOURCE = re.compile(r"ruleset ([1-9][0-9]*)")
 
 
 def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
-    """A passed answer's checks and counts agree with it and with its required checks.
+    """A passed answer's checks, counts and rules agree with it and with its required checks.
 
-    Every check marked required passed by its own evidence and is one a
-    required check counts (its name, and its app when the rule names one);
-    every required check is among them unless some checks were left out; and
-    the counts add up to the checks listed, at least one of them passing.
+    A listed check is marked required exactly when a required check counts it
+    (its name, and its app when the rule names one), and then passed by its
+    own evidence; the required ones come first. Every required check is among
+    them, unless a full list of required checks left some out. The counts are
+    at least what is listed, by outcome and by kind, exactly so when nothing
+    was left out, with at least one check passing; and every required check
+    comes from a ruleset or the branch protection the rules name.
     """
     checks, counts, omitted = data.get("checks"), data.get("counts"), data.get("checks_omitted")
     if not isinstance(checks, list) or not isinstance(counts, dict) or type(omitted) is not int:
         return False
-    if omitted < 0 or not all(isinstance(check, dict) for check in checks):
+    if omitted < 0 or (omitted and len(checks) != _MAX_LISTED_CHECKS):
+        return False
+    if not all(isinstance(check, dict) for check in checks):
+        return False
+    marked = [check.get("required") is True for check in checks]
+    if any(later and not earlier for earlier, later in zip(marked, marked[1:], strict=False)):
         return False
     tally = dict.fromkeys(_OUTCOMES, 0)
+    kinds = {"check_run": 0, "status": 0}
     for check in checks:
-        if check.get("outcome") not in tally:
-            return False
-        tally[check["outcome"]] += 1
-        if check.get("required") is not False and not (
-            check.get("required") is True
-            and _result_passed(check)
-            and any(_counts_for(entry, check) for entry in required)
+        attempts = check.get("attempts")
+        if (
+            check.get("outcome") not in tally
+            or check.get("kind") not in kinds
+            or type(attempts) is not int
+            or not 1 <= attempts <= (1 if check["kind"] == "status" else attempts)
+            or type(check.get("required")) is not bool
         ):
             return False
+        counted = any(_counts_for(entry, check) for entry in required)
+        if check["required"] != counted or (counted and not _result_passed(check)):
+            return False
+        # One no rule counts but that may be a pinned check's app's (a commit status, or a check
+        # run that names no app, with its name) passed too: otherwise it can't be ruled out.
+        if any(_maybe_from(entry, check) for entry in required) and not _result_passed(check):
+            return False
+        tally[check["outcome"]] += 1
+        kinds[check["kind"]] += attempts
     numbers: dict[str, int] = {}
-    for key in ("contexts", *_OUTCOMES):
+    for key in ("contexts", "check_runs", "statuses", *_OUTCOMES):
         number = counts.get(key)
         if type(number) is not int or number < 0:
             return False
@@ -1044,12 +1071,108 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
         return False
     if sum(numbers[outcome] for outcome in _OUTCOMES) != numbers["contexts"]:
         return False
-    if omitted:
-        return True
-    return all(numbers[outcome] == tally[outcome] for outcome in _OUTCOMES) and all(
-        any(check.get("required") is True and _counts_for(entry, check) for check in checks)
+    shown = {**tally, "check_runs": kinds["check_run"], "statuses": kinds["status"]}
+    for key, value in shown.items():
+        if numbers[key] < value or (not omitted and numbers[key] != value):
+            return False
+    every = not omitted or not all(marked)
+    if every and not all(
+        any(check["required"] and _counts_for(entry, check) for check in checks)
         for entry in required
+    ):
+        return False
+    return _sources_agree(data, required)
+
+
+def _maybe_from(entry: dict[str, Any], check: dict[str, Any]) -> bool:
+    """Whether a check a rule pinned to one app doesn't count may still be that app's: GitHub
+    doesn't say which app posted a commit status, and this check run names no app."""
+    name, shown = entry.get("name"), check.get("name")
+    if entry.get("app_id") is None or not isinstance(name, str) or not isinstance(shown, str):
+        return False
+    if check.get("kind") == "status":
+        return shown.lower() == name[:255].lower()
+    return check.get("app_id") is None and shown == name[:255]
+
+
+def _sources_agree(data: dict[str, Any], required: list[Any]) -> bool:
+    """Each required check comes from a ruleset or the classic branch protection the rules name."""
+    rules: dict[str, Any] = data["rules"] if isinstance(data.get("rules"), dict) else {}
+    rulesets, protected = rules.get("rulesets"), rules.get("branch_protection")
+    if not isinstance(rulesets, list) or type(protected) is not bool:
+        return False
+    for entry in required:
+        sources = entry.get("sources")
+        if not isinstance(sources, list) or not sources:
+            return False
+        for source in sources:
+            ruleset = _RULESET_SOURCE.fullmatch(source) if isinstance(source, str) else None
+            if not (
+                (source == "branch protection" and protected)
+                or (ruleset is not None and int(ruleset.group(1)) in rulesets)
+            ):
+                return False
+    return True
+
+
+def _links_agree(data: dict[str, Any], repository: str) -> bool:
+    """Every GitHub link in the answer is this repository's: its commit and checks pages for the
+    commit answered, its pull request's page, and each check run's page (names ignoring case)."""
+    page = f"https://github.com/{repository}".lower()
+    links, resolved = data.get("links"), data.get("sha")
+    if not isinstance(links, dict) or set(links) != {"commit", "checks"}:
+        return False
+    for key, path in (("commit", f"/commit/{resolved}"), ("checks", f"/commit/{resolved}/checks")):
+        link = links[key]
+        if link is not None and not (
+            isinstance(resolved, str) and isinstance(link, str) and link.lower() == page + path
+        ):
+            return False
+    pull = data.get("pull_request")
+    if (
+        isinstance(pull, dict)
+        and pull.get("url") is not None
+        and (
+            not isinstance(pull["url"], str)
+            or pull["url"].lower() != f"{page}/pull/{pull.get('number')}"
+        )
+    ):
+        return False
+    run_page = re.compile(re.escape(page) + r"/runs/[1-9][0-9]*")
+    entries: list[Any] = data["required"] if isinstance(data.get("required"), list) else []
+    results = [
+        result
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("results"), list)
+        for result in entry["results"]
+    ]
+    listed: list[Any] = data["checks"] if isinstance(data.get("checks"), list) else []
+    return all(
+        not isinstance(item, dict)
+        or item.get("kind") != "check_run"
+        or item.get("url") is None
+        or (isinstance(item["url"], str) and run_page.fullmatch(item["url"].lower()) is not None)
+        for item in [*results, *listed]
     )
+
+
+def _unicode(value: Any) -> bool:
+    """Whether every text in the answer can be written as UTF-8 (JSON can carry a lone surrogate,
+    which can't). Walked without recursion: JSON can nest deeper than Python calls can."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode()
+            except UnicodeEncodeError:
+                return False
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return True
 
 
 def _counts_for(entry: dict[str, Any], check: dict[str, Any]) -> bool:
@@ -1271,7 +1394,8 @@ def _status(
     verdict = data.get("verdict")
     # Only an answer about exactly the requested repository and commit may pass.
     if (
-        not isinstance(verdict, str)
+        not _unicode(data)
+        or not isinstance(verdict, str)
         or verdict not in VERDICT_STYLES
         or not _answers_request(data, repository, sha, pull_request, target, branch)
     ):

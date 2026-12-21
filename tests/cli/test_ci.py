@@ -1505,9 +1505,10 @@ def _answer(
         "counts": _counts(checks),
         "permission": None,
         "warnings": [],
+        # The backend links a commit only once it resolved one.
         "links": {
-            "commit": f"https://github.com/acme/api/commit/{sha}",
-            "checks": f"https://github.com/acme/api/commit/{sha}/checks",
+            "commit": f"https://github.com/acme/api/commit/{sha}" if sha else None,
+            "checks": f"https://github.com/acme/api/commit/{sha}/checks" if sha else None,
         },
         "checked_at": "2026-12-21T10:00:00Z",
         "note": NOT_DEPLOYMENT,
@@ -1660,6 +1661,7 @@ def test_status_refuses_an_answer_about_another_commit(backend: Backend, run: Ru
         "rules": None,
         "required": [],
         "permission": {"needed": "pull_requests:read", "reading": "pull request #7"},
+        "links": {"commit": None, "checks": None},
     }
     backend.serve(STATUS, _asked({**unresolved, "pull_request": {**pull, "number": 9}}, 7, "head"))
     other_pr = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
@@ -1833,15 +1835,37 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
         (None, counts),
     ):
         assert refused({**PASSED, "checks": checks, "counts": counted}, *exact), (checks, counted)
+    # The backend lists 100 checks, required ones first, and counts the ones it left out.
+    pad = [{**listed, "name": f"docs-{n}", "app_id": 999, "required": False} for n in range(98)]
+    full = [listed, built, *pad]
+
+    def left_out(checks: list[dict[str, Any]], **changed: int) -> dict[str, Any]:
+        counted = _counts(checks)
+        counted.update(
+            contexts=counted["contexts"] + 1,
+            passed=counted["passed"] + 1,
+            check_runs=counted["check_runs"] + 1,
+        )
+        return {**PASSED, "checks": checks, "checks_omitted": 1, "counts": {**counted, **changed}}
+
+    backend.serve(STATUS, left_out(full))
+    assert run("status", "--repo", "acme/api", *exact).exit_code == 0
     # Each rule on its own: counts that add up but don't match the outcomes listed, a required check
-    # not among the checks, and with checks left out, too few contexts, counts that don't add up,
-    # or a check marked required that no required check counts.
+    # not among the checks; and with checks left out, a list that isn't full, too few contexts,
+    # counts that don't add up or are below the checks listed, a required check listed after
+    # another or not at all, or a check marked required that no required check counts.
     for answer in (
         {**PASSED, "counts": {**counts, "passed": 1, "failed": 1}},
         {**PASSED, "checks": [listed], "counts": {**counts, "contexts": 1, "passed": 1}},
-        {**PASSED, "checks_omitted": 1},
-        {**PASSED, "checks": [listed], "checks_omitted": 1, "counts": {**counts, "failed": 1}},
-        {**PASSED, "checks": [{**listed, "app_id": 999}], "checks_omitted": 1},
+        left_out(full[:99]),
+        left_out(full, contexts=100),
+        left_out(full, failed=1),
+        left_out(full, passed=99, failed=2),
+        left_out(full, check_runs=99),
+        left_out(full, contexts=102, passed=_counts(full)["passed"] + 2),
+        left_out([listed, *pad, built]),
+        left_out([listed, *pad, {**pad[0], "name": "docs-98"}]),
+        left_out([{**listed, "app_id": 999}, built, *pad]),
     ):
         assert refused(answer, *exact), answer
     assert refused({**PASSED, "checks_omitted": -1}, *exact)
@@ -1859,11 +1883,10 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     # A failing check no rule requires doesn't contradict a pass; checks left out of the list count.
     optional = {**listed, "name": "docs", "outcome": "failed", "conclusion": "failure"}
     optional["required"] = False
-    failing = {**counts, "contexts": 3, "failed": 1}
-    backend.serve(STATUS, {**PASSED, "checks": [listed, built, optional], "counts": failing})
+    with_optional = [listed, built, optional]
+    backend.serve(STATUS, {**PASSED, "checks": with_optional, "counts": _counts(with_optional)})
     assert run("status", "--repo", "acme/api", *exact).exit_code == 0
-    left_out = {**PASSED, "checks": [listed], "checks_omitted": 1}
-    backend.serve(STATUS, left_out)
+    backend.serve(STATUS, left_out([listed, built, *pad[:-1], optional]))
     assert run("status", "--repo", "acme/api", *exact).exit_code == 0
     # A required check without a name or with an app id GitHub never uses, or a blank rules branch.
     for entry in ({**tests, "name": " "}, {**tests, "name": None}, {**tests, "app_id": True}):
@@ -2315,3 +2338,63 @@ def test_status_runs_as_the_installed_command(backend: Backend, tmp_path: Path) 
     )  # fmt: skip
     assert (passed.returncode, passed.stdout.splitlines()[0]) == (0, "CI: passed"), passed.stderr
     assert (failed.returncode, json.loads(failed.stdout)["data"]["verdict"]) == (1, "failed")
+
+
+def test_status_refuses_a_pass_its_own_checks_counts_rules_or_links_contradict(
+    backend: Backend, run: Runner
+) -> None:
+    def refused(answer: dict[str, Any]) -> bool:
+        backend.serve(STATUS, answer)
+        return _error(run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")) == (
+            INVALID_RESPONSE
+        )
+
+    checks = PASSED["checks"]
+    tests = checks[0]
+    # A failing result of a required check's name and app that the answer doesn't mark required.
+    unmarked = [*checks, {**tests, "outcome": "failed", "conclusion": "failure", "required": False}]
+    # A failing commit status or check run named like a check required from one app: GitHub doesn't
+    # say which app posted the status, and the run names no app, so either may be that app's.
+    status = {**tests, "kind": "status", "name": "TESTS", "app_id": None, "app": None}
+    status.update(status="failure", conclusion=None, outcome="failed", required=False)
+    appless = {**tests, "app_id": None, "app": None, "outcome": "failed", "conclusion": "failure"}
+    # A passing result a required check counts that the answer doesn't mark required either.
+    passing = [*checks, {**tests, "url": "https://github.com/acme/api/runs/99", "required": False}]
+    for listed in (unmarked, passing, [*checks, status], [*checks, {**appless, "required": False}]):
+        assert refused({**PASSED, "checks": listed, "counts": _counts(listed)}), listed[-1]
+    for answer in (
+        # Counts of each kind below or, with nothing left out, above the checks listed.
+        {**PASSED, "counts": {**PASSED["counts"], "check_runs": 0, "statuses": 0}},
+        {**PASSED, "counts": {**PASSED["counts"], "check_runs": 2}},
+        {
+            **PASSED,
+            "counts": {**PASSED["counts"], "check_runs": PASSED["counts"]["check_runs"] + 1},
+        },
+        {**PASSED, "counts": {**PASSED["counts"], "statuses": PASSED["counts"]["statuses"] + 1}},
+        # Required checks from no ruleset or branch protection the rules name.
+        {**PASSED, "rules": {**PASSED["rules"], "rulesets": [], "branch_protection": False}},
+        {**PASSED, "rules": {**PASSED["rules"], "rulesets": [78]}},
+        {**PASSED, "required": [{**PASSED["required"][0], "sources": []}, PASSED["required"][1]]},
+        {
+            **PASSED,
+            "required": [
+                {**PASSED["required"][0], "sources": ["branch protection"]},
+                PASSED["required"][1],
+            ],
+        },
+        # Links to another commit, pull request or repository.
+        {
+            **PASSED,
+            "links": {k: v.replace(POST_MERGE, PRE_MERGE) for k, v in PASSED["links"].items()},
+        },
+        {**PASSED, "checks": [{**tests, "url": "https://github.com/beta/app/runs/13"}, checks[1]]},
+        # A pull request on an answer about a SHA.
+        {**PASSED, "pull_request": {"number": 7, "target": "head", "head_sha": PRE_MERGE}},
+    ):
+        assert refused(answer), answer
+    # Text that can't be written out is never written, as text or JSON.
+    backend.serve(STATUS, {**PASSED, "summary": "invalid \ud800"})
+    for args in ((), ("--json",)):
+        broken = run("status", "--repo", "acme/api", "--sha", POST_MERGE, *args)
+        assert broken.exit_code == 1, broken.output
+    assert _error(broken) == INVALID_RESPONSE

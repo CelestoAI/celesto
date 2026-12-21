@@ -395,10 +395,15 @@ memory, sticky disks, cross-job log search.
   check runs naming that app's id for a check required from one app), and
   every required check is
   named, gives its app id (null for any app), and the rules branch isn't
-  blank; every check marked required in `checks` passed by its own evidence
-  and is one a required check counts (name, and app when pinned), every
-  required check is among them unless some checks were left out, and the
-  counts add up to the checks listed with at least one passing.
+  blank; exactly the checks a required check counts (name, and app when
+  pinned) are marked required in `checks`, listed first, and passed by their
+  own evidence, as must any status or app-less check run carrying a pinned
+  check's name; every required check is among them unless checks were left
+  out, which only a full list of 100 may do; the counts in all, by outcome
+  and by kind match the checks listed (no lower when some were left out),
+  with at least one passing; each check's rule source is one of the rules
+  read; the links are this repository's and commit's own GitHub pages; a
+  `--sha` answer names no pull request; and all its text is Unicode.
   `indeterminate`, like `pending`,
   prints the command to ask again. Pull
   request numbers must be JSON integers: `true` is not pull request 1. Each

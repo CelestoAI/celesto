@@ -267,19 +267,25 @@ reason:
   Rate limits (`rate_limited`, `github_rate_limited`) print the same command
   with when to run it again. So does `github_quota_reserved`: Celesto keeps
   half of this hour's GitHub requests for Celesto CI for your CI runners,
-  which use the same limit, and stops reading before it would spend one of
-  them.
+  which use the same limit, counts every request any answer sends, and stops
+  reading before it would spend one of them.
 - The CLI accepts `passed` only when every required check is named and its
   results show it passed: a finished check run that ended success, neutral or
   skipped, or a commit status in state success (for a check required from one
   app, only check runs whose `app_id` is that app's; each required check must
   give its `app_id`, null for any app; a commit status has no conclusion).
-  Every check the answer marks required must have passed by its own status
-  and conclusion and be one a required check counts (same name, and the
-  rule's app when it names one), and every required check must be among them
-  unless the answer left some checks out. Its counts must add up to the
-  checks it lists, with at least one passing, and it must name the branch
-  whose rules it read. Any other answer is `cloud_invalid_response`.
+  The answer must mark required exactly the checks a required check counts
+  (same name, and the rule's app when it names one), list them first, and
+  each must have passed by its own status and conclusion; a status or a check
+  run without an app id carrying a pinned check's name must pass too. Every
+  required check must be among them unless the answer left checks out, which
+  it may do only after listing 100. Its counts, in all and by outcome and
+  kind, must match the checks it lists (be no lower when it left some out),
+  with at least one passing. It must name the branch whose rules it read, and
+  each check's rule source must be one of those rules. Its links must be
+  GitHub's pages for this repository and commit, a `--sha` answer must name
+  no pull request, and all its text must be Unicode. Any other answer is
+  `cloud_invalid_response`.
 
 The repository must run on Celesto CI for your organization; others answer
 `repository_not_found`. A repository renamed on GitHub answers
