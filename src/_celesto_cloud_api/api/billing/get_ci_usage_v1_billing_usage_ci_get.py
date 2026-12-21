@@ -9,7 +9,7 @@ from ...types import Response, UNSET
 from ... import errors
 
 from ...models.ci_usage_response import CIUsageResponse
-from ...models.http_validation_error import HTTPValidationError
+from ...models.usage_range_error_response import UsageRangeErrorResponse
 from ...types import UNSET, Unset
 from typing import cast
 import datetime
@@ -59,14 +59,14 @@ def _get_kwargs(
 
 def _parse_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> CIUsageResponse | HTTPValidationError | None:
+) -> CIUsageResponse | UsageRangeErrorResponse | None:
     if response.status_code == 200:
         response_200 = CIUsageResponse.from_dict(response.json())
 
         return response_200
 
     if response.status_code == 422:
-        response_422 = HTTPValidationError.from_dict(response.json())
+        response_422 = UsageRangeErrorResponse.from_dict(response.json())
 
         return response_422
 
@@ -78,7 +78,7 @@ def _parse_response(
 
 def _build_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
-) -> Response[CIUsageResponse | HTTPValidationError]:
+) -> Response[CIUsageResponse | UsageRangeErrorResponse]:
     return Response(
         status_code=HTTPStatus(response.status_code),
         content=response.content,
@@ -93,7 +93,7 @@ def sync_detailed(
     from_: datetime.date | None | Unset = UNSET,
     to: datetime.date | None | Unset = UNSET,
     x_current_organization: str | Unset = UNSET,
-) -> Response[CIUsageResponse | HTTPValidationError]:
+) -> Response[CIUsageResponse | UsageRangeErrorResponse]:
     """Get billed CI runtime and estimated cost
 
      The CI part of `/usage/spend`: the same rollup, prices and range rules, read-only.
@@ -110,7 +110,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[CIUsageResponse | HTTPValidationError]
+        Response[CIUsageResponse | UsageRangeErrorResponse]
     """
 
     kwargs = _get_kwargs(
@@ -132,7 +132,7 @@ def sync(
     from_: datetime.date | None | Unset = UNSET,
     to: datetime.date | None | Unset = UNSET,
     x_current_organization: str | Unset = UNSET,
-) -> CIUsageResponse | HTTPValidationError | None:
+) -> CIUsageResponse | UsageRangeErrorResponse | None:
     """Get billed CI runtime and estimated cost
 
      The CI part of `/usage/spend`: the same rollup, prices and range rules, read-only.
@@ -149,7 +149,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        CIUsageResponse | HTTPValidationError
+        CIUsageResponse | UsageRangeErrorResponse
     """
 
     return sync_detailed(
@@ -166,7 +166,7 @@ async def asyncio_detailed(
     from_: datetime.date | None | Unset = UNSET,
     to: datetime.date | None | Unset = UNSET,
     x_current_organization: str | Unset = UNSET,
-) -> Response[CIUsageResponse | HTTPValidationError]:
+) -> Response[CIUsageResponse | UsageRangeErrorResponse]:
     """Get billed CI runtime and estimated cost
 
      The CI part of `/usage/spend`: the same rollup, prices and range rules, read-only.
@@ -183,7 +183,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[CIUsageResponse | HTTPValidationError]
+        Response[CIUsageResponse | UsageRangeErrorResponse]
     """
 
     kwargs = _get_kwargs(
@@ -203,7 +203,7 @@ async def asyncio(
     from_: datetime.date | None | Unset = UNSET,
     to: datetime.date | None | Unset = UNSET,
     x_current_organization: str | Unset = UNSET,
-) -> CIUsageResponse | HTTPValidationError | None:
+) -> CIUsageResponse | UsageRangeErrorResponse | None:
     """Get billed CI runtime and estimated cost
 
      The CI part of `/usage/spend`: the same rollup, prices and range rules, read-only.
@@ -220,7 +220,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        CIUsageResponse | HTTPValidationError
+        CIUsageResponse | UsageRangeErrorResponse
     """
 
     return (
