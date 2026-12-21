@@ -16,6 +16,7 @@
 
 import hashlib
 import io
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,7 @@ def _assert_clock_sync_loop_before_sshd(script: str) -> None:
     assert 'HWCLOCK_PATH=$(command -v "$cand" 2>/dev/null)' in script
     assert 'HWCLOCK="$HWCLOCK_PATH"' in script
     assert '"$HWCLOCK" -s -u' in script
-    assert script.index('"$HWCLOCK" -s -u') < script.index("/usr/sbin/sshd")
+    assert script.index('"$HWCLOCK" -s -u') < script.index("/usr/sbin/sshd -e")
 
 
 def _assert_guest_agent_starts_before_network_and_ssh(script: str) -> None:
@@ -49,7 +50,7 @@ def _assert_guest_agent_starts_before_network_and_ssh(script: str) -> None:
     )
     assert agent_start < network_ready
     assert agent_start < script.index("ssh-keygen -t ed25519")
-    assert agent_start < script.index("/usr/sbin/sshd")
+    assert agent_start < script.index("/usr/sbin/sshd -e")
 
 
 def _assert_startup_timestamp_markers(script: str) -> None:
@@ -493,6 +494,7 @@ def test_do_build_bakes_agent_into_context(
     assert captured["agent_bytes"] == b"rust-agent"
 
 
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen is not installed")
 @pytest.mark.parametrize("preset", [False, True])
 def test_cold_boot_publishes_only_the_fresh_sshd_key(tmp_path: Path, preset: bool) -> None:
     script = (
@@ -517,9 +519,23 @@ def test_cold_boot_publishes_only_the_fresh_sshd_key(tmp_path: Path, preset: boo
     stale = disk / "ssh_host_ed25519_key"
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", stale], check=True)
 
+    config = disk / "sshd_config"
+    config.touch()
+    harness = """
+log_ts() { :; }
+record_sshd() {
+    if [ "$1" = -T ]; then
+        echo "hostkey $3"
+        cat etc/ssh/sshd_config
+    else
+        echo "sshd $*"
+    fi
+}
+"""
+
     def boot() -> list[str]:
         result = subprocess.run(
-            ["sh", "-c", 'log_ts() { :; }\nrecord_sshd() { echo "sshd $*"; }\n' + shell + "\nwait"],
+            ["sh", "-c", harness + shell + "\nwait"],
             cwd=tmp_path,
             capture_output=True,
             text=True,
@@ -536,6 +552,7 @@ def test_cold_boot_publishes_only_the_fresh_sshd_key(tmp_path: Path, preset: boo
         runtime = tmp_path / "run"
         runtime.mkdir()
         marker, invocation = boot()
+        assert marker.split()[1] == "ssh-ed25519"
         assert marker.split()[2] != stale.with_suffix(".pub").read_text().split()[1]
         assert " -h " in invocation
         key = Path(invocation.split(" -h ")[1])
@@ -552,3 +569,7 @@ def test_cold_boot_publishes_only_the_fresh_sshd_key(tmp_path: Path, preset: boo
     mounts.write_text("/dev/vda / ext4 rw 0 0\n")
     assert boot() == []
     assert not list(runtime.iterdir())
+    # Explicit HostKey entries are additive even when sshd receives -h.
+    mounts.write_text("tmpfs /run tmpfs rw 0 0\n")
+    config.write_text("HostKey /etc/ssh/ssh_host_ed25519_key\n")
+    assert boot() == []

@@ -1693,7 +1693,16 @@ HOSTKEY=/run/ssh_host_ed25519_key
 if grep -q ' /run tmpfs ' /proc/mounts &&
     ssh-keygen -t ed25519 -f "$HOSTKEY" -N "" -q </dev/null &&
     read -r KEY_TYPE KEY_DATA _ < "$HOSTKEY.pub" && [ -n "$KEY_DATA" ]; then
-    echo "CELESTO_SSH_HOST_KEY $KEY_TYPE $KEY_DATA"
+    # -h adds to HostKey directives, including those in included files.
+    # Check the effective configuration before publishing the boot identity.
+    if SSHD_CONFIG=$(/usr/sbin/sshd -T -h "$HOSTKEY") &&
+        HOSTKEYS=$(printf '%s\\n' "$SSHD_CONFIG" | awk 'tolower($1) == "hostkey" {{print $2}}') &&
+        [ "$HOSTKEYS" = "$HOSTKEY" ]; then
+        echo "CELESTO_SSH_HOST_KEY $KEY_TYPE $KEY_DATA"
+    else
+        HOSTKEY=
+        echo "Celesto init: SSH disabled. Remove extra HostKey entries from sshd_config." >&2
+    fi
 else
     HOSTKEY=
     echo "Celesto init: SSH host key generation failed. SSH is disabled." >&2
