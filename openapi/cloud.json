@@ -10556,7 +10556,7 @@
                         },
                         "type": "array",
                         "title": "Running Now",
-                        "description": "Read live; never part of the totals above"
+                        "description": "Read live. The totals may already include part of their time; never add the two"
                     }
                 },
                 "type": "object",
@@ -15244,7 +15244,7 @@
                     "accrued_cost_usd"
                 ],
                 "title": "RunningCIRunnerResponse",
-                "description": "A CI runner charging for its assigned job right now. Never add it to the period totals."
+                "description": "A CI runner charging for its assigned job right now.\n\nInformational only: never add it to the period totals. Its checkpointed\nseconds are already in them, and the totals (cached) and this (live) are\nread at different moments, so no sum of the two is exact."
             },
             "RunningSandboxSpendResponse": {
                 "properties": {

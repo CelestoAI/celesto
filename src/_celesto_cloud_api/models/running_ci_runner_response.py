@@ -17,13 +17,17 @@ T = TypeVar("T", bound="RunningCIRunnerResponse")
 
 @_attrs_define
 class RunningCIRunnerResponse:
-    """A CI runner charging for its assigned job right now. Never add it to the period totals.
+    """A CI runner charging for its assigned job right now.
 
-    Attributes:
-        size_id (str):
-        started_at (datetime.datetime): When the runner's assigned job started
-        hourly_cost_usd (str):
-        accrued_cost_usd (str): Charged through the runner's last confirmation
+    Informational only: never add it to the period totals. Its checkpointed
+    seconds are already in them, and the totals (cached) and this (live) are
+    read at different moments, so no sum of the two is exact.
+
+        Attributes:
+            size_id (str):
+            started_at (datetime.datetime): When the runner's assigned job started
+            hourly_cost_usd (str):
+            accrued_cost_usd (str): Charged through the runner's last confirmation
     """
 
     size_id: str

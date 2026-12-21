@@ -14,7 +14,7 @@ from types import ModuleType
 from typing import Annotated, Any
 
 import httpx
-from pydantic import BaseModel, Field, StrictInt, StrictStr, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, StrictInt, StrictStr, ValidationError
 from rich.table import Table
 from rich.text import Text
 
@@ -546,14 +546,22 @@ def run_logs(*, job_id: int, step: int | None, json_output: bool) -> int:
     return 0
 
 
-# The backend's exact 422 texts (usage_spend_service.py). Its 503s (history
-# being prepared, prices unavailable) reach clients as a generic
-# "Service temporarily unavailable", so every 503 reads as unavailable.
+# The backend's exact 422 texts (usage_spend_service.py). Its 502s and 503s
+# (prices unavailable, history being prepared) reach clients with generic
+# details, so every 502 and 503 reads as unavailable.
 USAGE_RANGE_LIMIT_DAYS = 92
 USAGE_BACKWARDS = "to must not be before from"
 USAGE_TOO_LONG = f"Date range is limited to {USAGE_RANGE_LIMIT_DAYS} days"
 
-_USD = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+
+def _decimal_text(value: object) -> object:
+    # Money is sent as a decimal string; a JSON number would already have lost digits.
+    if not isinstance(value, str):
+        raise ValueError("money must be a decimal string")
+    return value
+
+
+_USD = Annotated[Decimal, BeforeValidator(_decimal_text), Field(ge=0, allow_inf_nan=False)]
 _SECONDS = Annotated[StrictInt, Field(ge=0)]
 
 
@@ -578,7 +586,7 @@ class _UsageRunner(BaseModel):
 
 
 class _Usage(BaseModel):
-    """What the text output reads; ``--json`` prints the backend's answer unchanged."""
+    """The backend's answer, checked; ``--json`` prints exactly these fields."""
 
     from_day: date
     to_day: date
@@ -627,7 +635,8 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
         "Run 'celesto ci usage' for this month so far."
     )
     first = from_day or last.replace(day=1)
-    longest = first + timedelta(days=USAGE_RANGE_LIMIT_DAYS - 1)
+    extra_days = timedelta(days=USAGE_RANGE_LIMIT_DAYS - 1)
+    longest = first + extra_days if first <= date.max - extra_days else date.max
     unavailable = "CI usage is temporarily unavailable. Retry in a few minutes."
     known: dict[tuple[int, str | None], CIError] = {
         (422, USAGE_BACKWARDS): CIError("invalid_date_range", backwards),
@@ -636,6 +645,7 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
             f"A range can cover at most {USAGE_RANGE_LIMIT_DAYS} days. "
             f"Run '{_usage_command(first, longest)}', then the rest as a second range.",
         ),
+        (502, None): CIError("ci_usage_unavailable", unavailable),
         (503, None): CIError("ci_usage_unavailable", unavailable),
     }
     unsupported = CIError(
@@ -663,7 +673,7 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
     except ValidationError:
         return _fail(command, _invalid_response(), json_output=json_output)
     if json_output:
-        emit_json(command, 0, data=data)
+        emit_json(command, 0, data=usage.model_dump(mode="json"))
         return 0
     span = f"{usage.from_day.isoformat()} to {usage.to_day.isoformat()} (UTC)"
     if usage.billed_seconds == 0 and not usage.by_repository:
@@ -690,7 +700,7 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
         print()
         print(
             f"Running now: {count} CI runner{'s' if count != 1 else ''} on a job. "
-            "Shown live and never added to the totals."
+            "Part of its time may already be in the totals above."
         )
     print()
     print(

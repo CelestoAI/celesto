@@ -149,8 +149,10 @@ balance, run `celesto billing balance`.
 `data.daily` and `data.by_repository` rows with `seconds` and
 `estimated_cost_usd`. A `null` repository is CI runtime that could not be
 matched to one repository. A day missing from `daily` had no billed runtime.
-`data.running_now` lists runners working on a job right now. They are read live
-and are never part of the totals. Zero means no billed runtime was recorded.
+`data.running_now` lists runners working on a job right now, read live. Each
+`accrued_cost_usd` covers its whole job so far, and the totals may already
+include part of that time, so don't add the two. Zero means no billed runtime
+was recorded.
 If usage history is unavailable, the command fails with `ci_usage_unavailable`
 rather than reporting zero.
 

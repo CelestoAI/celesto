@@ -1021,7 +1021,7 @@ def test_usage_prints_billed_runtime_and_cost_by_repository(backend: Backend, ru
         "example/web              1h 0m           $0.12",
         "Unattributed CI usage   15m 0s           $0.03",
         "",
-        "Running now: 1 CI runner on a job. Shown live and never added to the totals.",
+        "Running now: 1 CI runner on a job. Part of its time may already be in the totals above.",
         "",
         *USAGE_FOOTER,
     ]
@@ -1113,6 +1113,13 @@ def test_usage_rounds_only_for_people(backend: Backend, run: Runner) -> None:
         # The deployed API hides why: rollup history is being prepared, or prices are unavailable.
         (
             (),
+            502,
+            "Upstream service unavailable",
+            "ci_usage_unavailable",
+            "CI usage is temporarily unavailable. Retry in a few minutes.",
+        ),
+        (
+            (),
             503,
             "Service temporarily unavailable",
             "ci_usage_unavailable",
@@ -1163,6 +1170,19 @@ def test_usage_refusals_are_errors_with_a_next_step(
     assert _error(run("usage", *args, "--json")) == {"code": code, "message": message}
 
 
+def test_usage_json_prints_only_the_fields_it_checked(backend: Backend, run: Runner) -> None:
+    backend.serve(CI_USAGE, {**USAGE, "internal_note": "not for output"})
+    assert json.loads(run("usage", "--json").output)["data"] == USAGE
+
+
+@pytest.mark.parametrize("args", [("--from", "9999-12-31"), ("--to", "9999-12-31")])
+def test_usage_handles_the_last_representable_day(
+    backend: Backend, run: Runner, args: tuple[str, ...]
+) -> None:
+    backend.serve(CI_USAGE, {"detail": "to must not be before from"}, status=422)
+    assert _error(run("usage", *args, "--json"))["code"] == "invalid_date_range"
+
+
 def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) -> None:
     from datetime import UTC, datetime
 
@@ -1182,6 +1202,8 @@ def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) ->
         {"estimated_cost_usd": "lots"},
         {"billed_seconds": True},
         {"billed_seconds": "6900"},
+        {"estimated_cost_usd": 0.35},
+        {"daily": [{"day": "2026-11-29", "seconds": 1800, "estimated_cost_usd": 0.18}]},
         {"by_repository": [{"repository": "acme/api", "seconds": 1}]},
         {"running_now": None},
     ],

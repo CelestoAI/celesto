@@ -37,7 +37,8 @@ class CIUsageResponse:
             estimated_cost_usd (str):
             daily (list[CIUsageDayResponse]): Days with billed CI runtime, oldest first
             by_repository (list[SpendByRepositoryResponse]):
-            running_now (list[RunningCIRunnerResponse]): Read live; never part of the totals above
+            running_now (list[RunningCIRunnerResponse]): Read live. The totals may already include part of their time; never
+                add the two
     """
 
     from_day: datetime.date
