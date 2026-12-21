@@ -1264,6 +1264,10 @@ def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) ->
         {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-W49-3T10:00:00Z"}]},
         {"daily": [{"day": "2026-11-29", "seconds": 1800, "estimated_cost_usd": 0.18}]},
         {"by_repository": [{"repository": "acme/api", "seconds": 1}]},
+        *(
+            {"by_repository": [{"repository": name, "seconds": 1, "estimated_cost_usd": "0.01"}]}
+            for name in ("", "acme/\x1b[31mapi", "acme/api\nTotal: $0", "acme/\ud800")
+        ),
         {"running_now": None},
     ],
 )

@@ -629,8 +629,15 @@ class _UsageDay(_UsageAmount):
     day: _DAY
 
 
+def _printable(value: str) -> str:
+    # Repository names are printed: no control or escape characters, no lone surrogates.
+    if not value or not value.isprintable():
+        raise ValueError("a repository must be a printable name")
+    return value
+
+
 class _UsageRepository(_UsageAmount):
-    repository: StrictStr | None
+    repository: Annotated[StrictStr, AfterValidator(_printable)] | None
 
 
 class _UsageRunner(BaseModel):
