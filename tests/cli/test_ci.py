@@ -1001,8 +1001,10 @@ USAGE: dict[str, Any] = {
     ],
 }
 USAGE_FOOTER = [
-    "Runners are billed only while they run a job. Totals update about every 15 minutes "
-    "and are estimates before credit, not an invoice.",
+    (
+        "Runners are billed only while they run a job. Totals update about every 15 minutes "
+        "and are estimates before credit, not an invoice."
+    ),
     "Daily figures: add --json. Credit balance: celesto billing balance",
 ]
 
