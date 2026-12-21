@@ -400,6 +400,10 @@ from .usage_by_size_response import UsageBySizeResponse
 from .usage_overview_response import UsageOverviewResponse
 from .usage_overview_response_state import UsageOverviewResponseState
 from .usage_portal_response import UsagePortalResponse
+from .usage_range_error_response import UsageRangeErrorResponse
+from .usage_range_error_response_errors_type_0_item import (
+    UsageRangeErrorResponseErrorsType0Item,
+)
 from .usage_reward_request import UsageRewardRequest
 from .usage_reward_response import UsageRewardResponse
 from .usage_spend_response import UsageSpendResponse
@@ -689,6 +693,8 @@ __all__ = (
     "UsageOverviewResponse",
     "UsageOverviewResponseState",
     "UsagePortalResponse",
+    "UsageRangeErrorResponse",
+    "UsageRangeErrorResponseErrorsType0Item",
     "UsageRewardRequest",
     "UsageRewardResponse",
     "UsageSpendResponse",
