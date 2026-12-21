@@ -154,8 +154,9 @@ and are never part of the totals. Zero means no billed runtime was recorded.
 If usage history is unavailable, the command fails with `ci_usage_unavailable`
 rather than reporting zero.
 
-The hosted MCP server's `ci_usage` tool returns the same `data` to agents with
-the `ci:read` permission.
+The hosted MCP server's `ci_usage` tool returns the same `data` to agents
+connected with your dashboard's default API key. OAuth connections and scoped
+keys can't read it, because CI usage includes spend.
 
 ## Read the Celesto Bazel cache from your laptop
 
