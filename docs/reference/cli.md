@@ -195,8 +195,8 @@ reason:
 | --- | --- |
 | `passed` | Every required check reported for this commit and passed. GitHub counts skipped and neutral as passing; the output warns about them. |
 | `failed` | A required check failed, was cancelled, timed out or is waiting for action. |
-| `pending` | A required check is still running, or has not reported while other checks run. |
-| `no_run` | GitHub has no check runs or commit statuses for this commit. |
+| `pending` | A required check is still running, or has not reported while other checks or workflow runs for this commit run. |
+| `no_run` | GitHub has no workflow runs, check runs or commit statuses for this commit. |
 | `permission_denied` | Celesto's GitHub App can't read something the answer needs; `permission.needed` names it. |
 | `indeterminate` | The branch requires no checks, a required check never reported, or the evidence is incomplete. No checks never means passed. |
 
@@ -213,13 +213,26 @@ reason:
   run is still running, a required check only an earlier run reported is
   `pending`.
 - Within one workflow run, the latest run attempt counts; the output lists the
-  earlier results. For a finished rerun, Celesto reads GitHub's list of that
-  attempt's jobs (**Actions: read**, for up to 10 workflow runs per answer),
-  which includes jobs carried over from earlier attempts. A job that list
-  shows but the check runs don't yet, or that disagrees with its check run, makes
-  that run's checks, and any required check of its name, `indeterminate`.
-  Elsewhere Celesto looks up each job's attempt, at most 20 lookups per answer.
-  While a workflow run is running a rerun, its checks are `pending`.
+  earlier results. For every finished workflow run that counts, Celesto reads
+  GitHub's list of its latest attempt's jobs (**Actions: read**), which
+  includes jobs carried over from earlier attempts. Each job on that list must
+  be in the check runs as the same check, in the same state, and each other
+  check run of that workflow run must be a job of an earlier attempt (found in
+  an earlier attempt's list, or looked up). Otherwise that run's checks, and any
+  required check it may hold, are `indeterminate`: only the names the list shows
+  when Celesto read it whole, any name when it couldn't. A check run from a
+  newer attempt than the workflow run shows makes them `pending`. A check
+  created through the API inside a workflow run is no job, and counts as it
+  stands. If GitHub's workflow runs can't be read, or keep changing, a check
+  GitHub Actions could report is `indeterminate`.
+- Each time Celesto reads a commit's checks it reads at most 20 of these job
+  lists and looks up at most 20 single jobs. It reads the checks a second time
+  when something changed meanwhile, so one answer makes at most 40 of each.
+  Checks those limits leave unconfirmed are `indeterminate`.
+- While a workflow run is still running, a required check it hasn't reported is
+  `pending`, and while it runs a rerun, its checks are `pending`. A `passed`
+  answer while one still runs warns that a check it reports later can change
+  the answer; ask again once CI finishes before you ship.
   Two jobs with one name in the latest attempt, or results Celesto can't order
   by attempt, that disagree are `indeterminate`, as is the same check in
   separate workflow runs that disagree. A rule
@@ -242,7 +255,8 @@ reason:
   repository `--pr` answers `permission_denied` and prints the `--sha` command
   to use instead.
 - `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
-  `required` with links, `warnings`, `permission` and `links`. A non-passing
+  `required` with each result's app id and link, `warnings`, `permission` and
+  `links`. A non-passing
   answer also sets `error.code` to `ci_<verdict>`; `pending` and
   `indeterminate` add the command to ask again about the same commit and rules.
 - A non-passing answer exits 1 even when the reader closes early
@@ -253,9 +267,9 @@ reason:
   with when to run it again.
 - The CLI accepts `passed` only when every required check is named and its
   results show it passed: a finished check run that ended success, neutral or
-  skipped, or a commit status in state success (only check runs for a check
-  required from one app). The answer must also name the branch whose rules it
-  read. Any other answer is `cloud_invalid_response`.
+  skipped, or a commit status in state success (for a check required from one
+  app, only check runs whose `app_id` is that app's). The answer must also name
+  the branch whose rules it read. Any other answer is `cloud_invalid_response`.
 
 The repository must run on Celesto CI for your organization; others answer
 `repository_not_found`. Use your dashboard's default API key, as for

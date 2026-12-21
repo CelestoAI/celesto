@@ -981,8 +981,8 @@ _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 def _required_passed(entry: Any) -> bool:
     """A named required check that passed, by its outcome and the evidence of each of its results.
 
-    A check required from one app passes only on that app's check runs:
-    GitHub doesn't say which app posted a commit status.
+    A check required from one app passes only on check runs that name that
+    app's id: GitHub doesn't say which app posted a commit status.
     """
     if not isinstance(entry, dict) or entry.get("outcome") != "passed":
         return False
@@ -993,7 +993,10 @@ def _required_passed(entry: Any) -> bool:
         return False
     if not isinstance(results, list) or not results or not all(map(_result_passed, results)):
         return False
-    return app_id is None or all(result.get("kind") == "check_run" for result in results)
+    return app_id is None or all(
+        result.get("kind") == "check_run" and _same(result.get("app_id"), app_id)
+        for result in results
+    )
 
 
 def _result_passed(result: Any) -> bool:

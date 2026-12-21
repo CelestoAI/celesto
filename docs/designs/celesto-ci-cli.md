@@ -365,12 +365,14 @@ memory, sticky disks, cross-job log search.
   for required checks; within one workflow run the latest run attempt counts
   (read from the Actions job of that workflow run) when it reran every job of
   that name, and two jobs with one name, runs Celesto can't order, the
-  same check in separate workflow runs that disagree, or a finished rerun
-  whose latest attempt's job list (carried-over jobs included) the check runs
-  don't all match yet are unknown, as is any required check of a job's name
-  the check runs lack; a
-  workflow run that is running a rerun, or a newer run that hasn't reported a
-  check yet, is pending; an app-specific rule counts
+  same check in separate workflow runs that disagree, or a finished workflow
+  run whose latest attempt's job list (carried-over jobs included) the check
+  runs don't all match yet, or whose other check runs aren't shown to be
+  earlier attempts' jobs (or no jobs at all), are unknown, as is any required
+  check it may hold (any name when its list can't be read or trusted, or the
+  workflow runs themselves can't); a check run from a newer attempt, a
+  workflow run that is running a rerun, or a running or newer run that hasn't
+  reported a check yet, is pending; an app-specific rule counts
   only that app's runs, but a failing same-name status makes it unknown; an
   any-source rule needs every check run and status of that name to pass. No
   required checks, a check that never reported while nothing runs, or
@@ -388,7 +390,8 @@ memory, sticky disks, cross-job log search.
   request's base or the default branch), and every required check it lists
   passed in every result, each backed by its own evidence (a completed check
   run with a passing conclusion, or a commit status in state success; only
-  check runs for a check required from one app), and every required check is
+  check runs naming that app's id for a check required from one app), and
+  every required check is
   named and the rules branch isn't blank. `indeterminate`, like `pending`,
   prints the command to ask again. Pull
   request numbers must be JSON integers: `true` is not pull request 1. Each

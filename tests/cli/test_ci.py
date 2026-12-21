@@ -1364,6 +1364,7 @@ def _required(
         "results": [
             {
                 "kind": "check_run",
+                "app_id": 15368,
                 "app": "github-actions",
                 "status": "completed" if conclusion else "in_progress",
                 "conclusion": conclusion,
@@ -1695,12 +1696,23 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
         )
     # A check required from any app may pass on a commit status; one required from an app may not,
     # since GitHub doesn't say which app posted a status.
-    status_pass = {**shown, "kind": "status", "app": None, "status": "success", "conclusion": None}
+    status_pass = {
+        **shown,
+        "kind": "status",
+        "app_id": None,
+        "app": None,
+        "status": "success",
+        "conclusion": None,
+    }
     by_status = {**tests, "results": [status_pass]}
     assert refused({**PASSED, "required": [by_status, PASSED["required"][1]]}, *exact)
     any_app = {**by_status, "app_id": None}
     backend.serve(STATUS, {**PASSED, "required": [any_app, PASSED["required"][1]]})
     assert run("status", "--repo", "acme/api", *exact).exit_code == 0
+    # A check run from another app, or one that doesn't name its app, can't pass a pinned check.
+    for app in (999, None, "15368"):
+        elsewhere = {**tests, "results": [{**shown, "app_id": app}]}
+        assert refused({**PASSED, "required": [elsewhere, PASSED["required"][1]]}, *exact), app
     # A required check without a name or with an app id GitHub never uses, or a blank rules branch.
     for entry in ({**tests, "name": " "}, {**tests, "name": None}, {**tests, "app_id": True}):
         unnamed = {**PASSED, "required": [entry, PASSED["required"][1]]}
@@ -1773,6 +1785,7 @@ def test_status_shows_each_result_of_a_check_with_its_own_outcome(
     check["results"].append(
         {
             "kind": "status",
+            "app_id": None,
             "app": None,
             "status": "failure",
             "conclusion": None,
