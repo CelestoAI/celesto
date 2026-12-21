@@ -4335,6 +4335,142 @@
                 }
             }
         },
+        "/v1/integrations/github/actions/commit-status": {
+            "get": {
+                "tags": [
+                    "GitHub Actions on Celesto"
+                ],
+                "summary": "Commit Status",
+                "description": "Whether the required checks passed for one exact commit, read from GitHub.\n\n`verdict` is passed, failed, pending, no_run, permission_denied or\nindeterminate. It describes CI only, never a deployment.",
+                "operationId": "commit_status_v1_integrations_github_actions_commit_status_get",
+                "parameters": [
+                    {
+                        "name": "repository",
+                        "in": "query",
+                        "required": true,
+                        "schema": {
+                            "type": "string",
+                            "maxLength": 255,
+                            "description": "The repository, as OWNER/REPO.",
+                            "title": "Repository"
+                        },
+                        "description": "The repository, as OWNER/REPO."
+                    },
+                    {
+                        "name": "sha",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "anyOf": [
+                                {
+                                    "type": "string",
+                                    "maxLength": 64
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "The full 40-character commit SHA to check.",
+                            "title": "Sha"
+                        },
+                        "description": "The full 40-character commit SHA to check."
+                    },
+                    {
+                        "name": "pull_request",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "anyOf": [
+                                {
+                                    "type": "integer",
+                                    "maximum": 2147483647,
+                                    "minimum": 1
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "Instead of sha: a pull request number, resolved to one commit by target.",
+                            "title": "Pull Request"
+                        },
+                        "description": "Instead of sha: a pull request number, resolved to one commit by target."
+                    },
+                    {
+                        "name": "target",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "anyOf": [
+                                {
+                                    "type": "string",
+                                    "maxLength": 16
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "With pull_request: head (its current head commit) or merged (the commit its merge created).",
+                            "title": "Target"
+                        },
+                        "description": "With pull_request: head (its current head commit) or merged (the commit its merge created)."
+                    },
+                    {
+                        "name": "branch",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "anyOf": [
+                                {
+                                    "type": "string",
+                                    "maxLength": 255
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "Branch whose required checks apply. Defaults to the pull request's base or the default branch.",
+                            "title": "Branch"
+                        },
+                        "description": "Branch whose required checks apply. Defaults to the pull request's base or the default branch."
+                    },
+                    {
+                        "name": "x-current-organization",
+                        "in": "header",
+                        "required": false,
+                        "schema": {
+                            "type": "string",
+                            "description": "Current organization ID",
+                            "title": "X-Current-Organization"
+                        },
+                        "description": "Current organization ID"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Successful Response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "additionalProperties": true,
+                                    "title": "Response Commit Status V1 Integrations Github Actions Commit Status Get"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "Validation Error",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/v1/integrations/github/actions/jobs/{job_id}/steps": {
             "get": {
                 "tags": [

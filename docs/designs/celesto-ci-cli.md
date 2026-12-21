@@ -325,6 +325,73 @@ memory, sticky disks, cross-job log search.
   the hint with filters, and for usage errors through `main`.
 - Acceptance: the live check re-run against production.
 
+### D-20: `celesto ci status` says whether CI passed for one exact commit
+
+- Why: Celesto's MCP connector could not read CI jobs, and the PR tools showed
+  checks for the pre-merge commit, so a release check could not answer "did CI
+  pass for the commit we ship?" (user request, 2026-12-21). D-01's non-goals
+  still hold: this is no new job list.
+- Rejected: reading the PR's checks (they describe the head or GitHub's test
+  merge commit, not the release commit); `ci jobs list` filtered by SHA (Celesto
+  only knows jobs that ran on Celesto, not the branch's required checks).
+- Implementation: backend route `GET /v1/integrations/github/actions/commit-status`
+  and hosted MCP tool `ci_commit_status` (CelestoAI/backend#1835) share one service
+  (`backend/src/celesto_cloud_core/services/github_commit_ci_status.py`).
+  The CLI command is `celesto ci status --repo OWNER/REPO --sha SHA`
+  (`src/celesto/cli/ci.py`, `run_status`), human by default, `--json` for the
+  backend's answer in `data`.
+- Tests: `tests/cli/test_ci.py` (`test_status_*`); backend
+  `tests/e2e/test_ci_commit_status.py`.
+- Acceptance: A-06, A-07.
+
+### D-21: Only a full SHA, and an answer about exactly that SHA, can pass
+
+- Why: GitHub's check-runs endpoint also accepts branch names and short SHAs,
+  which can move or become ambiguous between the check and the release.
+- Implementation: `--sha` must be 40 hex characters (lowercased); branch names
+  and short SHAs are usage errors that make no request. The CLI rejects an
+  answer whose `sha` differs from `--sha` as an invalid response. The backend
+  ignores check runs GitHub lists for another commit and never falls back to a
+  PR head, test merge commit or branch.
+- Tests: usage-error and other-commit CLI tests; backend pre/post-merge test.
+
+### D-22: Six verdicts; exit 0 only for `passed`
+
+- Why: "no checks" or "checks unreadable" must not read as success.
+- Implementation: `passed`, `failed`, `pending`, `no_run`, `permission_denied`,
+  `indeterminate`. GitHub's rules apply: success, neutral and skipped pass
+  (with warnings); the newest run of a repeated check counts; an app-specific
+  rule counts only that app's runs; an any-source rule needs every check run and
+  status of that name to pass. No required checks, or a check that never
+  reported while nothing runs, is `indeterminate`. JSON sets `error.code` to
+  `ci_<verdict>` for every non-passing answer; `pending` adds the command to
+  re-run.
+- Tests: one CLI test per non-passing verdict; backend rule tests.
+
+### D-23: `--pr` resolves to a named commit and needs a permission Celesto CI lacks
+
+- Why: a PR is a convenient handle, but its head and its merge commit are
+  different commits with different checks.
+- Implementation: `--pr N --target head|merged`; `merged` refuses an unmerged
+  PR with a recovery for `--target head`; GitHub's test merge commit is never
+  used. If the head moves during the read the answer stays about the commit read
+  and warns. Reading a PR needs Pull requests: read (or Contents: read), which
+  the Celesto CI App does not request, so on private repositories `--pr`
+  answers `permission_denied` naming `pull_requests:read`. Granting it is an
+  operator decision outside this change.
+- Tests: PR target CLI test; backend PR head/merged/moving-head tests.
+
+### D-24: The CLI's API snapshot adds only the commit-status path
+
+- Why: re-exporting the backend's full schema would pull 53 unrelated new
+  paths into the generated client.
+- Implementation: `openapi/cloud.json` keeps the D-13 export and adds the one
+  path, copied from the backend branch's `app.openapi()`;
+  `openapi/SOURCE.md` records it. As in D-13, the CLI PR names the backend PR
+  and merges only after that backend deploys; it opens ready for review so
+  review bots run. A CLI released early answers `ci_status_unavailable` for
+  the missing route rather than a wrong verdict.
+
 ## Open questions
 
 (none)
@@ -399,4 +466,20 @@ backend's 403 body — D-03
   `celesto ci jobs list` and `--json`; then logs back in with the default key.
 - Expect: "This API key can't read CI jobs. Run 'celesto auth login' with your
   dashboard's default API key." in both outputs; non-zero exit.
+- Result: pending
+
+### A-06 (D-20, D-21, D-22): `celesto ci status` against the backend branch
+
+- Steps: run the backend branch's API on a local Postgres with GitHub replaced
+  by a local fake; run the installed `celesto ci status` and an MCP client's
+  `ci_commit_status` for a merge commit that passed and its PR head that failed.
+- Expect: opposite verdicts for the two SHAs, exit 0 only for the passing one,
+  the same answer from REST and MCP, and no request for any other commit.
+- Result: pending
+
+### A-07 (D-20): Released CLI against the deployed backend
+
+- Steps: after the backend deploys, `celesto ci status --repo CelestoAI/celesto --sha <a main commit>` with and without `--json`.
+- Expect: the required checks of `main`'s ruleset with links; exit 0 only when
+  they passed.
 - Result: pending

@@ -60,12 +60,14 @@ class _Connection:
         job_id: int | None = None,
         missing: CIError | None = None,
         list_field: str | None = None,
+        interpret: Callable[[int, bytes], CIError | None] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """GET one CI route.
 
         ``missing`` replaces the job-not-found error for a 404; ``list_field``
-        names a field the answer must carry as a list.
+        names a field the answer must carry as a list; ``interpret`` turns a
+        route's own error answers into messages before the shared ones.
         """
         if job_id is not None:
             kwargs["job_id"] = job_id
@@ -81,6 +83,13 @@ class _Connection:
             ) from None
         if response.status_code == 404 and missing is not None:
             raise missing
+        interpreted = (
+            interpret(response.status_code, response.content)
+            if interpret is not None and not 200 <= response.status_code < 300
+            else None
+        )
+        if interpreted is not None:
+            raise interpreted
         # The client follows no redirects, so a 3xx is an answer we can't use, not data.
         if not 200 <= response.status_code < 300:
             raise _api_error(response.status_code, response.content, job_id=job_id)
@@ -524,3 +533,229 @@ def run_logs(*, job_id: int, step: int | None, json_output: bool) -> int:
     for warning in data["warnings"]:
         console_stderr().print(Text(warning, style="yellow"))
     return 0
+
+
+# ``celesto ci status``: did CI pass for one exact commit (backend: commit-status route).
+VERDICT_STYLES = {
+    "passed": "green",
+    "failed": "red",
+    "pending": "yellow",
+    "no_run": "yellow",
+    "permission_denied": "red",
+    "indeterminate": "yellow",
+}
+SOURCES = {
+    "sha": "the requested SHA",
+    "pull_request_head": "head of pull request #{number}",
+    "pull_request_merge_commit": "merge commit of pull request #{number}",
+}
+BRANCH_SOURCES = {
+    "default_branch": "default branch",
+    "requested": "--branch",
+    "pull_request_base": "pull request base",
+}
+_CONTROL = dict.fromkeys([*range(0x20), 0x7F, *range(0x80, 0xA0)])
+
+
+def _plain(value: Any) -> str:
+    """GitHub-supplied text for a terminal line: no control characters or escape sequences."""
+    return str(value if value is not None else "").translate(_CONTROL)
+
+
+def _status_command(
+    repository: str, sha: str | None, pull_request: int | None, target: str | None
+) -> str:
+    parts = ["celesto", "ci", "status", "--repo", shlex.quote(repository)]
+    if sha:
+        parts += ["--sha", sha]
+    else:
+        parts += ["--pr", str(pull_request), "--target", str(target)]
+    return " ".join(parts)
+
+
+def _status_errors(
+    repository: str, sha: str | None, pull_request: int | None
+) -> Callable[[int, bytes], CIError | None]:
+    """The commit-status route's own error codes, each with this CLI's recovery."""
+
+    def interpret(status_code: int, content: bytes) -> CIError | None:
+        try:
+            body = json.loads(content)
+        except (ValueError, RecursionError):
+            body = None
+        detail = body.get("detail") if isinstance(body, dict) else None
+        code = detail.get("error_code") if isinstance(detail, dict) else None
+        if status_code == 404 and code == "repository_not_found":
+            return CIError(
+                code,
+                f"{repository} is not a repository your Celesto organization runs on Celesto CI. "
+                "Run 'celesto ci jobs list' to see your jobs and their repositories.",
+            )
+        if status_code == 404 and code == "commit_not_found":
+            return CIError(
+                code,
+                f"Commit {sha} was not found in {repository} on GitHub. "
+                "Push it, or run 'git rev-parse HEAD' to get the SHA of your checked-out commit.",
+            )
+        if status_code == 404 and code == "pull_request_not_found":
+            return CIError(code, f"Pull request #{pull_request} was not found in {repository}.")
+        if status_code == 409 and code == "pull_request_not_merged":
+            return CIError(
+                code,
+                f"Pull request #{pull_request} in {repository} is not merged, "
+                "so it has no merge commit. "
+                f"Run '{_status_command(repository, None, pull_request, 'head')}' "
+                "for its head commit.",
+            )
+        if status_code == 429 and code == "rate_limited":
+            return CIError(
+                code,
+                "Too many CI status checks for your organization in the last minute. "
+                "Retry in a minute.",
+            )
+        if status_code == 503 and code == "github_rate_limited":
+            return CIError(
+                code, "GitHub's rate limit for Celesto CI is used up. Retry in a few minutes."
+            )
+        if status_code == 404 and detail == "Not Found":
+            # A backend without this route answers FastAPI's plain 404.
+            return CIError(
+                "ci_status_unavailable",
+                "This Celesto server can't check CI for a commit yet. "
+                "Check the commit on GitHub, or retry after Celesto updates.",
+            )
+        if status_code == 422 and isinstance(code, str) and code.startswith("invalid_"):
+            return CIError(
+                code, "Celesto refused these arguments. Run 'celesto ci status --help' for usage."
+            )
+        return None
+
+    return interpret
+
+
+@_handler("ci.status")
+def run_status(
+    *,
+    repository: str,
+    sha: str | None,
+    pull_request: int | None,
+    target: str | None,
+    branch: str | None,
+    json_output: bool,
+) -> int:
+    """Handle ``celesto ci status``: the verdict for one exact commit."""
+    from _celesto_cloud_api.api.git_hub_actions_on_celesto import (
+        commit_status_v1_integrations_github_actions_commit_status_get as endpoint,
+    )
+    from _celesto_cloud_api.types import UNSET
+
+    command = "ci.status"
+    code, data = _run(
+        command,
+        json_output,
+        lambda connection: connection.get(
+            endpoint,
+            interpret=_status_errors(repository, sha, pull_request),
+            repository=repository,
+            sha=sha or UNSET,
+            pull_request=pull_request if pull_request is not None else UNSET,
+            target=target or UNSET,
+            branch=branch or UNSET,
+        ),
+    )
+    if data is None:
+        return code
+    verdict = data["verdict"]
+    resolved = data.get("sha")
+    # Only an answer about exactly the requested commit may pass.
+    if verdict not in VERDICT_STYLES or (sha is not None and resolved != sha):
+        return _fail(command, _invalid_response(), json_output=json_output)
+    passed = verdict == "passed"
+    exit_code = 0 if passed else 1
+    if json_output:
+        error = None
+        if not passed:
+            error = {"code": f"ci_{verdict}", "message": str(data.get("summary") or "")}
+            if verdict == "pending":
+                error["recovery"] = (
+                    f"Run '{_status_command(repository, sha, pull_request, target)}' "
+                    "again when the checks finish."
+                )
+        emit_json(command, exit_code, data=data, error=error)
+        return exit_code
+    _print_status(data)
+    return exit_code
+
+
+def _print_status(data: dict[str, Any]) -> None:
+    console = console_stdout()
+    verdict = data["verdict"]
+    pull = data.get("pull_request") or {}
+    source = SOURCES.get(str(data.get("source")), "{number}").format(number=pull.get("number", "?"))
+    rows: list[tuple[str, Any]] = [
+        ("Repository", data.get("repository")),
+        ("Commit", f"{data.get('sha') or 'not resolved'} ({source})"),
+    ]
+    rules = data.get("rules") or {}
+    if rules:
+        where = BRANCH_SOURCES.get(str(rules.get("branch_source")), "")
+        found = []
+        if rules.get("rulesets"):
+            found.append("rulesets " + ", ".join(str(r) for r in rules["rulesets"]))
+        if rules.get("branch_protection"):
+            found.append("branch protection")
+        rows.append(
+            (
+                "Rules",
+                f"{rules.get('branch')} ({where}): {'; '.join(found) or 'no required checks'}",
+            )
+        )
+    if console.is_terminal:
+        console.print(Text.assemble(("CI: ", "bold"), (verdict, VERDICT_STYLES[verdict])))
+    else:
+        print(f"CI: {verdict}")
+    print(_plain(data.get("summary")))
+    print()
+    for label, value in rows:
+        print(f"{label + ':':<12} {_plain(value)}")
+    required = data.get("required") or []
+    if required:
+        print()
+        table = [["REQUIRED CHECK", "RESULT", "FROM", "LINK"]]
+        for entry in required:
+            results = entry.get("results") or []
+            first = results[0] if results else {}
+            result = str(entry.get("outcome") or "")
+            if first.get("conclusion") in {"skipped", "neutral"} and result == "passed":
+                result += f" ({first['conclusion']})"
+            if (first.get("attempts") or 1) > 1:
+                result += f", run {first['attempts']} times"
+            table.append(
+                [
+                    _plain(entry.get("name")),
+                    result,
+                    _plain(first.get("app") or first.get("kind") or "-"),
+                    _plain(first.get("url") or "-"),
+                ]
+            )
+        widths = [max(len(row[i]) for row in table) for i in range(3)]
+        for row in table:
+            print(
+                "  ".join(
+                    [
+                        *(cell.ljust(width) for cell, width in zip(row[:3], widths, strict=True)),
+                        row[3],
+                    ]
+                ).rstrip()
+            )
+        for entry in required:
+            if entry.get("note"):
+                print(f"Note on {_plain(entry.get('name'))}: {_plain(entry['note'])}")
+    for warning in data.get("warnings") or []:
+        print(f"Warning: {_plain(warning)}")
+    links = data.get("links") or {}
+    if links.get("checks"):
+        print(f"{'Checks:':<12} {_plain(links['checks'])}")
+    if pull.get("url"):
+        print(f"{'PR:':<12} {_plain(pull['url'])}")
+    print(_plain(data.get("note") or "CI status does not show that a commit was deployed."))

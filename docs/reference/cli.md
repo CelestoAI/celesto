@@ -128,6 +128,71 @@ credit. If credit runs out, new jobs can queue and active jobs can stop at their
 next funding check. For manual purchases, use **Add credit** in
 [Settings → Billing](https://celesto.ai/settings/billing).
 
+## Check whether CI passed for one commit
+
+Before you ship a commit, ask whether its required checks passed for that exact
+commit:
+
+```bash
+celesto ci status --repo acme/api --sha "$(git rev-parse HEAD)"
+```
+
+```text
+CI: passed
+All 3 required checks passed for 2222222 in acme/api (rules of branch main).
+
+Repository:  acme/api
+Commit:      2222222222222222222222222222222222222222 (the requested SHA)
+Rules:       main (default branch): rulesets 77; branch protection
+
+REQUIRED CHECK  RESULT               FROM            LINK
+tests           passed, run 2 times  github-actions  https://github.com/acme/api/runs/13
+build           passed (skipped)     github-actions  https://github.com/acme/api/runs/11
+lint            passed               status          https://ci.example.com/lint/2222222
+Warning: Required check 'tests' ran 2 times for this commit (failure, then success); the newest run counts.
+Warning: Required check 'build' ended skipped; GitHub counts that as passing.
+Checks:      https://github.com/acme/api/commit/2222222222222222222222222222222222222222/checks
+This describes the CI checks GitHub reports for this commit. It does not show that the commit was deployed.
+```
+
+The command exits 0 only for `passed`. Every other answer exits 1 and names the
+reason:
+
+| Verdict | Meaning |
+| --- | --- |
+| `passed` | Every required check reported for this commit and passed. GitHub counts skipped and neutral as passing; the output warns about them. |
+| `failed` | A required check failed, was cancelled, timed out or is waiting for action. |
+| `pending` | A required check is still running, or has not reported while other checks run. |
+| `no_run` | GitHub has no check runs or commit statuses for this commit. |
+| `permission_denied` | Celesto's GitHub App can't read something the answer needs; `permission.needed` names it. |
+| `indeterminate` | The branch requires no checks, a required check never reported, or the evidence is incomplete. No checks never means passed. |
+
+- `--sha` takes the full 40-character SHA. Branch names and short SHAs are refused,
+  so the answer is always about one fixed commit.
+- `--branch` picks whose required checks apply. It defaults to the repository's
+  default branch.
+- A required check that ran more than once counts its newest run; the output
+  lists the earlier results. A rule that names an app counts only that app's
+  check runs. A rule for any source needs every check run and commit status of
+  that name to pass.
+- `--pr NUMBER --target head|merged` resolves a pull request to its current head
+  commit or to the commit its merge created. It never uses GitHub's test merge
+  commit. If the head moves while checks are read, the answer stays about the
+  commit it read and warns. Celesto's GitHub App does not have **Pull requests:
+  read**, so on a private repository `--pr` answers `permission_denied`; use
+  `--sha` instead.
+- `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
+  `required` with links, `warnings`, `permission` and `links`. A non-passing
+  answer also sets `error.code` to `ci_<verdict>`.
+
+The repository must run on Celesto CI for your organization; others answer
+`repository_not_found`. Use your dashboard's default API key, as for
+`celesto ci jobs list`. In MCP clients connected to Celesto, the same answer comes
+from the `ci_commit_status` tool, which needs `ci:read`. Celesto reads check runs,
+commit statuses and branch rules with its GitHub App and returns no logs, check
+output or status descriptions. A passed answer is CI evidence only; it does not
+show that the commit was deployed.
+
 ## Read the Celesto Bazel cache from your laptop
 
 Builds on your laptop can reuse what Celesto CI already built. Bazel only reads the cache; it never gets your API key:
