@@ -15233,7 +15233,7 @@
                     "accrued_cost_usd": {
                         "type": "string",
                         "title": "Accrued Cost Usd",
-                        "description": "Charged through the runner's last confirmation"
+                        "description": "Charged from the job's start through the runner's last confirmation"
                     }
                 },
                 "type": "object",
@@ -15244,7 +15244,7 @@
                     "accrued_cost_usd"
                 ],
                 "title": "RunningCIRunnerResponse",
-                "description": "A CI runner charging for its assigned job right now.\n\nInformational only: never add it to the period totals. Its checkpointed\nseconds are already in them, and the totals (cached) and this (live) are\nread at different moments, so no sum of the two is exact."
+                "description": "A CI runner charging for its assigned job right now.\n\nInformational only: never add it to the period totals. They may already\ninclude its checkpointed seconds, and the totals (cached) and this (live)\nare read at different moments, so no sum of the two is exact."
             },
             "RunningSandboxSpendResponse": {
                 "properties": {

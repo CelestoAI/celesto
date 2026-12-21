@@ -14,7 +14,15 @@ from types import ModuleType
 from typing import Annotated, Any
 
 import httpx
-from pydantic import BaseModel, BeforeValidator, Field, StrictInt, StrictStr, ValidationError
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    BeforeValidator,
+    Field,
+    StrictInt,
+    StrictStr,
+    ValidationError,
+)
 from rich.table import Table
 from rich.text import Text
 
@@ -561,8 +569,23 @@ def _decimal_text(value: object) -> object:
     return value
 
 
+def _iso_day(value: object) -> date:
+    # Only an ISO day: pydantic would read a number as a Unix time.
+    if not isinstance(value, str):
+        raise ValueError("a day must be YYYY-MM-DD")
+    return date.fromisoformat(value)
+
+
+def _iso_time(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("a time must be an ISO 8601 string")
+    return datetime.fromisoformat(value)
+
+
 _USD = Annotated[Decimal, BeforeValidator(_decimal_text), Field(ge=0, allow_inf_nan=False)]
 _SECONDS = Annotated[StrictInt, Field(ge=0)]
+_DAY = Annotated[date, BeforeValidator(_iso_day)]
+_TIME = Annotated[AwareDatetime, BeforeValidator(_iso_time)]
 
 
 class _UsageAmount(BaseModel):
@@ -571,7 +594,7 @@ class _UsageAmount(BaseModel):
 
 
 class _UsageDay(_UsageAmount):
-    day: date
+    day: _DAY
 
 
 class _UsageRepository(_UsageAmount):
@@ -580,7 +603,7 @@ class _UsageRepository(_UsageAmount):
 
 class _UsageRunner(BaseModel):
     size_id: StrictStr
-    started_at: datetime
+    started_at: _TIME
     hourly_cost_usd: _USD
     accrued_cost_usd: _USD
 
@@ -588,13 +611,18 @@ class _UsageRunner(BaseModel):
 class _Usage(BaseModel):
     """The backend's answer, checked; ``--json`` prints exactly these fields."""
 
-    from_day: date
-    to_day: date
+    from_day: _DAY
+    to_day: _DAY
     billed_seconds: _SECONDS
     estimated_cost_usd: _USD
     daily: list[_UsageDay]
     by_repository: list[_UsageRepository]
     running_now: list[_UsageRunner]
+
+
+def _days_after(day: date, days: int) -> date:
+    """``day`` plus ``days``, stopping at the last date Python can hold."""
+    return day + timedelta(days=days) if (date.max - day).days >= days else date.max
 
 
 def _usage_command(first: date, last: date) -> str:
@@ -628,22 +656,33 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
     last = to_day or today
     # The backend fills a missing --to with today and a missing --from with the
     # first of the --to month, so only these two ranges can be refused.
-    backwards = (
-        f"--from {from_day} is after --to {to_day}. Run '{_usage_command(to_day, from_day)}'."
-        if from_day and to_day
-        else f"--from {from_day} is after today ({today}, UTC). "
-        "Run 'celesto ci usage' for this month so far."
-    )
+    if from_day and to_day:
+        # Swapped, but never longer than one range.
+        swapped_end = min(from_day, _days_after(to_day, USAGE_RANGE_LIMIT_DAYS - 1))
+        backwards = (
+            f"--from {from_day} is after --to {to_day}. "
+            f"Run '{_usage_command(to_day, swapped_end)}'."
+        )
+        if swapped_end < from_day:
+            backwards += (
+                f" A range can cover at most {USAGE_RANGE_LIMIT_DAYS} days, "
+                "so read the rest in further ranges."
+            )
+    else:
+        backwards = (
+            f"--from {from_day} is after today ({today}, UTC). "
+            "Run 'celesto ci usage' for this month so far."
+        )
     first = from_day or last.replace(day=1)
-    extra_days = timedelta(days=USAGE_RANGE_LIMIT_DAYS - 1)
-    longest = first + extra_days if first <= date.max - extra_days else date.max
+    longest = _days_after(first, USAGE_RANGE_LIMIT_DAYS - 1)
     unavailable = "CI usage is temporarily unavailable. Retry in a few minutes."
     known: dict[tuple[int, str | None], CIError] = {
         (422, USAGE_BACKWARDS): CIError("invalid_date_range", backwards),
         (422, USAGE_TOO_LONG): CIError(
             "date_range_too_long",
             f"A range can cover at most {USAGE_RANGE_LIMIT_DAYS} days. "
-            f"Run '{_usage_command(first, longest)}', then the rest as a second range.",
+            f"Start with '{_usage_command(first, longest)}', then read the rest "
+            f"in further ranges of up to {USAGE_RANGE_LIMIT_DAYS} days.",
         ),
         (502, None): CIError("ci_usage_unavailable", unavailable),
         (503, None): CIError("ci_usage_unavailable", unavailable),

@@ -501,14 +501,15 @@ def _utc_day(_ctx: click.Context, _param: click.Parameter, value: str | None) ->
     default=None,
     callback=_utc_day,
     metavar="YYYY-MM-DD",
-    help="Last UTC day, included. Default: today.",
+    help="Last UTC day, included. Default: today, or 91 days after --from if that is earlier.",
 )
 @json_option
 def ci_usage(from_day: date | None, to_day: date | None, json_output: bool) -> Any:
     """Show billed CI runtime and its estimated cost, by repository.
 
-    Covers this UTC month so far unless you pass --from or --to; a range spans
-    at most 92 days. Runners are billed only while they run a job.
+    Covers this UTC month so far unless you pass --from or --to; a range covers
+    at most 92 days, both ends included. Runners are billed only while they run
+    a job.
     """
     _before_command(json_output=json_output)
     from celesto.cli import ci as handlers

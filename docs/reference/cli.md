@@ -137,8 +137,9 @@ celesto ci usage --from 2026-11-01 --to 2026-11-30 --json
 
 Shows billed CI runtime and its estimated cost by repository. The figures
 match the CI rows on the dashboard's Usage page. The default range is this UTC
-month so far. `--from` and `--to` are UTC days, both included, at most 92 days
-apart. Use the same login as the billing commands; scoped keys cannot read it.
+month so far. `--from` and `--to` are UTC days, both included, and a range
+covers at most 92 days. With only `--from`, the range ends today or after 92
+days, whichever comes first. Use the same login as the billing commands; scoped keys cannot read it.
 
 A runner is billed only while it runs a job. Queueing, boot, waiting for a
 job, teardown and spare runners are free. Totals update about every 15 minutes.
@@ -150,8 +151,8 @@ balance, run `celesto billing balance`.
 `estimated_cost_usd`. A `null` repository is CI runtime that could not be
 matched to one repository. A day missing from `daily` had no billed runtime.
 `data.running_now` lists runners working on a job right now, read live. Each
-`accrued_cost_usd` covers its whole job so far, and the totals may already
-include part of that time, so don't add the two. Zero means no billed runtime
+`accrued_cost_usd` covers its job through the host's last confirmation, and the
+totals may already include part of that time, so don't add the two. Zero means no billed runtime
 was recorded.
 If usage history is unavailable, the command fails with `ci_usage_unavailable`
 rather than reporting zero.

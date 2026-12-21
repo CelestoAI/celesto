@@ -975,7 +975,7 @@ def test_usage_errors_name_the_ci_command(
 CI_USAGE = "/v1/billing/usage/ci"
 # The backend's answer for the rows in its own CI usage test (backend
 # tests/e2e/test_ci_usage.py): money is a decimal string with every digit.
-USAGE = {
+USAGE: dict[str, Any] = {
     "from_day": "2026-11-29",
     "to_day": "2026-12-02",
     "billed_seconds": 6900,
@@ -1103,12 +1103,21 @@ def test_usage_rounds_only_for_people(backend: Backend, run: Runner) -> None:
             "Run 'celesto ci usage --from 2026-12-01 --to 2026-12-02'.",
         ),
         (
-            ("--from", "2026-09-01", "--to", "2026-12-02"),
+            ("--from", "2026-12-31", "--to", "2026-01-01"),
+            422,
+            "to must not be before from",
+            "invalid_date_range",
+            "--from 2026-12-31 is after --to 2026-01-01. "
+            "Run 'celesto ci usage --from 2026-01-01 --to 2026-04-02'. "
+            "A range can cover at most 92 days, so read the rest in further ranges.",
+        ),
+        (
+            ("--from", "2026-01-01", "--to", "2026-12-31"),
             422,
             "Date range is limited to 92 days",
             "date_range_too_long",
-            "A range can cover at most 92 days. Run 'celesto ci usage --from 2026-09-01 "
-            "--to 2026-12-01', then the rest as a second range.",
+            "A range can cover at most 92 days. Start with 'celesto ci usage --from 2026-01-01 "
+            "--to 2026-04-02', then read the rest in further ranges of up to 92 days.",
         ),
         # The deployed API hides why: rollup history is being prepared, or prices are unavailable.
         (
@@ -1203,6 +1212,12 @@ def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) ->
         {"billed_seconds": True},
         {"billed_seconds": "6900"},
         {"estimated_cost_usd": 0.35},
+        {"from_day": 0},
+        {"to_day": "2026-12-02T00:00:00"},
+        {"daily": [{"day": 0, "seconds": 1800, "estimated_cost_usd": "0.18"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "0"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": 1764669600}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00"}]},
         {"daily": [{"day": "2026-11-29", "seconds": 1800, "estimated_cost_usd": 0.18}]},
         {"by_repository": [{"repository": "acme/api", "seconds": 1}]},
         {"running_now": None},
