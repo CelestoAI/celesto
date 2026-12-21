@@ -778,7 +778,8 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
         emit_json(command, 0, data=_as_sent(data))
         return 0
     span = f"{usage.from_day.isoformat()} to {usage.to_day.isoformat()} (UTC)"
-    if usage.billed_seconds == 0 and usage.estimated_cost_usd == 0 and not usage.by_repository:
+    totals = bool(usage.billed_seconds or usage.estimated_cost_usd or usage.by_repository)
+    if not totals:
         print(f"No billed CI runtime from {span}.")
     else:
         print(f"CI usage from {span}")
@@ -794,16 +795,15 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
         ]
         header = ["REPOSITORY", "RUNTIME", "ESTIMATED COST"]
         widths = [max(len(row[i]) for row in [header, *rows]) for i in range(len(header))]
-        print()
-        for row in [header, *rows]:
-            print(f"{row[0]:<{widths[0]}}  {row[1]:>{widths[1]}}  {row[2]:>{widths[2]}}")
+        if rows:
+            print()
+            for row in [header, *rows]:
+                print(f"{row[0]:<{widths[0]}}  {row[1]:>{widths[1]}}  {row[2]:>{widths[2]}}")
     if usage.running_now:
         count = len(usage.running_now)
+        overlap = " Part of its time may already be in the totals above." if totals else ""
         print()
-        print(
-            f"Running now: {count} CI runner{'s' if count != 1 else ''} on a job. "
-            "Part of its time may already be in the totals above."
-        )
+        print(f"Running now: {count} CI runner{'s' if count != 1 else ''} on a job.{overlap}")
     print()
     print(
         "Runners are billed only while they run a job. Totals update about every 15 minutes "

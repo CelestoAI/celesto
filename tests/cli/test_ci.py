@@ -1094,6 +1094,19 @@ def test_usage_shows_a_cost_even_without_runtime(backend: Backend, run: Runner) 
     backend.serve(CI_USAGE, {**answer, "daily": [], "running_now": []})
     lines = run("usage").output.splitlines()
     assert lines[1:3] == ["Billed runtime:  0s", "Estimated cost:  $1.23"]
+    assert not any(line.startswith("REPOSITORY") for line in lines)
+
+
+def test_usage_with_no_totals_shows_a_live_runner_alone(backend: Backend, run: Runner) -> None:
+    empty = {**USAGE, "billed_seconds": 0, "estimated_cost_usd": "0", "daily": []}
+    backend.serve(CI_USAGE, {**empty, "by_repository": []})
+    assert run("usage").output.splitlines() == [
+        "No billed CI runtime from 2026-11-29 to 2026-12-02 (UTC).",
+        "",
+        "Running now: 1 CI runner on a job.",
+        "",
+        *USAGE_FOOTER,
+    ]
 
 
 def test_usage_rounds_only_for_people(backend: Backend, run: Runner) -> None:
