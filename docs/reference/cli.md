@@ -264,15 +264,20 @@ reason:
 - If GitHub takes more than 20 seconds to answer, the command fails with
   `github_timeout` and prints the same command to run again in a minute.
   Rate limits (`rate_limited`, `github_rate_limited`) print the same command
-  with when to run it again.
+  with when to run it again. So does `github_quota_reserved`: Celesto stops
+  reading while less than half of this hour's GitHub requests for Celesto CI
+  remain, since your CI runners use the same limit.
 - The CLI accepts `passed` only when every required check is named and its
   results show it passed: a finished check run that ended success, neutral or
   skipped, or a commit status in state success (for a check required from one
-  app, only check runs whose `app_id` is that app's). The answer must also name
-  the branch whose rules it read. Any other answer is `cloud_invalid_response`.
+  app, only check runs whose `app_id` is that app's; each required check must
+  give its `app_id`, null for any app). Every check the answer marks required
+  must have passed, its counts must show a passing check, and it must name the
+  branch whose rules it read. Any other answer is `cloud_invalid_response`.
 
 The repository must run on Celesto CI for your organization; others answer
-`repository_not_found`. Use your dashboard's default API key, as for
+`repository_not_found`. A repository renamed on GitHub answers
+`repository_renamed` with the command for its new name. Use your dashboard's default API key, as for
 `celesto ci jobs list`. In MCP clients connected to Celesto, the same answer comes
 from the `ci_commit_status` tool, which needs `ci:read`. Celesto reads check runs,
 commit statuses and branch rules with its GitHub App and returns no logs, check

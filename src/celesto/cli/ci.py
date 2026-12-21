@@ -844,6 +844,8 @@ BRANCH_SOURCES = {
 }
 _CONTROL = dict.fromkeys([*range(0x20), 0x7F, *range(0x80, 0xA0)])
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
+# A GitHub OWNER/REPO name, as a server may name a renamed repository.
+_REPOSITORY = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 
 
 def _plain(value: Any) -> str:
@@ -895,8 +897,9 @@ def _answers_request(
     """Whether the answer is about the request, repository, commit and branch rules asked for.
 
     A passed answer must also show the rules were read and every required
-    check passed, in every result given for it: it can't pass with no
-    required checks or with one that did not pass.
+    check passed, in every result given for it and in every check marked
+    required: it can't pass with no required checks or with one that did not
+    pass.
     """
     if (
         not isinstance(data.get("repository"), str)
@@ -927,6 +930,7 @@ def _answers_request(
             or not isinstance(required, list)
             or not required
             or not all(_required_passed(entry) for entry in required)
+            or not _checks_agree(data.get("checks"), data.get("counts"))
         ):
             return False
     # Rules are read only for a resolved commit; they must be the --branch rules asked for.
@@ -978,13 +982,29 @@ def _same(value: Any, expected: Any) -> bool:
 _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 
+def _checks_agree(checks: Any, counts: Any) -> bool:
+    """A passed answer's checks and counts agree with it: every check marked required passed, and at
+    least one check was counted as passing."""
+    if not isinstance(checks, list) or not isinstance(counts, dict):
+        return False
+    if any(
+        not isinstance(check, dict)
+        or (check.get("required") is not False and check.get("outcome") != "passed")
+        for check in checks
+    ):
+        return False
+    contexts, passed = counts.get("contexts"), counts.get("passed")
+    return type(contexts) is int and type(passed) is int and 1 <= passed <= contexts
+
+
 def _required_passed(entry: Any) -> bool:
     """A named required check that passed, by its outcome and the evidence of each of its results.
 
     A check required from one app passes only on check runs that name that
-    app's id: GitHub doesn't say which app posted a commit status.
+    app's id: GitHub doesn't say which app posted a commit status. The app id
+    must be given, as null for any app.
     """
-    if not isinstance(entry, dict) or entry.get("outcome") != "passed":
+    if not isinstance(entry, dict) or entry.get("outcome") != "passed" or "app_id" not in entry:
         return False
     name, app_id, results = entry.get("name"), entry.get("app_id"), entry.get("results")
     if not isinstance(name, str) or not name.strip():
@@ -1033,6 +1053,16 @@ def _status_errors(
                 f"{repository} is not a repository your Celesto organization runs on Celesto CI. "
                 "Run 'celesto ci jobs list' to see your jobs and their repositories.",
             )
+        if status_code == 404 and code == "repository_renamed":
+            renamed = detail.get("repository") if isinstance(detail, dict) else None
+            if isinstance(renamed, str) and _REPOSITORY.fullmatch(renamed):
+                command = _status_command(renamed, sha, pull_request, target, branch)
+                return CIError(code, f"{repository} is now {renamed} on GitHub. Run '{command}'.")
+            return CIError(
+                code,
+                f"{repository} has a new name on GitHub. "
+                "Run 'celesto ci status' again with --repo set to its new name.",
+            )
         if status_code == 404 and code == "commit_not_found" and sha is None:
             return CIError(
                 code,
@@ -1063,17 +1093,20 @@ def _status_errors(
                 "Too many CI status checks for your organization in the last minute. "
                 f"In a minute, run '{again}' again.",
             )
-        if status_code == 503 and code == "github_rate_limited":
+        if status_code == 503 and code in {"github_rate_limited", "github_quota_reserved"}:
             wait = detail.get("retry_after") if isinstance(detail, dict) else None
             when = (
                 f"in {wait} seconds"
                 if type(wait) is int and 0 < wait <= 86400
                 else "in a few minutes"
             )
-            return CIError(
-                code,
-                f"GitHub's rate limit for Celesto CI is used up. Run '{again}' again {when}.",
+            why = (
+                "GitHub's rate limit for Celesto CI is used up."
+                if code == "github_rate_limited"
+                else "Less than half of this hour's GitHub requests for Celesto CI remain, "
+                "and Celesto keeps them for your CI runners."
             )
+            return CIError(code, f"{why} Run '{again}' again {when}.")
         if status_code == 504 and code == "github_timeout":
             return CIError(
                 code,

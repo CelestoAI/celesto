@@ -1713,6 +1713,24 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     for app in (999, None, "15368"):
         elsewhere = {**tests, "results": [{**shown, "app_id": app}]}
         assert refused({**PASSED, "required": [elsewhere, PASSED["required"][1]]}, *exact), app
+    # A required check that doesn't say which app it is required from is not "any app".
+    unpinned = {key: value for key, value in tests.items() if key != "app_id"}
+    assert refused({**PASSED, "required": [unpinned, PASSED["required"][1]]}, *exact)
+    # A check marked required that didn't pass, or counts with no passing check, contradict a pass.
+    listed = {"name": "tests", "kind": "check_run", "outcome": "passed", "required": True}
+    for checks, counts in (
+        ([{**listed, "outcome": "failed"}], PASSED["counts"]),
+        ([{**listed, "required": None, "outcome": "unknown"}], PASSED["counts"]),
+        ([listed], {**PASSED["counts"], "passed": 0}),
+        ([listed], {**PASSED["counts"], "passed": 3}),
+        ([listed], {**PASSED["counts"], "contexts": None}),
+        (None, PASSED["counts"]),
+    ):
+        assert refused({**PASSED, "checks": checks, "counts": counts}, *exact), (checks, counts)
+    # A failing check no rule requires doesn't.
+    optional = {"name": "docs", "kind": "check_run", "outcome": "failed", "required": False}
+    backend.serve(STATUS, {**PASSED, "checks": [listed, optional]})
+    assert run("status", "--repo", "acme/api", *exact).exit_code == 0
     # A required check without a name or with an app id GitHub never uses, or a blank rules branch.
     for entry in ({**tests, "name": " "}, {**tests, "name": None}, {**tests, "app_id": True}):
         unnamed = {**PASSED, "required": [entry, PASSED["required"][1]]}
@@ -1952,6 +1970,28 @@ def test_status_resolves_a_pull_request_only_to_the_named_target(
         ),
         (
             404,
+            {
+                "error_code": "repository_renamed",
+                "message": "server text",
+                "repository": "acme/api-v2",
+            },
+            "repository_renamed",
+            "acme/api is now acme/api-v2 on GitHub. "
+            f"Run 'celesto ci status --repo acme/api-v2 --sha {POST_MERGE}'.",
+        ),
+        (
+            404,
+            {
+                "error_code": "repository_renamed",
+                "message": "server text",
+                "repository": "x; rm -rf /",
+            },
+            "repository_renamed",
+            "acme/api has a new name on GitHub. "
+            "Run 'celesto ci status' again with --repo set to its new name.",
+        ),
+        (
+            404,
             {"error_code": "commit_not_found", "message": "server text"},
             "commit_not_found",
             f"Commit {POST_MERGE} was not found in acme/api on GitHub. "
@@ -1977,6 +2017,14 @@ def test_status_resolves_a_pull_request_only_to_the_named_target(
             "github_rate_limited",
             "GitHub's rate limit for Celesto CI is used up. "
             f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE}' again in 120 seconds.",
+        ),
+        (
+            503,
+            {"error_code": "github_quota_reserved", "message": "server text", "retry_after": 900},
+            "github_quota_reserved",
+            "Less than half of this hour's GitHub requests for Celesto CI remain, "
+            "and Celesto keeps them for your CI runners. "
+            f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE}' again in 900 seconds.",
         ),
         (
             504,

@@ -368,7 +368,9 @@ memory, sticky disks, cross-job log search.
   same check in separate workflow runs that disagree, or a finished workflow
   run whose latest attempt's job list (carried-over jobs included) the check
   runs don't all match yet, or whose other check runs aren't shown to be
-  earlier attempts' jobs (or no jobs at all), are unknown, as is any required
+  earlier attempts' jobs of the same name and result (or no jobs at all), or
+  whose latest attempt doesn't show a later job for every earlier job of a
+  name, are unknown, as is any required
   check it may hold (any name when its list can't be read or trusted, or the
   workflow runs themselves can't); a check run from a newer attempt, a
   workflow run that is running a rerun, or a running or newer run that hasn't
@@ -392,7 +394,9 @@ memory, sticky disks, cross-job log search.
   run with a passing conclusion, or a commit status in state success; only
   check runs naming that app's id for a check required from one app), and
   every required check is
-  named and the rules branch isn't blank. `indeterminate`, like `pending`,
+  named, gives its app id (null for any app), and the rules branch isn't
+  blank; every check marked required in `checks` passed, and the counts show
+  a passing check. `indeterminate`, like `pending`,
   prints the command to ask again. Pull
   request numbers must be JSON integers: `true` is not pull request 1. Each
   result of a check is printed with its own outcome and link.
