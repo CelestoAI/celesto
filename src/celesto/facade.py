@@ -1837,7 +1837,8 @@ class Celesto:
             return self.resume()
 
         self._info = self._sdk.start(self._vm_id, boot_timeout=boot_timeout)
-        self._reset_runtime_state(close_ssh=False)
+        # A cold boot can rotate the host key even when the endpoint is unchanged.
+        self._reset_runtime_state()
         logger.info("VM %s started", self._vm_id)
 
         # Inject environment variables after boot if configured.
@@ -3149,7 +3150,8 @@ class Celesto:
             return self
 
         self._info = await self._sdk.async_start(self._vm_id, boot_timeout=boot_timeout)
-        self._reset_runtime_state(close_ssh=False)
+        # A cold boot can rotate the host key even when the endpoint is unchanged.
+        self._reset_runtime_state()
 
         env_vars = self._info.config.env_vars
         if env_vars:
@@ -3703,7 +3705,11 @@ modprobe 9pnet_virtio""".strip()
 
     def _refresh_info(self) -> None:
         """Refresh the cached VMInfo from the state store."""
-        self._info = self._sdk.get(self._vm_id)
+        info = self._sdk.get(self._vm_id)
+        # Another handle may have restarted this VM at the same SSH endpoint.
+        if getattr(self, "_ssh", None) is not None and info.pid != self._info.pid:
+            self._reset_runtime_state()
+        self._info = info
 
     def _ssh_endpoint(self) -> tuple[str, int]:
         """Return the preferred host/port endpoint for guest SSH.
