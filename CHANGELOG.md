@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.19 — 2026-12-22
+
 ### Added
 
 - See billed CI runtime and estimated cost by repository with `celesto ci usage`. The default range is this UTC month so far; `--from` and `--to` pick other UTC days. `--json` adds daily figures and the runners working on a job now.
