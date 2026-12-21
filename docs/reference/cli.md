@@ -140,7 +140,7 @@ match the CI rows on the dashboard's Usage page. The default range is this UTC
 month so far. `--from` and `--to` are UTC days, both included, and a range
 covers at most 92 days. With only `--from`, the range ends today or after 92
 days, whichever comes first. Use the same login as the billing commands; scoped keys cannot read it.
-A range Celesto hasn't added up recently can take up to a minute.
+The first read of a range can be slow, so the command waits up to 60 seconds for Celesto to respond.
 
 A runner is billed only while it runs a job. Queueing, boot, waiting for a
 job, teardown and spare runners are free. Totals update about every 15 minutes.

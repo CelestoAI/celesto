@@ -85,8 +85,8 @@ class _Connection:
         names a field the answer must carry as a list. ``known`` maps a status
         and the backend's exact ``detail`` text, or ``None`` for any detail, to
         the error to report; ``subject`` names what a refused API key can't read.
-        ``wait`` is how many seconds to wait for the answer once connected, instead
-        of the client's limit; ``timed_out`` is the error to report when it runs out.
+        ``wait`` is how many seconds the server may stay silent once connected,
+        instead of the client's limit; ``timed_out`` is the error to report then.
         """
         if job_id is not None:
             kwargs["job_id"] = job_id
@@ -573,7 +573,8 @@ USAGE_RANGE_LIMIT_DAYS = 92
 USAGE_BACKWARDS = "to must not be before from"
 USAGE_TOO_LONG = f"Date range is limited to {USAGE_RANGE_LIMIT_DAYS} days"
 # A range the backend hasn't added up recently can take over 30 seconds, the
-# client's limit; it is then cached, so the next read is quick.
+# client's limit. It then keeps the result for up to 5 minutes, so a retry is
+# usually quick.
 USAGE_WAIT_SECONDS = 60
 
 
@@ -697,8 +698,13 @@ def _days_after(day: date, days: int) -> date:
     return day + timedelta(days=days) if (date.max - day).days >= days else date.max
 
 
-def _usage_command(first: date, last: date) -> str:
-    return f"celesto ci usage --from {first.isoformat()} --to {last.isoformat()}"
+def _usage_command(first: date | None, last: date | None) -> str:
+    command = "celesto ci usage"
+    if first:
+        command += f" --from {first.isoformat()}"
+    if last:
+        command += f" --to {last.isoformat()}"
+    return command
 
 
 def _runtime(seconds: int) -> str:
@@ -782,8 +788,8 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
             wait=USAGE_WAIT_SECONDS,
             timed_out=CIError(
                 "ci_usage_timeout",
-                f"Celesto took longer than {USAGE_WAIT_SECONDS} seconds to add up CI usage. "
-                "Retry in a minute, or ask for fewer days with --from and --to.",
+                f"Celesto didn't respond for {USAGE_WAIT_SECONDS} seconds. "
+                f"Wait a minute, then run '{_usage_command(from_day, to_day)}' again.",
             ),
         ),
     )

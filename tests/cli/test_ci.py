@@ -93,7 +93,7 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Backend
                 }
             )
             if parts.path in stub.silent:
-                stub.closing.wait()
+                stub.closing.wait(10)  # bounded, so a client without a limit fails, not hangs
                 return
             status, body = stub.routes.get(parts.path, (404, {"detail": "Not Found"}))
             payload = json.dumps(body).encode()
@@ -1352,18 +1352,39 @@ def test_usage_waits_longer_for_an_answer_than_other_ci_commands(
     }
 
 
-def test_usage_that_takes_too_long_says_to_retry_or_ask_for_fewer_days(
+@pytest.mark.parametrize(
+    "dates",
+    [(), ("--from", "2026-11-29"), ("--from", "2026-11-29", "--to", "2026-12-02")],
+)
+def test_usage_that_gets_no_answer_gives_the_command_to_run_again(
     backend: Backend,
     run: Runner,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    dates: tuple[str, ...],
 ) -> None:
     monkeypatch.setattr(ci, "USAGE_WAIT_SECONDS", 0.2)
     backend.silent.add(CI_USAGE)
     message = (
-        "Celesto took longer than 0.2 seconds to add up CI usage. "
-        "Retry in a minute, or ask for fewer days with --from and --to."
+        "Celesto didn't respond for 0.2 seconds. "
+        f"Wait a minute, then run '{' '.join(('celesto ci usage', *dates))}' again."
     )
-    assert _error(run("usage", "--json")) == {"code": "ci_usage_timeout", "message": message}
-    assert main(["ci", "usage"]) == 1
+    assert _error(run("usage", *dates, "--json")) == {
+        "code": "ci_usage_timeout",
+        "message": message,
+    }
+    assert main(["ci", "usage", *dates]) == 1
     assert message in " ".join(capsys.readouterr().err.replace("│", " ").split())
+
+
+def test_usage_that_cannot_connect_in_time_still_says_to_check_the_connection(
+    backend: Backend, run: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    assert _error(run("usage", "--json")) == {
+        "code": "cloud_transport_error",
+        "message": "Could not reach Celesto (ConnectTimeout). Check your connection and retry.",
+    }
