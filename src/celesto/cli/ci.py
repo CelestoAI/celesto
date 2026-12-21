@@ -630,9 +630,10 @@ class _UsageDay(_UsageAmount):
 
 
 def _printable(value: str) -> str:
-    # Repository names are printed: no control or escape characters, no lone surrogates.
-    if not value or not value.isprintable():
-        raise ValueError("a repository must be a printable name")
+    # Repository names are printed. GitHub names are visible ASCII, so refuse
+    # blanks, control or escape characters and anything a plain terminal can't show.
+    if not value.strip() or not value.isascii() or not value.isprintable():
+        raise ValueError("a repository must be a printable ASCII name")
     return value
 
 
@@ -777,7 +778,7 @@ def run_usage(*, from_day: date | None, to_day: date | None, json_output: bool) 
         emit_json(command, 0, data=_as_sent(data))
         return 0
     span = f"{usage.from_day.isoformat()} to {usage.to_day.isoformat()} (UTC)"
-    if usage.billed_seconds == 0 and not usage.by_repository:
+    if usage.billed_seconds == 0 and usage.estimated_cost_usd == 0 and not usage.by_repository:
         print(f"No billed CI runtime from {span}.")
     else:
         print(f"CI usage from {span}")

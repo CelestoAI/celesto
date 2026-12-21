@@ -1089,6 +1089,13 @@ def test_usage_without_ci_runtime_says_so(backend: Backend, run: Runner) -> None
     assert json.loads(run("usage", "--json").output)["data"] == nothing
 
 
+def test_usage_shows_a_cost_even_without_runtime(backend: Backend, run: Runner) -> None:
+    answer = {**USAGE, "billed_seconds": 0, "estimated_cost_usd": "1.23", "by_repository": []}
+    backend.serve(CI_USAGE, {**answer, "daily": [], "running_now": []})
+    lines = run("usage").output.splitlines()
+    assert lines[1:3] == ["Billed runtime:  0s", "Estimated cost:  $1.23"]
+
+
 def test_usage_rounds_only_for_people(backend: Backend, run: Runner) -> None:
     repositories = [
         {"repository": "acme/big", "seconds": 4_000_000, "estimated_cost_usd": "1234.565"},
@@ -1266,7 +1273,14 @@ def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) ->
         {"by_repository": [{"repository": "acme/api", "seconds": 1}]},
         *(
             {"by_repository": [{"repository": name, "seconds": 1, "estimated_cost_usd": "0.01"}]}
-            for name in ("", "acme/\x1b[31mapi", "acme/api\nTotal: $0", "acme/\ud800")
+            for name in (
+                "",
+                "   ",
+                "acme/é",
+                "acme/\x1b[31mapi",
+                "acme/api\nTotal: $0",
+                "acme/\ud800",
+            )
         ),
         {"running_now": None},
     ],
