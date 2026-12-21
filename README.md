@@ -165,6 +165,58 @@ celesto computer delete agent-job --json
 
 Use unique names for concurrent jobs. Prefer `exec` for automation; reserve `shell`, `ssh`, and `desktop` for interactive work. Commands return a nonzero exit code on failure, and JSON errors include a recovery command when Celesto can provide one.
 
+## Can your balance cover the next CI run?
+
+Running out of credit can interrupt jobs and delay a release. You can now check
+your balance, runner prices and automatic top-ups from the terminal before you
+start a batch. Use the numbers to decide whether to run everything now, split
+the batch or add credit first.
+
+For example, **40 Large jobs running for 30 minutes each cost $1.60** at
+$0.08 per runner-hour. With $2 in prepaid credit, that leaves $0.40 for retries
+and other work. A balance check includes recorded usage, but it reserves no
+credit. Allow for the time left on jobs already running.
+
+Runner prices are public. For workspace checks, sign in with `celesto auth login`
+or set `CELESTO_API_KEY` to your workspace's default key. It has permissions
+beyond billing, so keep it out of pull request jobs.
+
+```bash
+celesto billing rates
+celesto billing balance
+celesto billing auto-topup
+```
+
+If you rely on automatic top-ups, check whether they're enabled, paused or at
+the monthly limit. That limit covers automatic purchases only. Manual purchases
+can take total spending above it.
+
+To estimate a batch in your own release process, add
+[`--json` to any billing command](docs/reference/cli.md#check-cloud-billing)
+or use Python to calculate the cost at the current rate.
+
+```python
+from celesto import Billing
+
+jobs = 40
+minutes_per_job = 30
+rates = {rate.id: rate.hourly_rate_usd for rate in Billing.rates()}
+estimate = rates["large"] * jobs * minutes_per_job / 60
+print(f"Estimated batch cost: ${estimate:.2f}")
+
+balance = Billing.balance()
+if balance.available and balance.prepaid_credit_remaining_usd is not None:
+    print(f"Prepaid credit: ${balance.prepaid_credit_remaining_usd}")
+else:
+    print("Prepaid balance unavailable. Check Billing before starting.")
+
+topup = Billing.auto_topup()
+print("Auto top-up enabled:", topup.enabled)
+if topup.paused_reason:
+    print("Paused:", topup.paused_reason)
+print("Monthly limit reached:", topup.monthly_limit_reached)
+```
+
 ## Run Pi in Celesto Cloud
 
 Run Pi's coding tools in a Celesto computer while keeping its interface and model authentication local:

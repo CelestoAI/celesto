@@ -65,7 +65,17 @@ def _before_command(*, json_output: bool = False, skip_update_notice: bool = Fal
         feature = "image"
     elif noun in {"setup", "doctor", "bridge"}:
         feature = "setup"
-    elif noun in {"auth", "bazel", "ci", "update", "completion", "config", "server", "ui"}:
+    elif noun in {
+        "auth",
+        "bazel",
+        "billing",
+        "ci",
+        "update",
+        "completion",
+        "config",
+        "server",
+        "ui",
+    }:
         return
     else:
         feature = "setup"
@@ -131,7 +141,7 @@ def computer_provider_options(function: Any, *, cloud_supported: bool = True) ->
         if local and cloud:
             raise click.UsageError("Choose either --local or --cloud, not both.")
         if cloud and not cloud_supported:
-            action = click.get_current_context().info_name
+            action = click.get_current_context().info_name or ""
             guidance = {
                 "open": "Open the computer",
                 "logs": "View the computer's logs",
@@ -186,17 +196,17 @@ def cli(ctx: click.Context) -> int | None:
     return None
 
 
-@cli.result_callback()  # type: ignore[misc]
-@click.pass_context  # type: ignore[misc]
-def _record_cli_result(ctx: click.Context, result: Any, **_kwargs: Any) -> Any:
+@cli.result_callback()
+@click.pass_context
+def _record_cli_result(ctx: click.Context, /, result: Any, **_kwargs: Any) -> Any:
     feature = (ctx.obj or {}).get("_telemetry_feature")
     if feature is not None and (result is None or result == 0):
         _telemetry.record_success("cli", feature)
     return result
 
 
-@cli.group(context_settings=CONTEXT_SETTINGS, invoke_without_command=True)  # type: ignore[misc]
-@click.pass_context  # type: ignore[misc]
+@cli.group(context_settings=CONTEXT_SETTINGS, invoke_without_command=True)
+@click.pass_context
 def config(ctx: click.Context) -> None:
     """View and change Celesto settings."""
     if ctx.invoked_subcommand is None:
@@ -204,8 +214,8 @@ def config(ctx: click.Context) -> None:
         click.echo(f"telemetry: {'on' if enabled else 'off'} ({source})")
 
 
-@config.group("telemetry", context_settings=CONTEXT_SETTINGS, invoke_without_command=True)  # type: ignore[misc]
-@click.pass_context  # type: ignore[misc]
+@config.group("telemetry", context_settings=CONTEXT_SETTINGS, invoke_without_command=True)
+@click.pass_context
 def telemetry_config(ctx: click.Context) -> None:
     """View or change local usage telemetry."""
     if ctx.invoked_subcommand is None:
@@ -213,7 +223,7 @@ def telemetry_config(ctx: click.Context) -> None:
         click.echo(f"Telemetry is {'on' if enabled else 'off'} ({source}).")
 
 
-@telemetry_config.command("on")  # type: ignore[misc]
+@telemetry_config.command("on")
 def telemetry_on() -> None:
     """Allow local usage telemetry after its first-use notice."""
     try:
@@ -230,7 +240,7 @@ def telemetry_on() -> None:
         click.echo(f"Telemetry preference is on, but {source} keeps it off.")
 
 
-@telemetry_config.command("off")  # type: ignore[misc]
+@telemetry_config.command("off")
 def telemetry_off() -> None:
     """Stop sending local usage telemetry."""
     try:
@@ -328,6 +338,41 @@ def bazel_credential_helper(action: str) -> Any:
     from celesto.cli import bazel as handlers
 
     return handlers.run_credential_helper(action)
+
+
+@cli.group(context_settings=CONTEXT_SETTINGS)
+def billing() -> None:
+    """Check prepaid credit, rates and automatic purchases."""
+
+
+@billing.command("balance")
+@json_option
+def billing_balance(json_output: bool) -> int:
+    """Show remaining prepaid credit after recorded usage."""
+    _before_command(json_output=json_output)
+    from celesto.cli.billing import run
+
+    return run("balance", json_output=json_output)
+
+
+@billing.command("rates")
+@json_option
+def billing_rates(json_output: bool) -> int:
+    """List current hourly USD rates by size."""
+    _before_command(json_output=json_output)
+    from celesto.cli.billing import run
+
+    return run("rates", json_output=json_output)
+
+
+@billing.command("auto-topup")
+@json_option
+def billing_auto_topup(json_output: bool) -> int:
+    """Show automatic top-up settings and this month's automatic purchases."""
+    _before_command(json_output=json_output)
+    from celesto.cli.billing import run
+
+    return run("auto-topup", json_output=json_output)
 
 
 @cli.group(context_settings=CONTEXT_SETTINGS)

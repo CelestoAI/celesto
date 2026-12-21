@@ -84,6 +84,44 @@ Run it:
 node quickstart.mjs
 ```
 
+## Can your balance cover the next CI run?
+
+Show your team the remaining credit, runner prices and auto top-up status in
+your release dashboard. Before starting a large batch, they can decide whether
+to run everything now, split the batch or add credit to avoid interruptions.
+
+For example, **40 Large jobs running for 30 minutes each cost $1.60** at
+$0.08 per runner-hour. With $2 in prepaid credit, that leaves $0.40 for retries
+and other work. Allow for the remaining time on active jobs. The balance
+includes recorded usage and reserves no credit.
+
+Run this check on a trusted server. Rates are public. The balance and auto
+top-up checks use your workspace's default API key, which has permissions
+beyond billing. Keep it out of browser code and pull request jobs.
+
+```js
+import { Billing } from "@celestoai/sdk";
+
+const rates = await Billing.rates();
+const large = rates.find((rate) => rate.id === "large");
+if (large) console.log(`Large runner: $${large.hourlyRateUsd}/hour`);
+
+const balance = await Billing.balance();
+if (balance.available && balance.prepaidCreditRemainingUsd !== null) {
+  console.log(`Prepaid credit: $${balance.prepaidCreditRemainingUsd}`);
+} else {
+  console.log("Prepaid balance unavailable. Check Billing before starting.");
+}
+
+const topup = await Billing.autoTopup();
+console.log("Auto top-up enabled:", topup.enabled);
+if (topup.pausedReason) console.log("Paused:", topup.pausedReason);
+console.log("Monthly limit reached:", topup.monthlyLimitReached);
+```
+
+The SDK returns USD amounts as decimal strings. The monthly limit covers
+automatic purchases only. Manual purchases can take total spending above it.
+
 ## Computers
 
 A computer is a disposable cloud machine for your app or agent. By default,

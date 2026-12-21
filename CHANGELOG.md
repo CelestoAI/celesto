@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Check prepaid credit, hourly rates and automatic top-up settings with Python `Billing` or `celesto billing balance`, `rates` and `auto-topup`. Each command supports `--json`.
+
 ## 0.1.17 — 2026-12-18
 
 ### Changed
