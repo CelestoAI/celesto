@@ -1446,10 +1446,44 @@ def _required(
     }
 
 
+def _listed(required: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The backend's `checks` for these required checks: one context per result, marked required."""
+    keys = ("kind", "app_id", "app", "status", "conclusion", "outcome", "note", "url")
+    return [
+        {
+            "name": entry["name"],
+            **{key: result.get(key) for key in keys},
+            "started_at": "2026-12-21T10:00:00Z",
+            "completed_at": "2026-12-21T10:05:00Z",
+            "attempts": result.get("attempts", 1),
+            "earlier": result.get("earlier", []),
+            "required": True,
+        }
+        for entry in required
+        for result in entry["results"]
+    ]
+
+
+def _counts(checks: list[dict[str, Any]]) -> dict[str, int]:
+    """The backend's `counts` for these checks."""
+    runs = [check for check in checks if check["kind"] == "check_run"]
+    return {
+        "check_runs": sum(check["attempts"] for check in runs),
+        "statuses": len(checks) - len(runs),
+        "contexts": len(checks),
+        **{
+            outcome: sum(check["outcome"] == outcome for check in checks)
+            for outcome in ("passed", "failed", "pending", "unknown")
+        },
+    }
+
+
 def _answer(
     verdict: str, sha: str | None, summary: str, required: list[dict[str, Any]], **extra: Any
 ) -> dict[str, Any]:
     """The backend's commit-status answer (github_commit_ci_status.py), as the route returns it."""
+    checks = extra.pop("checks", None)
+    checks = _listed(required) if checks is None else checks
     return {
         "repository": "acme/api",
         "requested": {"sha": sha, "pull_request": None, "target": None, "branch": None},
@@ -1466,17 +1500,9 @@ def _answer(
             "status": "ok",
         },
         "required": required,
-        "checks": [],
+        "checks": checks,
         "checks_omitted": 0,
-        "counts": {
-            "check_runs": 2,
-            "statuses": 0,
-            "contexts": 2,
-            "passed": 2,
-            "failed": 0,
-            "pending": 0,
-            "unknown": 0,
-        },
+        "counts": _counts(checks),
         "permission": None,
         "warnings": [],
         "links": {
@@ -1783,20 +1809,61 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     # A required check that doesn't say which app it is required from is not "any app".
     unpinned = {key: value for key, value in tests.items() if key != "app_id"}
     assert refused({**PASSED, "required": [unpinned, PASSED["required"][1]]}, *exact)
-    # A check marked required that didn't pass, or counts with no passing check, contradict a pass.
-    listed = {"name": "tests", "kind": "check_run", "outcome": "passed", "required": True}
-    for checks, counts in (
-        ([{**listed, "outcome": "failed"}], PASSED["counts"]),
-        ([{**listed, "required": None, "outcome": "unknown"}], PASSED["counts"]),
-        ([listed], {**PASSED["counts"], "passed": 0}),
-        ([listed], {**PASSED["counts"], "passed": 3}),
-        ([listed], {**PASSED["counts"], "contexts": None}),
-        (None, PASSED["counts"]),
+    # A check marked required that didn't pass, by its outcome or its own evidence, isn't the
+    # required app's, or isn't listed as required; or counts that don't add up to the checks listed.
+    listed, built = PASSED["checks"]
+    counts = PASSED["counts"]
+    for checks, counted in (
+        ([{**listed, "outcome": "failed"}, built], counts),
+        ([{**listed, "required": None, "outcome": "unknown"}, built], counts),
+        ([{**listed, "conclusion": "failure"}, built], counts),
+        ([{**listed, "status": "in_progress", "conclusion": None}, built], counts),
+        ([{**listed, "app_id": 999}, built], counts),
+        ([{**listed, "name": "other"}, built], counts),
+        (
+            [{**listed, "required": False, "outcome": "failed", "conclusion": "failure"}, built],
+            counts,
+        ),
+        ([listed, built], {**counts, "passed": 0}),
+        ([listed, built], {**counts, "passed": 3}),
+        ([listed, built], {**counts, "contexts": None}),
+        ([listed, built], {**counts, "contexts": 1, "passed": 1, "failed": 4}),
+        ([listed, built], {**counts, "failed": 1}),
+        ([listed], counts),
+        (None, counts),
     ):
-        assert refused({**PASSED, "checks": checks, "counts": counts}, *exact), (checks, counts)
-    # A failing check no rule requires doesn't.
-    optional = {"name": "docs", "kind": "check_run", "outcome": "failed", "required": False}
-    backend.serve(STATUS, {**PASSED, "checks": [listed, optional]})
+        assert refused({**PASSED, "checks": checks, "counts": counted}, *exact), (checks, counted)
+    # Each rule on its own: counts that add up but don't match the outcomes listed, a required check
+    # not among the checks, and with checks left out, too few contexts, counts that don't add up,
+    # or a check marked required that no required check counts.
+    for answer in (
+        {**PASSED, "counts": {**counts, "passed": 1, "failed": 1}},
+        {**PASSED, "checks": [listed], "counts": {**counts, "contexts": 1, "passed": 1}},
+        {**PASSED, "checks_omitted": 1},
+        {**PASSED, "checks": [listed], "checks_omitted": 1, "counts": {**counts, "failed": 1}},
+        {**PASSED, "checks": [{**listed, "app_id": 999}], "checks_omitted": 1},
+    ):
+        assert refused(answer, *exact), answer
+    assert refused({**PASSED, "checks_omitted": -1}, *exact)
+    assert refused({**PASSED, "checks_omitted": None}, *exact)
+    # A commit status that passed has a state and no conclusion.
+    by_status = _required("lint", "passed", None, 0)["results"][0]
+    by_status.update(kind="status", app_id=None, app=None, status="success")
+    lint = {**_required("lint", "passed", None, 0), "app_id": None, "results": [by_status]}
+    with_status = [*PASSED["required"], lint]
+    backend.serve(STATUS, _answer("passed", POST_MERGE, "All 3 passed.", with_status))
+    assert run("status", "--repo", "acme/api", *exact).exit_code == 0
+    concluded = {**lint, "results": [{**by_status, "conclusion": "failure"}]}
+    contradicted = [*PASSED["required"], concluded]
+    assert refused(_answer("passed", POST_MERGE, "All 3 passed.", contradicted), *exact)
+    # A failing check no rule requires doesn't contradict a pass; checks left out of the list count.
+    optional = {**listed, "name": "docs", "outcome": "failed", "conclusion": "failure"}
+    optional["required"] = False
+    failing = {**counts, "contexts": 3, "failed": 1}
+    backend.serve(STATUS, {**PASSED, "checks": [listed, built, optional], "counts": failing})
+    assert run("status", "--repo", "acme/api", *exact).exit_code == 0
+    left_out = {**PASSED, "checks": [listed], "checks_omitted": 1}
+    backend.serve(STATUS, left_out)
     assert run("status", "--repo", "acme/api", *exact).exit_code == 0
     # A required check without a name or with an app id GitHub never uses, or a blank rules branch.
     for entry in ({**tests, "name": " "}, {**tests, "name": None}, {**tests, "app_id": True}):
@@ -2089,8 +2156,8 @@ def test_status_resolves_a_pull_request_only_to_the_named_target(
             503,
             {"error_code": "github_quota_reserved", "message": "server text", "retry_after": 900},
             "github_quota_reserved",
-            "Less than half of this hour's GitHub requests for Celesto CI remain, "
-            "and Celesto keeps them for your CI runners. "
+            "Celesto keeps half of this hour's GitHub requests for Celesto CI for your CI runners, "
+            "and too few others remain to answer. "
             f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE}' again in 900 seconds.",
         ),
         (

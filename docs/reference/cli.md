@@ -265,16 +265,21 @@ reason:
 - If GitHub takes more than 20 seconds to answer, the command fails with
   `github_timeout` and prints the same command to run again in a minute.
   Rate limits (`rate_limited`, `github_rate_limited`) print the same command
-  with when to run it again. So does `github_quota_reserved`: Celesto stops
-  reading while less than half of this hour's GitHub requests for Celesto CI
-  remain, since your CI runners use the same limit.
+  with when to run it again. So does `github_quota_reserved`: Celesto keeps
+  half of this hour's GitHub requests for Celesto CI for your CI runners,
+  which use the same limit, and stops reading before it would spend one of
+  them.
 - The CLI accepts `passed` only when every required check is named and its
   results show it passed: a finished check run that ended success, neutral or
   skipped, or a commit status in state success (for a check required from one
   app, only check runs whose `app_id` is that app's; each required check must
-  give its `app_id`, null for any app). Every check the answer marks required
-  must have passed, its counts must show a passing check, and it must name the
-  branch whose rules it read. Any other answer is `cloud_invalid_response`.
+  give its `app_id`, null for any app; a commit status has no conclusion).
+  Every check the answer marks required must have passed by its own status
+  and conclusion and be one a required check counts (same name, and the
+  rule's app when it names one), and every required check must be among them
+  unless the answer left some checks out. Its counts must add up to the
+  checks it lists, with at least one passing, and it must name the branch
+  whose rules it read. Any other answer is `cloud_invalid_response`.
 
 The repository must run on Celesto CI for your organization; others answer
 `repository_not_found`. A repository renamed on GitHub answers

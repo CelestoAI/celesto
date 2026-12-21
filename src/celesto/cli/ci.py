@@ -955,7 +955,7 @@ def _answers_request(
             or not isinstance(required, list)
             or not required
             or not all(_required_passed(entry) for entry in required)
-            or not _checks_agree(data.get("checks"), data.get("counts"))
+            or not _checks_agree(data, required)
         ):
             return False
     # Rules are read only for a resolved commit; they must be the --branch rules asked for.
@@ -1007,19 +1007,61 @@ def _same(value: Any, expected: Any) -> bool:
 _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 
-def _checks_agree(checks: Any, counts: Any) -> bool:
-    """A passed answer's checks and counts agree with it: every check marked required passed, and at
-    least one check was counted as passing."""
-    if not isinstance(checks, list) or not isinstance(counts, dict):
+_OUTCOMES = ("passed", "failed", "pending", "unknown")
+
+
+def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
+    """A passed answer's checks and counts agree with it and with its required checks.
+
+    Every check marked required passed by its own evidence and is one a
+    required check counts (its name, and its app when the rule names one);
+    every required check is among them unless some checks were left out; and
+    the counts add up to the checks listed, at least one of them passing.
+    """
+    checks, counts, omitted = data.get("checks"), data.get("counts"), data.get("checks_omitted")
+    if not isinstance(checks, list) or not isinstance(counts, dict) or type(omitted) is not int:
         return False
-    if any(
-        not isinstance(check, dict)
-        or (check.get("required") is not False and check.get("outcome") != "passed")
-        for check in checks
-    ):
+    if omitted < 0 or not all(isinstance(check, dict) for check in checks):
         return False
-    contexts, passed = counts.get("contexts"), counts.get("passed")
-    return type(contexts) is int and type(passed) is int and 1 <= passed <= contexts
+    tally = dict.fromkeys(_OUTCOMES, 0)
+    for check in checks:
+        if check.get("outcome") not in tally:
+            return False
+        tally[check["outcome"]] += 1
+        if check.get("required") is not False and not (
+            check.get("required") is True
+            and _result_passed(check)
+            and any(_counts_for(entry, check) for entry in required)
+        ):
+            return False
+    numbers: dict[str, int] = {}
+    for key in ("contexts", *_OUTCOMES):
+        number = counts.get(key)
+        if type(number) is not int or number < 0:
+            return False
+        numbers[key] = number
+    if numbers["contexts"] != len(checks) + omitted or numbers["passed"] < 1:
+        return False
+    if sum(numbers[outcome] for outcome in _OUTCOMES) != numbers["contexts"]:
+        return False
+    if omitted:
+        return True
+    return all(numbers[outcome] == tally[outcome] for outcome in _OUTCOMES) and all(
+        any(check.get("required") is True and _counts_for(entry, check) for check in checks)
+        for entry in required
+    )
+
+
+def _counts_for(entry: dict[str, Any], check: dict[str, Any]) -> bool:
+    """Whether a required check counts this listed check: its name (cut at 255 characters, as shown;
+    a status's ignoring case), and the rule's app when it names one."""
+    name, shown = entry.get("name"), check.get("name")
+    if not isinstance(name, str) or not isinstance(shown, str):
+        return False
+    if check.get("kind") == "status":
+        return entry.get("app_id") is None and shown.lower() == name[:255].lower()
+    app_id = entry.get("app_id")
+    return shown == name[:255] and (app_id is None or _same(check.get("app_id"), app_id))
 
 
 def _required_passed(entry: Any) -> bool:
@@ -1053,7 +1095,12 @@ def _result_passed(result: Any) -> bool:
         return (
             result.get("status") == "completed" and result.get("conclusion") in _PASSING_CONCLUSIONS
         )
-    return result.get("kind") == "status" and result.get("status") == "success"
+    # A commit status has a state and no conclusion.
+    return (
+        result.get("kind") == "status"
+        and result.get("status") == "success"
+        and result.get("conclusion") is None
+    )
 
 
 def _status_errors(
@@ -1128,8 +1175,8 @@ def _status_errors(
             why = (
                 "GitHub's rate limit for Celesto CI is used up."
                 if code == "github_rate_limited"
-                else "Less than half of this hour's GitHub requests for Celesto CI remain, "
-                "and Celesto keeps them for your CI runners."
+                else "Celesto keeps half of this hour's GitHub requests for Celesto CI for your "
+                "CI runners, and too few others remain to answer."
             )
             return CIError(code, f"{why} Run '{again}' again {when}.")
         if status_code == 504 and code == "github_timeout":

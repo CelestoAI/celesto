@@ -395,8 +395,11 @@ memory, sticky disks, cross-job log search.
   check runs naming that app's id for a check required from one app), and
   every required check is
   named, gives its app id (null for any app), and the rules branch isn't
-  blank; every check marked required in `checks` passed, and the counts show
-  a passing check. `indeterminate`, like `pending`,
+  blank; every check marked required in `checks` passed by its own evidence
+  and is one a required check counts (name, and app when pinned), every
+  required check is among them unless some checks were left out, and the
+  counts add up to the checks listed with at least one passing.
+  `indeterminate`, like `pending`,
   prints the command to ask again. Pull
   request numbers must be JSON integers: `true` is not pull request 1. Each
   result of a check is printed with its own outcome and link.
