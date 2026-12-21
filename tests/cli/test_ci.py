@@ -28,12 +28,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from click.testing import CliRunner
 from rich.cells import cell_len
 from rich.text import Text
 
-from celesto.cli import _credentials
+from celesto.cli import _credentials, ci
 from celesto.cli.commands.app import build_cli
 from celesto.cli.main import main
 
@@ -72,6 +73,8 @@ class Backend:
     def __init__(self) -> None:
         self.routes: dict[str, Any] = {}
         self.requests: list[dict[str, Any]] = []
+        self.silent: set[str] = set()  # paths that accept a request and never answer
+        self.closing = threading.Event()
         self.url = ""
 
     def serve(self, path: str, body: Any, status: int = 200) -> None:
@@ -95,6 +98,9 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Backend
                     "authorization": self.headers.get("Authorization"),
                 }
             )
+            if parts.path in stub.silent:
+                stub.closing.wait(10)  # bounded, so a client without a limit fails, not hangs
+                return
             route = stub.routes.get(parts.path, (404, {"detail": "Not Found"}))
             status, body = route(stub.requests[-1]["query"]) if callable(route) else route
             payload = json.dumps(body).encode()
@@ -119,6 +125,7 @@ def backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Backend
     try:
         yield stub
     finally:
+        stub.closing.set()
         server.shutdown()
         server.server_close()
 
@@ -1328,6 +1335,66 @@ def test_usage_refuses_a_date_it_cannot_read(
     )
     assert payload["error"]["recovery"] == "Run 'celesto ci usage --help' for usage."
     assert backend.requests == []
+
+
+def test_usage_waits_longer_for_an_answer_than_other_ci_commands(
+    backend: Backend, run: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits: dict[str, dict[str, float]] = {}
+    send = httpx.HTTPTransport.handle_request
+
+    def record(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        waits[request.url.path] = request.extensions["timeout"]
+        return send(transport, request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", record)
+    backend.serve(CI_USAGE, USAGE)
+    backend.serve(JOBS_PAGE, _page([], 0))
+    assert run("usage").exit_code == 0
+    assert run("jobs", "list").exit_code == 0
+    # Only the wait for an answer grows: an unreachable server still fails at 30 seconds.
+    assert waits == {
+        CI_USAGE: {"connect": 30, "read": 60, "write": 30, "pool": 30},
+        JOBS_PAGE: {"connect": 30, "read": 30, "write": 30, "pool": 30},
+    }
+
+
+@pytest.mark.parametrize(
+    "dates",
+    [(), ("--from", "2026-11-29"), ("--from", "2026-11-29", "--to", "2026-12-02")],
+)
+def test_usage_that_gets_no_answer_gives_the_command_to_run_again(
+    backend: Backend,
+    run: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dates: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(ci, "USAGE_WAIT_SECONDS", 0.2)
+    backend.silent.add(CI_USAGE)
+    message = (
+        "Celesto didn't respond for 0.2 seconds. "
+        f"Wait a minute, then run '{' '.join(('celesto ci usage', *dates))}' again."
+    )
+    assert _error(run("usage", *dates, "--json")) == {
+        "code": "ci_usage_timeout",
+        "message": message,
+    }
+    assert main(["ci", "usage", *dates]) == 1
+    assert message in " ".join(capsys.readouterr().err.replace("│", " ").split())
+
+
+def test_usage_that_cannot_connect_in_time_still_says_to_check_the_connection(
+    backend: Backend, run: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    assert _error(run("usage", "--json")) == {
+        "code": "cloud_transport_error",
+        "message": "Could not reach Celesto (ConnectTimeout). Check your connection and retry.",
+    }
 
 
 # `celesto ci status`: did CI pass for one exact commit.

@@ -1685,11 +1685,11 @@
                         }
                     },
                     "422": {
-                        "description": "Validation Error",
+                        "description": "The date range was refused, or a date could not be read",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/UsageRangeErrorResponse"
                                 }
                             }
                         }
@@ -1768,11 +1768,11 @@
                         }
                     },
                     "422": {
-                        "description": "Validation Error",
+                        "description": "The date range was refused, or a date could not be read",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/UsageRangeErrorResponse"
                                 }
                             }
                         }
@@ -18181,6 +18181,41 @@
                 ],
                 "title": "UsagePortalResponse",
                 "description": "Autumn-hosted customer portal for payment methods and invoices."
+            },
+            "UsageRangeErrorResponse": {
+                "properties": {
+                    "detail": {
+                        "type": "string",
+                        "title": "Detail"
+                    },
+                    "errors": {
+                        "anyOf": [
+                            {
+                                "items": {
+                                    "additionalProperties": true,
+                                    "type": "object"
+                                },
+                                "type": "array"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Errors"
+                    },
+                    "status_code": {
+                        "type": "integer",
+                        "const": 422,
+                        "title": "Status Code"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "detail",
+                    "status_code"
+                ],
+                "title": "UsageRangeErrorResponse",
+                "description": "A refused ``/usage/spend`` or ``/usage/ci`` request, as the app's exception handlers send it.\n\nA range the service refuses (``to`` before ``from``, or more than 92 days)\nhas a sentence in ``detail`` and no ``errors``. A ``from`` or ``to`` that\nis not a date has ``detail`` \"Validation error\" and per-field ``errors``.\nFastAPI's default 422 schema (a list in ``detail``) matches neither."
             },
             "UsageRewardRequest": {
                 "properties": {
