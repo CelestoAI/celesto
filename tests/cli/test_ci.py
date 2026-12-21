@@ -992,8 +992,8 @@ STATUS = "/v1/integrations/github/actions/commit-status"
 PRE_MERGE, POST_MERGE = "1" * 40, "2" * 40
 CHECKS_URL = "https://github.com/acme/api/runs/"
 RERUN_WARNING = (
-    "Required check 'tests' ran 2 times for this commit (failure, then success); "
-    "the newest run counts."
+    "Required check 'tests' ran 2 times in one workflow run (failure, then success); "
+    "the latest attempt counts."
 )
 NOT_DEPLOYMENT = (
     "This describes the CI checks GitHub reports for this commit. "
@@ -1020,6 +1020,7 @@ def _required(
                 "url": f"{CHECKS_URL}{run_id}",
                 "attempts": extra.pop("attempts", 1),
                 "earlier": extra.pop("earlier", []),
+                "note": None,
             }
         ],
         **extra,
@@ -1172,9 +1173,57 @@ def test_status_refuses_an_answer_about_another_commit(backend: Backend, run: Ru
     backend.serve(STATUS, {**head, "pull_request": {**pull, "head_sha": PRE_MERGE}})
     moved = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
     assert _error(moved) == INVALID_RESPONSE
+    # An unresolved answer may not describe another pull request's results.
+    unresolved = {
+        **PASSED,
+        "verdict": "permission_denied",
+        "sha": None,
+        "source": "pull_request_head",
+    }
+    backend.serve(STATUS, {**unresolved, "pull_request": {**pull, "number": 9}})
+    other_pr = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
+    assert _error(other_pr) == INVALID_RESPONSE
+    backend.serve(STATUS, {**unresolved, "pull_request": None})
+    unread = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
+    assert json.loads(unread.output)["error"]["code"] == "ci_permission_denied"
     # A capitalised repository name is still the same repository.
     backend.serve(STATUS, {**PASSED, "repository": "Acme/API"})
     assert run("status", "--repo", "acme/api", "--sha", POST_MERGE).exit_code == 0
+
+
+def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
+    backend: Backend, run: Runner
+) -> None:
+    def refused(answer: dict[str, Any], *args: str) -> bool:
+        backend.serve(STATUS, answer)
+        return _error(run("status", "--repo", "acme/api", *args, "--json")) == INVALID_RESPONSE
+
+    exact = ("--sha", POST_MERGE)
+    # "passed" needs at least one required check, and every one passed.
+    assert refused({**PASSED, "required": []}, *exact)
+    pending = _required("tests", "pending", None, 13)
+    assert refused({**PASSED, "required": [pending, PASSED["required"][1]]}, *exact)
+    # Rules of another branch than --branch asked for.
+    assert refused(PASSED, *exact, "--branch", "release/v2")
+    released = {**PASSED["rules"], "branch": "release/v2", "branch_source": "requested"}
+    backend.serve(STATUS, {**PASSED, "rules": released})
+    assert run("status", "--repo", "acme/api", *exact, "--branch", "release/v2").exit_code == 0
+    # A merge commit from a pull request that is not merged.
+    pull = {
+        "number": 7,
+        "target": "merged",
+        "state": "open",
+        "head_sha": PRE_MERGE,
+        "merge_commit_sha": POST_MERGE,
+    }
+    merged = {**PASSED, "source": "pull_request_merge_commit", "pull_request": pull}
+    by_merge = ("--pr", "7", "--target", "merged")
+    assert refused(merged, *by_merge)
+    backend.serve(STATUS, {**merged, "pull_request": {**pull, "state": "merged"}})
+    assert run("status", "--repo", "acme/api", *by_merge).exit_code == 0
+    # A resolved commit that is not a full SHA.
+    short = {**pull, "state": "merged", "merge_commit_sha": "2222222"}
+    assert refused({**merged, "sha": "2222222", "pull_request": short}, *by_merge)
 
 
 def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run: Runner) -> None:
@@ -1201,7 +1250,13 @@ def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run
         f"Run 'celesto ci status --repo acme/api --sha {PRE_MERGE} --branch release/v2' "
         "again when the checks finish."
     )
-    backend.serve(STATUS, pending)
+    backend.serve(
+        STATUS,
+        {
+            **pending,
+            "rules": {**pending["rules"], "branch": "release v2", "branch_source": "requested"},
+        },
+    )
     args = ["--sha", PRE_MERGE, "--branch", "release v2", "--json"]
     by_sha = json.loads(run("status", "--repo", "acme/api", *args).output)
     assert by_sha["error"]["recovery"] == (
@@ -1263,12 +1318,17 @@ def test_status_keeps_a_failing_exit_code_when_the_reader_closes(
         "acme/api",
     ]
     codes = {}
-    for name, sha in [("failed", PRE_MERGE), ("passed", POST_MERGE)]:
+    for name, sha, output in [
+        ("failed", PRE_MERGE, []),
+        ("passed", POST_MERGE, []),
+        ("failed json", PRE_MERGE, ["--json"]),
+        ("passed json", POST_MERGE, ["--json"]),
+    ]:
         read, write = os.pipe()
         os.close(read)  # The reader is gone before anything is written.
         try:
             process = subprocess.run(
-                [*command, "--sha", sha],
+                [*command, "--sha", sha, *output],
                 stdout=write,
                 stderr=subprocess.PIPE,
                 env=env,
@@ -1278,7 +1338,8 @@ def test_status_keeps_a_failing_exit_code_when_the_reader_closes(
         finally:
             os.close(write)
         codes[name] = process.returncode
-    assert codes == {"failed": 1, "passed": 0}
+    # The validated verdict decides the exit code, however far the output got.
+    assert codes == {"failed": 1, "passed": 0, "failed json": 1, "passed json": 0}
 
 
 @pytest.mark.parametrize(
@@ -1417,6 +1478,38 @@ def test_status_errors_say_what_to_do(
         "code": code,
         "message": message,
     }
+
+
+def test_status_names_a_pull_requests_missing_commit_and_unreadable_rules(
+    backend: Backend, run: Runner
+) -> None:
+    backend.serve(
+        STATUS, {"detail": {"error_code": "commit_not_found", "message": "server text"}}, 404
+    )
+    by_pr = run("status", "--repo", "acme/api", "--pr", "8", "--target", "head", "--json")
+    assert _error(by_pr) == {
+        "code": "commit_not_found",
+        "message": "The commit pull request #8 resolves to was not found in acme/api on GitHub. "
+        "Give the exact commit with 'celesto ci status --repo acme/api --sha <sha>'.",
+    }
+    # Rules GitHub refused to show are unknown, not "no required checks".
+    denied = _answer(
+        "permission_denied",
+        POST_MERGE,
+        "Celesto's GitHub App can't read branch rulesets in acme/api (metadata:read).",
+        [],
+        rules={
+            "branch": "main",
+            "branch_source": "default_branch",
+            "rulesets": [],
+            "branch_protection": False,
+            "status": "permission_denied",
+        },
+    )
+    backend.serve(STATUS, denied)
+    text = run("status", "--repo", "acme/api", "--sha", POST_MERGE)
+    assert text.exit_code == 1
+    assert "Rules:       main (default branch): unavailable (permission denied)" in text.output
 
 
 def test_status_strips_control_characters_from_github_names(backend: Backend, run: Runner) -> None:

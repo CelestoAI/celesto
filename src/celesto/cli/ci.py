@@ -602,31 +602,60 @@ def _answers_request(
     sha: str | None,
     pull_request: int | None,
     target: str | None,
+    branch: str | None,
 ) -> bool:
-    """Whether the answer is about the repository and the exact commit asked for."""
+    """Whether the answer is about the repository, commit and branch rules asked for.
+
+    A passed answer must also show every required check passed: it can't pass
+    with no required checks or with one that did not pass.
+    """
     if (
         not isinstance(data.get("repository"), str)
         or data["repository"].lower() != repository.lower()
     ):
         return False
+    if data.get("verdict") == "passed":
+        required = data.get("required")
+        if (
+            not isinstance(required, list)
+            or not required
+            or any(
+                not isinstance(entry, dict) or entry.get("outcome") != "passed"
+                for entry in required
+            )
+        ):
+            return False
+    if branch is not None:
+        rules = data.get("rules")
+        if not isinstance(rules, dict) or rules.get("branch") != branch:
+            return False
     resolved = data.get("sha")
     if sha is not None:
         return data.get("source") == "sha" and resolved == sha
     source = "pull_request_head" if target == "head" else "pull_request_merge_commit"
     if data.get("source") != source:
         return False
+    pull = data.get("pull_request")
     if resolved is None:
         # The pull request could not be read, so no commit was checked.
-        return data.get("verdict") != "passed"
-    pull = data.get("pull_request")
+        # Any pull request the answer names must still be this one.
+        named = pull is None or (
+            isinstance(pull, dict)
+            and pull.get("number") == pull_request
+            and pull.get("target") == target
+        )
+        return named and data.get("verdict") != "passed"
     if (
         not isinstance(pull, dict)
         or pull.get("number") != pull_request
         or pull.get("target") != target
+        or (target == "merged" and pull.get("state") != "merged")
     ):
         return False
-    return isinstance(resolved, str) and resolved == pull.get(
-        "head_sha" if target == "head" else "merge_commit_sha"
+    return (
+        isinstance(resolved, str)
+        and _FULL_SHA.fullmatch(resolved) is not None
+        and resolved == pull.get("head_sha" if target == "head" else "merge_commit_sha")
     )
 
 
@@ -647,6 +676,13 @@ def _status_errors(
                 code,
                 f"{repository} is not a repository your Celesto organization runs on Celesto CI. "
                 "Run 'celesto ci jobs list' to see your jobs and their repositories.",
+            )
+        if status_code == 404 and code == "commit_not_found" and sha is None:
+            return CIError(
+                code,
+                f"The commit pull request #{pull_request} resolves to was not found in "
+                f"{repository} on GitHub. Give the exact commit with "
+                f"'{_status_command(repository, '<sha>', None, None, branch)}'.",
             )
         if status_code == 404 and code == "commit_not_found":
             return CIError(
@@ -703,10 +739,12 @@ def run_status(
     """Handle ``celesto ci status``: the verdict for one exact commit."""
     command = "ci.status"
     # A closed reader (`| head`) must never turn a non-passing answer or an error into success.
-    exit_code = 1
+    # Set by _status once the answer is validated, before anything is written.
+    outcome = {"exit_code": 1}
     try:
-        exit_code = _status(
+        _status(
             command,
+            outcome,
             repository=repository,
             sha=sha,
             pull_request=pull_request,
@@ -715,16 +753,16 @@ def run_status(
             json_output=json_output,
         )
         sys.stdout.flush()
-        return exit_code
     except BrokenPipeError:
         from celesto.cli.main import _suppress_broken_pipe
 
         _suppress_broken_pipe()
-        return exit_code
+    return outcome["exit_code"]
 
 
 def _status(
     command: str,
+    outcome: dict[str, int],
     *,
     repository: str,
     sha: str | None,
@@ -732,7 +770,7 @@ def _status(
     target: str | None,
     branch: str | None,
     json_output: bool,
-) -> int:
+) -> None:
     from _celesto_cloud_api.api.git_hub_actions_on_celesto import (
         commit_status_v1_integrations_github_actions_commit_status_get as endpoint,
     )
@@ -752,15 +790,17 @@ def _status(
         ),
     )
     if data is None:
-        return code
+        outcome["exit_code"] = code
+        return
     verdict = data["verdict"]
     # Only an answer about exactly the requested repository and commit may pass.
     if verdict not in VERDICT_STYLES or not _answers_request(
-        data, repository, sha, pull_request, target
+        data, repository, sha, pull_request, target, branch
     ):
-        return _fail(command, _invalid_response(), json_output=json_output)
+        outcome["exit_code"] = _fail(command, _invalid_response(), json_output=json_output)
+        return
     passed = verdict == "passed"
-    exit_code = 0 if passed else 1
+    exit_code = outcome["exit_code"] = 0 if passed else 1
     recovery = None
     if verdict == "pending":
         requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
@@ -774,11 +814,10 @@ def _status(
             if recovery:
                 error["recovery"] = recovery
         emit_json(command, exit_code, data=data, error=error)
-        return exit_code
+        return
     _print_status(data)
     if recovery:
         print(recovery)
-    return exit_code
 
 
 def _result_cells(result: dict[str, Any], outcome: str) -> list[str]:
@@ -815,7 +854,12 @@ def _print_status(data: dict[str, Any]) -> None:
         rows.append(
             (
                 "Rules",
-                f"{rules.get('branch')} ({where}): {'; '.join(found) or 'no required checks'}",
+                f"{rules.get('branch')} ({where}): "
+                + (
+                    "unavailable (permission denied)"
+                    if rules.get("status") == "permission_denied"
+                    else "; ".join(found) or "no required checks"
+                ),
             )
         )
     if console.is_terminal:

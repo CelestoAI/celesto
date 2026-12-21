@@ -149,7 +149,7 @@ REQUIRED CHECK  RESULT               FROM            LINK
 tests           passed, run 2 times  github-actions  https://github.com/acme/api/runs/13
 build           passed (skipped)     github-actions  https://github.com/acme/api/runs/11
 lint            passed               status          https://ci.example.com/lint/2222222
-Warning: Required check 'tests' ran 2 times for this commit (failure, then success); the newest run counts.
+Warning: Required check 'tests' ran 2 times in one workflow run (failure, then success); the latest attempt counts.
 Warning: Required check 'build' ended skipped; GitHub counts that as passing.
 Checks:      https://github.com/acme/api/commit/2222222222222222222222222222222222222222/checks
 This describes the CI checks GitHub reports for this commit. It does not show that the commit was deployed.
@@ -171,15 +171,18 @@ reason:
   so the answer is always about one fixed commit.
 - `--branch` picks whose required checks apply. With `--sha` it defaults to the
   repository's default branch; with `--pr`, to the pull request's base branch.
-- A rerun counts its newest attempt; the output lists the earlier results. The
-  same check in separate workflow runs that disagree is `indeterminate`. A rule
+- Within one workflow run, the latest run attempt counts (Celesto reads each
+  job's attempt with **Actions: read**); the output lists the earlier results.
+  Two jobs with one name, or results Celesto can't order by attempt, that
+  disagree are `indeterminate`, as is the same check in separate workflow runs
+  that disagree. A rule
   that names an app counts only that app's check runs, and a failing commit
   status of the same name makes it `indeterminate`. A rule for any source needs
   every check run and commit status of that name to pass. When several results
   decide a check, each gets its own row, outcome and link.
 - Evidence Celesto can't read completely is `indeterminate`, never `passed`:
-  more rules, check runs or statuses than it reads, or a ruleset that requires
-  workflows.
+  more rules, check runs or statuses than it reads, a list that kept changing
+  while Celesto read it, or a ruleset that requires workflows.
 - `--pr NUMBER --target head|merged` resolves a pull request to its current head
   commit or to the commit its merge created. It never uses GitHub's test merge
   commit. If the head moves while checks are read, the answer stays about the
