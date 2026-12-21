@@ -16,6 +16,7 @@ from typing import Annotated, Any
 
 import httpx
 from pydantic import (
+    AfterValidator,
     AwareDatetime,
     BaseModel,
     BeforeValidator,
@@ -573,7 +574,7 @@ def _decimal_text(value: object) -> object:
 # The backend writes days as YYYY-MM-DD and times as RFC 3339 with seconds.
 _ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _ISO_TIME = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,6})?"
     r"(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])"
 )
 
@@ -587,13 +588,29 @@ def _iso_day(value: object) -> date:
 
 
 def _iso_time(value: object) -> datetime:
-    # fromisoformat alone reads an offset of +00:90 as +01:30.
+    # fromisoformat alone reads an offset of +00:90 as +01:30, and on
+    # Python 3.14 an hour of 24 as the next day's midnight.
     if not isinstance(value, str) or not _ISO_TIME.fullmatch(value):
         raise ValueError("a time must be YYYY-MM-DDTHH:MM:SS with a UTC offset")
     return datetime.fromisoformat(value)
 
 
-_USD = Annotated[Decimal, BeforeValidator(_decimal_text), Field(ge=0, allow_inf_nan=False)]
+# Far above any real amount; keeps _usd's rounding small enough to run.
+USD_MAX_EXPONENT = 30
+
+
+def _money_size(value: Decimal) -> Decimal:
+    if value.adjusted() > USD_MAX_EXPONENT:
+        raise ValueError("money amount is out of range")
+    return value
+
+
+_USD = Annotated[
+    Decimal,
+    BeforeValidator(_decimal_text),
+    Field(ge=0, allow_inf_nan=False),
+    AfterValidator(_money_size),
+]
 _SECONDS = Annotated[StrictInt, Field(ge=0)]
 _DAY = Annotated[date, BeforeValidator(_iso_day)]
 _TIME = Annotated[AwareDatetime, BeforeValidator(_iso_time)]
@@ -654,8 +671,9 @@ def _usd(amount: Decimal) -> str:
     if 0 < amount < Decimal("0.01"):
         return "<$0.01"
     with localcontext() as context:
-        # Room for every whole-dollar digit plus cents; the default 28 digits can be too few.
-        context.prec = max(context.prec, amount.adjusted() + 3)
+        # Every whole-dollar digit, two for cents and one for a carry
+        # (99.995 becomes 100.00); the default 28 digits can be too few.
+        context.prec = max(context.prec, amount.adjusted() + 4)
         return f"${amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,}"
 
 

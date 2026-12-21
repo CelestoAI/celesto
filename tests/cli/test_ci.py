@@ -1048,15 +1048,24 @@ def test_usage_json_is_the_backend_answer_unchanged(backend: Backend, run: Runne
     assert backend.requests[0]["query"] == {}
 
 
-def test_usage_keeps_precise_times_and_large_amounts(backend: Backend, run: Runner) -> None:
-    large = "123456789012345678901234567.125"
+@pytest.mark.parametrize(
+    ("amount", "shown"),
+    [
+        ("123456789012345678901234567.125", "$123,456,789,012,345,678,901,234,567.13"),
+        ("99999999999999999999999999.995", "$100,000,000,000,000,000,000,000,000.00"),
+        ("1E+30", "$1,000,000,000,000,000,000,000,000,000,000.00"),
+    ],
+)
+def test_usage_keeps_precise_times_and_large_amounts(
+    backend: Backend, run: Runner, amount: str, shown: str
+) -> None:
     runner = {**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00.123456+05:30"}
-    answer = {**USAGE, "estimated_cost_usd": large, "running_now": [runner]}
+    answer = {**USAGE, "estimated_cost_usd": amount, "running_now": [runner]}
     backend.serve(CI_USAGE, answer)
     assert json.loads(run("usage", "--json").output)["data"] == answer
     result = run("usage")
     assert result.exit_code == 0
-    assert "Estimated cost:  $123,456,789,012,345,678,901,234,567.13" in result.output
+    assert f"Estimated cost:  {shown}" in result.output
 
 
 def test_usage_without_ci_runtime_says_so(backend: Backend, run: Runner) -> None:
@@ -1222,6 +1231,8 @@ def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) ->
         {"estimated_cost_usd": "-1"},
         {"estimated_cost_usd": "NaN"},
         {"estimated_cost_usd": "lots"},
+        {"estimated_cost_usd": "1E+31"},
+        {"estimated_cost_usd": "0E+999999999999999999"},
         {"billed_seconds": True},
         {"billed_seconds": "6900"},
         {"estimated_cost_usd": 0.35},
@@ -1235,6 +1246,7 @@ def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) ->
         {"running_now": [{**USAGE["running_now"][0], "started_at": 1764669600}]},
         {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00"}]},
         {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00+00:90"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T24:00:00Z"}]},
         {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02 10:00:00Z"}]},
         {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-W49-3T10:00:00Z"}]},
         {"daily": [{"day": "2026-11-29", "seconds": 1800, "estimated_cost_usd": 0.18}]},
