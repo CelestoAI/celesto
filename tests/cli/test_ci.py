@@ -1365,7 +1365,7 @@ def test_status_exits_non_zero_unless_ci_passed(
     expected: dict[str, Any] = {"code": code, "message": f"Why it is {verdict}."}
     if verdict == "pending":
         expected["recovery"] = (
-            f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE}' "
+            f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE} --branch main' "
             "again when the checks finish."
         )
     assert payload["error"] == expected

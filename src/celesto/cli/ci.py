@@ -586,9 +586,10 @@ def _retry_command(repository: str, data: dict[str, Any], requested: dict[str, A
     resolved = data.get("sha")
     rules: dict[str, Any] = data["rules"] if isinstance(data.get("rules"), dict) else {}
     branch = requested["branch"]
-    if branch is None and rules.get("branch_source") == "pull_request_base":
-        # A pull request's base set the rules; --sha alone would use the default branch's.
-        branch = rules.get("branch") if isinstance(rules.get("branch"), str) else None
+    if branch is None and isinstance(rules.get("branch"), str):
+        # The branch whose rules were read (the default or the pull request's base):
+        # without it, a moved default branch or pull request base would change the rules.
+        branch = rules["branch"]
     if isinstance(resolved, str) and _FULL_SHA.fullmatch(resolved):
         return _status_command(repository, resolved, None, None, branch)
     return _status_command(
