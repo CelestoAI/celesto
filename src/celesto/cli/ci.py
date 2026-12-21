@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from functools import wraps
 from types import ModuleType
 from typing import Annotated, Any
@@ -569,16 +570,26 @@ def _decimal_text(value: object) -> object:
     return value
 
 
+# The backend writes days as YYYY-MM-DD and times as RFC 3339 with seconds.
+_ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_ISO_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?"
+    r"(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
 def _iso_day(value: object) -> date:
-    # Only an ISO day: pydantic would read a number as a Unix time.
-    if not isinstance(value, str):
+    # Pydantic would read a number as a Unix time, and fromisoformat alone
+    # reads a week date such as 2026-W01 as a day.
+    if not isinstance(value, str) or not _ISO_DAY.fullmatch(value):
         raise ValueError("a day must be YYYY-MM-DD")
     return date.fromisoformat(value)
 
 
 def _iso_time(value: object) -> datetime:
-    if not isinstance(value, str):
-        raise ValueError("a time must be an ISO 8601 string")
+    # fromisoformat alone reads an offset of +00:90 as +01:30.
+    if not isinstance(value, str) or not _ISO_TIME.fullmatch(value):
+        raise ValueError("a time must be YYYY-MM-DDTHH:MM:SS with a UTC offset")
     return datetime.fromisoformat(value)
 
 
@@ -642,7 +653,10 @@ def _usd(amount: Decimal) -> str:
     """Dollars and cents as the dashboard's Usage page writes them; --json keeps every digit."""
     if 0 < amount < Decimal("0.01"):
         return "<$0.01"
-    return f"${amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,}"
+    with localcontext() as context:
+        # Room for every whole-dollar digit plus cents; the default 28 digits can be too few.
+        context.prec = max(context.prec, amount.adjusted() + 3)
+        return f"${amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,}"
 
 
 @_handler("ci.usage")

@@ -1048,6 +1048,17 @@ def test_usage_json_is_the_backend_answer_unchanged(backend: Backend, run: Runne
     assert backend.requests[0]["query"] == {}
 
 
+def test_usage_keeps_precise_times_and_large_amounts(backend: Backend, run: Runner) -> None:
+    large = "123456789012345678901234567.125"
+    runner = {**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00.123456+05:30"}
+    answer = {**USAGE, "estimated_cost_usd": large, "running_now": [runner]}
+    backend.serve(CI_USAGE, answer)
+    assert json.loads(run("usage", "--json").output)["data"] == answer
+    result = run("usage")
+    assert result.exit_code == 0
+    assert "Estimated cost:  $123,456,789,012,345,678,901,234,567.13" in result.output
+
+
 def test_usage_without_ci_runtime_says_so(backend: Backend, run: Runner) -> None:
     nothing = {
         **USAGE,
@@ -1216,10 +1227,16 @@ def test_usage_after_today_suggests_this_month(backend: Backend, run: Runner) ->
         {"estimated_cost_usd": 0.35},
         {"from_day": 0},
         {"to_day": "2026-12-02T00:00:00"},
+        {"from_day": "2026-W49"},
+        {"to_day": "20261202"},
+        {"daily": [{"day": "2026-W49-1", "seconds": 1800, "estimated_cost_usd": "0.18"}]},
         {"daily": [{"day": 0, "seconds": 1800, "estimated_cost_usd": "0.18"}]},
         {"running_now": [{**USAGE["running_now"][0], "started_at": "0"}]},
         {"running_now": [{**USAGE["running_now"][0], "started_at": 1764669600}]},
         {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02T10:00:00+00:90"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-12-02 10:00:00Z"}]},
+        {"running_now": [{**USAGE["running_now"][0], "started_at": "2026-W49-3T10:00:00Z"}]},
         {"daily": [{"day": "2026-11-29", "seconds": 1800, "estimated_cost_usd": 0.18}]},
         {"by_repository": [{"repository": "acme/api", "seconds": 1}]},
         {"running_now": None},
