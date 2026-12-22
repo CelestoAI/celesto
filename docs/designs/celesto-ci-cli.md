@@ -373,7 +373,9 @@ memory, sticky disks, cross-job log search.
   whose latest attempt doesn't show a later job for every earlier job of a
   name, are unknown, as is any required
   check it may hold (any name when its list can't be read or trusted, or the
-  workflow runs themselves can't); a check run from a newer attempt, a
+  workflow runs are unavailable or keep changing; when GitHub refuses to list
+  them, a check GitHub Actions may report that didn't fail is
+  `permission_denied`, needing `actions:read`); a check run from a newer attempt, a
   workflow run that is running a rerun, or a running or newer run that hasn't
   reported a check yet, is pending; an app-specific rule counts
   only that app's runs, but a failing same-name status makes it unknown; an
@@ -395,15 +397,16 @@ memory, sticky disks, cross-job log search.
   run with a passing conclusion, or a commit status in state success; only
   check runs naming that app's id for a check required from one app), and
   every required check is
-  named, gives its app id (null for any app), the rules branch isn't empty
-  or only ASCII whitespace, the answer's `incomplete` list is empty and its
-  `permission` null, and each required check run names its app (id or name)
-  and not two (GitHub Actions' id 15368 with another name, or another id with
-  `github-actions`); exactly the checks a required check counts (name, and app when
+  named, gives its app id (null for any app), the answer's `incomplete` list
+  is empty and its `permission` null, and each required check run names its
+  app (id or name) and not two (GitHub Actions' id 15368 with another name,
+  or another id with `github-actions`), every app name is a GitHub app slug,
+  a check run's results name its listed check's app, and one check's runs
+  name one app; exactly the checks a required check counts (name, and app when
   pinned) are marked required in `checks`, listed first, and passed by their
-  own evidence, as must any status, app-less check run, or check run naming
-  two apps that may be the pinned one (its id, or GitHub Actions on either
-  side) carrying a pinned check's name; each required check gives exactly the
+  own evidence, as must any status or app-less check run carrying a pinned
+  check's name, and no check run naming two apps that may be the pinned one
+  (its id, or GitHub Actions on either side) carries it; each required check gives exactly the
   results it counts of all the answer shows, once each (every check run of
   its name, and app when pinned, that any required or listed check shows, and
   for an any-app rule the same statuses as every rule of its name ignoring
@@ -423,14 +426,16 @@ memory, sticky disks, cross-job log search.
   outcome and by kind match the checks listed (no lower when some were left
   out), with at least one passing, a run for each check left out that isn't
   a status (no more statuses than checks left out), and room among them for
-  the required checks not listed, all passing, with the required check runs
+  the required checks not listed, all passing (each status given and not
+  listed is one, even when several share a link), with the required check runs
   not listed among the checks left out that aren't statuses, and enough runs
   left out for every attempt of those plus one for each other check left out
   that isn't a status; a status link is https with a
   port of at most 65535, no query but a numeric `buildId`, and no possible
   credential in its path (also percent-decoded; a parameter name, a word
-  naming one split at marks and capitals, a token-shaped value or a nested
-  link's user info), as the backend shows it,
+  naming one split at marks and capitals, a token-shaped value, a nested
+  link's user info such as `//robot@` or `robot:hunter2@`, or a backslash),
+  as the backend shows it,
   and a check run always has its link; each check's rule source is one of the rules
   read; the links are this repository's and commit's own GitHub pages; a
   `--sha` answer names no pull request; and all its text is Unicode.
@@ -439,8 +444,12 @@ memory, sticky disks, cross-job log search.
   own GitHub-outage 502 (`github_unavailable`), its 503s
   (`github_rate_limited`, `github_quota_reserved`, and
   `github_requests_uncounted` when it couldn't count its GitHub requests), and
-  a transport failure (`cloud_transport_error`). `--branch` takes only names
-  the backend takes (Git's, at most 255 bytes); the command to ask again
+  a transport failure (`cloud_transport_error`); a terminal prints such an
+  error's command on a line of its own below it, unwrapped, and JSON keeps it
+  in the message. `--branch` takes only names
+  the backend takes (Git's, at most 255 bytes), and any answer naming another
+  (as its rules' branch or its pull request's base) is invalid, since the
+  command to ask again couldn't use it; that command
   quotes the branch exactly, in JSON as it is and on a terminal in ANSI-C
   quoting when it has a control character (`$'a\xc2\x85b'`). Pull
   request numbers must be JSON integers: `true` is not pull request 1. Each
