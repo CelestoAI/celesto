@@ -206,8 +206,8 @@ reason:
 - `--branch` picks whose required checks apply. With `--sha` it defaults to the
   repository's default branch; with `--pr`, to the pull request's base branch.
   It takes the branch names the backend takes: ones Git accepts
-  (`git check-ref-format --branch`), at most 255 bytes. Others are usage
-  errors that make no request.
+  (`git check-ref-format --branch`; not `HEAD`), at most 255 bytes. Others are
+  usage errors that make no request.
 - A GitHub Actions check counts as GitHub counts it for a required check: only
   from the latest workflow run of its workflow, and only when that run was
   triggered by `push`, `pull_request`, `pull_request_review`,
@@ -303,8 +303,10 @@ reason:
   required check counts (same name, and the rule's app when it names one),
   list them first, and each must have passed by its own status and
   conclusion; a status or a check run without an app id carrying a pinned
-  check's name must pass too, and no check run naming two apps that may be
-  the pinned app (its id, or GitHub Actions on either side) may carry it. Each required check
+  check's name must pass too, and no check run naming no app at all (neither
+  id nor name), or two apps that may be the pinned app (its id, or GitHub
+  Actions on either side), may carry it. A commit status, listed or as a
+  result, names no app, and no two listed statuses share a name. Each required check
   gives exactly the results it counts of all the answer shows, once each:
   every check run of its name (from its app, when it names one) that any
   required check or listed check shows, and, for a rule for any app, the same
@@ -339,7 +341,9 @@ reason:
   query but a numeric `buildId`, and nothing in its path, also percent-decoded,
   that the backend would hide as a possible credential (a parameter name such
   as `token=`, a word naming one, split at marks and capitals, such as
-  `access_token/`, `auth:bearer:` or `apiKey`, a token-shaped value, a
+  `access_token/`, `auth:bearer:` or `apiKey`, a value shaped like a JSON web
+  token or a GitHub, GitLab, Slack, AWS, Google, npm, PyPI, Stripe,
+  Atlassian, CircleCI or Buildkite token, a
   nested link's user info such as `//robot@` or `robot:hunter2@`, or a
   backslash), a `--sha`
   answer must name no pull request, and all its text

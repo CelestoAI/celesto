@@ -1692,6 +1692,8 @@ def test_status_refuses_an_answer_about_another_commit(backend: Backend, run: Ru
             "celesto ci status --repo acme/api --sha <sha> --branch release",
         ],
     )
+    # The commit it couldn't resolve is named by the pull request asked about.
+    assert "Commit:      not resolved (head of pull request #7)" in text.output
     # A capitalised repository name is still the same repository.
     backend.serve(STATUS, {**PASSED, "repository": "Acme/API"})
     assert run("status", "--repo", "acme/api", "--sha", POST_MERGE).exit_code == 0
@@ -2688,7 +2690,21 @@ def test_status_retry_command_asks_for_exactly_the_pull_request_base_branch(
 
 @pytest.mark.parametrize(
     "branch",
-    [" ", "release v2", "a..b", "-x", "x.lock", "x/.y", "@", "x/", "x.", "a~b", "a\\b", "é" * 128],
+    [
+        " ",
+        "release v2",
+        "a..b",
+        "-x",
+        "x.lock",
+        "x/.y",
+        "@",
+        "HEAD",
+        "x/",
+        "x.",
+        "a~b",
+        "a\\b",
+        "é" * 128,
+    ],
 )
 def test_status_refuses_a_branch_git_refuses_before_asking(
     backend: Backend, capsys: pytest.CaptureFixture[str], branch: str
@@ -2705,7 +2721,7 @@ def test_status_refuses_a_branch_git_refuses_before_asking(
     assert backend.requests == []
 
 
-@pytest.mark.parametrize("branch", ["main..prod", "release v2", 7])
+@pytest.mark.parametrize("branch", ["main..prod", "release v2", "HEAD", 7])
 def test_status_refuses_an_answer_naming_a_branch_git_refuses(
     backend: Backend, run: Runner, branch: Any
 ) -> None:
@@ -3084,6 +3100,17 @@ def test_status_resolves_a_pull_request_only_to_the_named_target(
             {
                 "error_code": "repository_renamed",
                 "message": "server text",
+                "repository": "dev_acme/api-v2",
+            },
+            "repository_renamed",
+            "acme/api is now dev_acme/api-v2 on GitHub. "
+            f"Run 'celesto ci status --repo dev_acme/api-v2 --sha {POST_MERGE}'.",
+        ),
+        (
+            404,
+            {
+                "error_code": "repository_renamed",
+                "message": "server text",
                 "repository": "x; rm -rf /",
             },
             "repository_renamed",
@@ -3363,3 +3390,111 @@ def test_status_refuses_a_pass_its_own_checks_counts_rules_or_links_contradict(
         broken = run("status", "--repo", "acme/api", "--sha", POST_MERGE, *args)
         assert broken.exit_code == 1, broken.output
     assert _error(broken) == INVALID_RESPONSE
+
+
+def test_status_accepts_branches_named_like_head_but_not_head(
+    backend: Backend, run: Runner
+) -> None:
+    """Git refuses only the branch `HEAD` itself."""
+    for branch in ("HEADS", "x/HEAD", "head"):
+        data = copy.deepcopy(PASSED)
+        data["rules"] = {**data["rules"], "branch": branch, "branch_source": "requested"}
+        data["requested"] = {**data["requested"], "branch": branch}
+        backend.serve(STATUS, data)
+        args = ["--sha", POST_MERGE, "--branch", branch, "--json"]
+        result = run("status", "--repo", "acme/api", *args)
+        assert result.exit_code == 0, (branch, result.output)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "glpat-" + "x" * 20,
+        "gloas-" + "x" * 20,
+        "xoxb-" + "1" * 10,
+        "AKIA" + "A" * 16,
+        "ASIA" + "B" * 16,
+        "AIza" + "x" * 35,
+        "npm_" + "a" * 36,
+        "pypi-" + "x" * 50,
+        "sk_live_" + "a" * 16,
+        "rk_test_" + "a" * 16,
+        "ATATT" + "x" * 20,
+        "ATBB" + "x" * 20,
+        "CCIPAT_" + "x" * 20,
+        "bkua_" + "a" * 20,
+        "build-" + "glpat-" + "x" * 20,
+    ],
+)
+def test_status_refuses_a_status_link_holding_a_token_the_backend_hides(
+    backend: Backend, run: Runner, value: str
+) -> None:
+    """The backend never shows a status link holding a token of GitHub, GitLab, Slack, AWS,
+    Google, npm, PyPI, Stripe, Atlassian, CircleCI or Buildkite by its documented prefix, also
+    after other text: an answer showing one is not the backend's."""
+    data = _two_status_rules(["0", "1"], ["0", "1"])
+    for item in [data["checks"][0], *(entry["results"][0] for entry in data["required"])]:
+        item["url"] = f"https://ci.example.com/download/{value}"
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+@pytest.mark.parametrize("value", ["glossary-" + "x" * 20, "npm_install", "skeleton_live_x"])
+def test_status_accepts_a_status_link_with_words_like_token_prefixes(
+    backend: Backend, run: Runner, value: str
+) -> None:
+    data = _two_status_rules(["0", "1"], ["0", "1"])
+    for item in [data["checks"][0], *(entry["results"][0] for entry in data["required"])]:
+        item["url"] = f"https://ci.example.com/download/{value}"
+    assert _verdict(backend, run, data) == (0, "passed")
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["result's app id", "result's app name", "listed status's app id", "listed app on both"],
+)
+def test_status_refuses_a_commit_status_naming_an_app(
+    backend: Backend, run: Runner, where: str
+) -> None:
+    """GitHub doesn't say which app posted a commit status, and the backend names none for one:
+    a status result or listed status naming an app is not the backend's."""
+    data = _two_status_rules(["0", "1"], ["0", "1"])
+    result, listed = data["required"][0]["results"][0], data["checks"][0]
+    if where == "result's app id":
+        result["app_id"] = 15368
+    elif where == "result's app name":
+        result["app"] = "github-actions"
+    elif where == "listed status's app id":
+        listed["app_id"] = 999
+    else:
+        for item in [listed, *(entry["results"][0] for entry in data["required"])]:
+            item.update(app_id=999, app="other-ci")
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+def test_status_refuses_two_listed_statuses_with_one_context(backend: Backend, run: Runner) -> None:
+    """GitHub keeps one status per context and the backend lists each once: "lint" twice is not
+    its answer, while "lint" beside "Lint" is."""
+    data = _two_status_rules(["0", "1"], ["0", "1"])
+    assert _verdict(backend, run, data) == (0, "passed")
+    data["checks"][1]["name"] = "lint"
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+@pytest.mark.parametrize(
+    ("app_id", "app", "verdict"),
+    [
+        (None, None, "cloud_invalid_response"),
+        (None, "github-actions", "passed"),
+    ],
+)
+def test_status_refuses_a_same_name_check_run_naming_no_app_beside_a_pinned_rule(
+    backend: Backend, run: Runner, app_id: Any, app: Any, verdict: str
+) -> None:
+    """The backend can't tell whose a same-name check run naming no app (neither id nor name) is,
+    so it never passes the pinned rule beside one; a run named by its app's name alone may pass."""
+    data = copy.deepcopy(PASSED)
+    data["checks"].append(
+        dict(data["checks"][0], app_id=app_id, app=app, url=f"{CHECKS_URL}99", required=False)
+    )
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data)[1] == verdict

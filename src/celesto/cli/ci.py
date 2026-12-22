@@ -892,8 +892,6 @@ BRANCH_SOURCES = {
 }
 _CONTROL = dict.fromkeys([*range(0x20), 0x7F, *range(0x80, 0xA0)])
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
-# A GitHub OWNER/REPO name, as a server may name a renamed repository.
-_REPOSITORY = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 
 
 def _plain(value: Any) -> str:
@@ -906,12 +904,12 @@ _BRANCH_FORBIDDEN = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|//|@\{")
 
 
 def _valid_branch(name: str) -> bool:
-    """A branch name the backend accepts: one Git accepts, at most 255 bytes of UTF-8."""
+    """A branch name the backend accepts: one Git accepts (not `HEAD`), at most 255 bytes."""
     try:
         size = len(name.encode())
     except UnicodeEncodeError:
         return False
-    if not 0 < size <= 255 or name == "@" or _BRANCH_FORBIDDEN.search(name):
+    if not 0 < size <= 255 or name in {"@", "HEAD"} or _BRANCH_FORBIDDEN.search(name):
         return False
     if name.startswith(("-", "/")) or name.endswith(("/", ".")):
         return False
@@ -1113,7 +1111,23 @@ _SECRET_PARAMETER = re.compile(
     r"|saml|assertion|nonce|cookie|private",
     re.IGNORECASE,
 )
-_SECRET_VALUE = re.compile(r"eyJ[\w-]*\.[\w-]+\.|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}")
+# Values shaped like a credential (also after other text), as the backend's `SECRET_VALUE`: a JSON
+# web token, or a token of GitHub, GitLab, Slack, AWS, Google, npm, PyPI, Stripe, Atlassian,
+# CircleCI or Buildkite by its documented prefix.
+_SECRET_VALUE = re.compile(
+    r"eyJ[\w-]*\.[\w-]+\."
+    r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}"
+    r"|gl(?:pat|oas|dt|rt|rtr|cbt|ptt|ft|imt|agent|soat|ffct|wt)-[\w-]{20,}"
+    r"|xox[abeoprs]-[\w-]{10,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|AIza[\w-]{35}"
+    r"|npm_[A-Za-z0-9]{36}"
+    r"|pypi-[\w-]{50,}"
+    r"|[rs]k_(?:live|test)_[0-9A-Za-z]{16,}"
+    r"|ATATT[\w-]{20,}|ATBB[\w-]{20,}"
+    r"|CCIPAT_[\w-]{20,}"
+    r"|bk(?:ua|ct)_[A-Za-z0-9]{20,}"
+)
 # A nested link's user info, with or without its slashes ("//user@", ":user:password@").
 _NESTED_USER = re.compile(r"//[^/?#]*@|:[^/?#@]*@")
 _PARAMETER_NAME = re.compile(r"[?&#;/]([^?&#;/=]*)=")
@@ -1172,6 +1186,7 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             or len(check["name"]) > _MAX_NAME
             or not _app_id_ok(check.get("app_id"))
             or not _app_ok(check.get("app"))
+            or (check["kind"] == "status" and not _no_app(check))
         ):
             return False
         counted = any(_counts_for(entry, check) for entry in required)
@@ -1183,7 +1198,9 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
         # run that names no app, with its name) passed too: otherwise it can't be ruled out. The
         # backend never passes a pinned check beside a run of its name that names two apps.
         if any(_maybe_from(entry, check) for entry in required) and (
-            _two_apps(check) or not _result_passed(check)
+            _two_apps(check)
+            or not _result_passed(check)
+            or (check["kind"] == "check_run" and _no_app(check))
         ):
             return False
         tally[check["outcome"]] += 1
@@ -1258,6 +1275,9 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
         if not check["required"]:
             continue
         if check["kind"] == "status":
+            # GitHub keeps the latest status of each context, and the backend lists each once.
+            if any(other["name"] == check["name"] for other in listed_statuses):
+                return None
             listed_statuses.append(check)
         elif (check["name"], check["app_id"]) in listed_runs:
             return None
@@ -1286,7 +1306,7 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
             ):
                 return None
             if result.get("kind") == "status":
-                if attempts != 1:
+                if attempts != 1 or not _no_app(result):
                     return None
                 same = [
                     index
@@ -1447,6 +1467,13 @@ def _maybe_from(entry: dict[str, Any], check: dict[str, Any]) -> bool:
     return check.get("app_id") is None or (
         _two_apps(check) and _ACTIONS_APP_ID in (check.get("app_id"), app_id)
     )
+
+
+def _no_app(item: dict[str, Any]) -> bool:
+    """A check naming no app, by id or name: every commit status (GitHub doesn't say which app
+    posted one), and a check run the backend can't place, so it never passes one beside a rule
+    pinned to an app."""
+    return item.get("app_id") is None and item.get("app") is None
 
 
 def _two_apps(item: dict[str, Any]) -> bool:
@@ -1668,8 +1695,11 @@ def _status_errors(
                 "Run 'celesto ci jobs list' to see your jobs and their repositories.",
             )
         if status_code == 404 and code == "repository_renamed":
+            # The new name, checked as `celesto bazel setup --repo` checks one.
+            from celesto.cli.bazel import valid_repository
+
             renamed = detail.get("repository") if isinstance(detail, dict) else None
-            if isinstance(renamed, str) and _REPOSITORY.fullmatch(renamed):
+            if isinstance(renamed, str) and valid_repository(renamed) == renamed:
                 again = command(renamed, sha, pull_request, target)
                 return CIError(
                     code, f"{repository} is now {renamed} on GitHub. Run '{again}'.", command=again
@@ -1889,7 +1919,9 @@ def _print_status(data: dict[str, Any]) -> None:
     console = console_stdout()
     verdict = data["verdict"]
     pull = data.get("pull_request") or {}
-    source = SOURCES.get(str(data.get("source")), "{number}").format(number=pull.get("number", "?"))
+    # A pull request Celesto couldn't read is still the one asked about (the answer echoes it).
+    number = pull.get("number") or (data.get("requested") or {}).get("pull_request") or "?"
+    source = SOURCES.get(str(data.get("source")), "{number}").format(number=number)
     rows: list[tuple[str, Any]] = [
         ("Repository", data.get("repository")),
         ("Commit", f"{data.get('sha') or 'not resolved'} ({source})"),
