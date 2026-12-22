@@ -279,18 +279,28 @@ reason:
   (same name, and the rule's app when it names one), list them first, and
   each must have passed by its own status and conclusion; a status or a check
   run without an app id carrying a pinned check's name must pass too. Each
-  check marked required must be one the required checks' results came from
-  (a check run's link is its newest result's, and it ran at least as often as
-  they say), no check run is listed twice, and every result's check is listed
-  unless the answer left checks out, which it may do only after listing 100.
+  check marked required must be one the required checks' results came from:
+  a check run's link, status and conclusion are its newest result's (the
+  highest run ID), it ran at least as often as they say, and exactly as often
+  with the same earlier results when it has one result. Each result's run is
+  listed under no other check, two required checks that count one check give
+  it the same results, a result ran once more than its earlier results, and a
+  status ran once. No check run is listed twice, no name is longer than 255
+  characters, and every result's check is listed unless the answer left
+  checks out, which it may do only after listing 100, and only after listing
+  every check as required when a required check is among those left out.
   Its counts, in all and by outcome and kind, must match the checks it lists
   (be no lower when it left some out), with at least one passing, a check run
-  or status for each check left out, and room among them for the required
-  checks not listed, all passing. It must name the branch whose rules it
+  for each check left out that isn't a status (and no more statuses than
+  checks left out), and room among them for the required checks not listed,
+  all passing. It must name the branch whose rules it
   read, and each check's rule source must be one of those rules. Its links
   must be GitHub's pages for this repository and commit (a check run always
-  has one), a status link must be https with no query but a numeric
-  `buildId`, a `--sha` answer must name no pull request, and all its text
+  has one), a status link must be https with a port of at most 65535, no
+  query but a numeric `buildId`, and nothing in its path, also percent-decoded,
+  that the backend would hide as a possible credential (a parameter name such
+  as `token=`, a token-shaped value, or a nested link's user info), a `--sha`
+  answer must name no pull request, and all its text
   must be Unicode. Any other answer, or one nested too deep to read, is
   `cloud_invalid_response`.
 

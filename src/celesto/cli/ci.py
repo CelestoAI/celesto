@@ -13,6 +13,7 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from functools import wraps
 from types import ModuleType
 from typing import Annotated, Any
+from urllib.parse import unquote
 
 import httpx
 from pydantic import (
@@ -1018,8 +1019,24 @@ _OUTCOMES = ("passed", "failed", "pending", "unknown")
 # The backend lists at most this many checks, required ones first, and counts the rest left out.
 _MAX_LISTED_CHECKS = 100
 _RULESET_SOURCE = re.compile(r"ruleset ([1-9][0-9]{0,18})")
-# A commit status link as the backend shows it: https, no user info, only a numeric build id kept.
-_STATUS_LINK = re.compile(r"https://[a-z0-9.-]+(:[0-9]{1,5})?/[!-~]*")
+# A passed answer names no check longer than this: the backend can't show the whole name.
+_MAX_NAME = 255
+_HOST = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*"
+# A commit status link as the backend shows it: https, a lowercase host and its port, a path and
+# only a numeric build id kept (the backend's `_url`).
+_STATUS_LINK = re.compile(
+    rf"https://{_HOST}(:(?P<port>[1-9][0-9]{{0,4}}))?(?P<path>/[^?#]*)(\?buildId=[0-9]{{1,20}})?"
+)
+# What the backend never shows in a status link's path, also once or twice percent-decoded: a
+# parameter name that may carry a credential, a token-shaped value, or a nested link's user info.
+_SECRET_PARAMETER = re.compile(
+    r"token|secret|pass|pwd|key|sig|auth|credential|session|code|jwt|bearer|hmac|otp|ticket|access"
+    r"|saml|assertion|nonce|cookie|private",
+    re.IGNORECASE,
+)
+_SECRET_VALUE = re.compile(r"eyJ[\w-]*\.[\w-]+\.|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}")
+_NESTED_USER = re.compile(r"//[^/?#]*@")
+_PARAMETER_NAME = re.compile(r"[?&#;/]([^?&#;/=]*)=")
 
 
 def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
@@ -1055,6 +1072,7 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             or not 1 <= attempts <= (1 if check["kind"] == "status" else attempts)
             or type(check.get("required")) is not bool
             or not isinstance(check.get("name"), str)
+            or len(check["name"]) > _MAX_NAME
             or not _app_id_ok(check.get("app_id"))
         ):
             return False
@@ -1092,28 +1110,40 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
     if left_out is None:
         return False
     contexts, runs, statuses = left_out
-    # The required checks' results not listed are among the checks left out, all passed.
-    if contexts > min(omitted, numbers["passed"] - tally["passed"]):
+    # The required checks' results not listed are among the checks left out, all passed; checks
+    # are listed required first, so with one left out every listed check is required.
+    if contexts > min(omitted, numbers["passed"] - tally["passed"]) or (
+        contexts and not all(marked)
+    ):
         return False
     if runs > left_runs or statuses > left_statuses:
+        return False
+    # A status left out is one check left out; any other check left out ran at least once.
+    if left_statuses > omitted or (left_runs and left_statuses == omitted):
         return False
     return _sources_agree(data, required)
 
 
 def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, int] | None:
     """How many checks the required checks' results came from are left out of the list, and their
-    check runs and statuses; None when the results and the checks marked required disagree.
+    check runs and statuses; None when the results and the checks listed disagree.
 
-    A check run's check is its name and app: listed, its link is its newest result's (each result
-    links its own run), and it ran at least as often as its results say. A status is its own check.
-    Every check marked required is one some result came from, and no check run is listed twice.
+    A check run's check is its name and app; each result links its own run, listed under no other
+    check. A listed check's link, state and conclusion are its newest result's (the highest run id),
+    and it ran at least as often as its results say: exactly as often, with the same earlier
+    results, when it has one. A result ran once more than its earlier results, and a status is its
+    own check, run once. Every check marked required is one some result came from.
     """
     listed_runs: dict[tuple[str, Any], dict[str, Any]] = {}
     listed_statuses: list[dict[str, Any]] = []
-    links = [check["url"] for check in checks if check["kind"] == "check_run"]
-    if len(set(links)) != len(links):
-        return None
+    # Each listed check run's check, by its run's id.
+    run_checks: dict[int, tuple[str, Any]] = {}
     for check in checks:
+        if check["kind"] == "check_run":
+            run_id = _run_id(check["url"])
+            if run_id is None or run_id in run_checks:
+                return None
+            run_checks[run_id] = (check["name"], check["app_id"])
         if not check["required"]:
             continue
         if check["kind"] == "status":
@@ -1122,39 +1152,72 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
             return None
         else:
             listed_runs[(check["name"], check["app_id"])] = check
-    run_results: dict[tuple[str, Any], dict[Any, int]] = {}
+    run_results: dict[tuple[str, Any], dict[int, dict[str, Any]]] = {}
     matched_statuses: set[int] = set()
-    left_statuses = 0
+    # Statuses not listed: two required checks whose names differ only in case share one.
+    left_statuses: set[tuple[str, Any, Any]] = set()
     for entry in required:
         for result in entry["results"]:
-            attempts = result.get("attempts")
-            if type(attempts) is not int or attempts < 1 or not _app_id_ok(result.get("app_id")):
+            attempts, earlier = result.get("attempts"), result.get("earlier")
+            if (
+                type(attempts) is not int
+                or attempts < 1
+                or not isinstance(earlier, list)
+                or len(earlier) != attempts - 1
+                or not _app_id_ok(result.get("app_id"))
+            ):
                 return None
             if result.get("kind") == "status":
+                if attempts != 1:
+                    return None
                 same = [
                     index
                     for index, check in enumerate(listed_statuses)
-                    if check["name"].lower() == entry["name"][:255].lower()
+                    if check["name"].lower() == entry["name"].lower()
                     and all(check.get(key) == result.get(key) for key in ("url", "status"))
                 ]
                 matched_statuses.update(same)
-                left_statuses += not same
-            else:
-                key = (entry["name"][:255], result.get("app_id"))
-                run_results.setdefault(key, {})[result.get("url")] = attempts
+                if not same:
+                    left_statuses.add(
+                        (entry["name"].lower(), result.get("url"), result.get("status"))
+                    )
+                continue
+            key, run_id = (entry["name"], result.get("app_id")), _run_id(result.get("url"))
+            if run_id is None or run_checks.get(run_id, key) != key:
+                return None
+            # Two required checks can count one check: its results are the same.
+            if run_results.setdefault(key, {}).setdefault(run_id, result) != result:
+                return None
     if len(matched_statuses) != len(listed_statuses):
         return None
     left_runs = left_attempts = 0
-    for key, by_link in run_results.items():
+    for key, results in run_results.items():
+        ran = sum(result["attempts"] for result in results.values())
         check = listed_runs.get(key)
         if check is None:
             left_runs += 1
-            left_attempts += sum(by_link.values())
-        elif check["url"] not in by_link or sum(by_link.values()) > check["attempts"]:
+            left_attempts += ran
+            continue
+        newest = results[max(results)]
+        if ran > check["attempts"] or any(
+            check.get(field) != newest.get(field) for field in ("url", "status", "conclusion")
+        ):
+            return None
+        if len(results) == 1 and (
+            check["attempts"] != newest["attempts"] or check.get("earlier") != newest["earlier"]
+        ):
             return None
     if listed_runs.keys() - run_results.keys():
         return None
-    return left_runs + left_statuses, left_attempts, left_statuses
+    return left_runs + len(left_statuses), left_attempts, len(left_statuses)
+
+
+def _run_id(url: Any) -> int | None:
+    """The id of the check run a GitHub run page links (checked against the repository already)."""
+    if not isinstance(url, str):
+        return None
+    _, _, last = url.rpartition("/runs/")
+    return int(last) if last.isdigit() and len(last) <= 20 else None
 
 
 def _app_id_ok(app_id: Any) -> bool:
@@ -1169,8 +1232,8 @@ def _maybe_from(entry: dict[str, Any], check: dict[str, Any]) -> bool:
     if entry.get("app_id") is None or not isinstance(name, str) or not isinstance(shown, str):
         return False
     if check.get("kind") == "status":
-        return shown.lower() == name[:255].lower()
-    return check.get("app_id") is None and shown == name[:255]
+        return shown.lower() == name.lower()
+    return check.get("app_id") is None and shown == name
 
 
 def _sources_agree(data: dict[str, Any], required: list[Any]) -> bool:
@@ -1244,14 +1307,31 @@ def _links_agree(data: dict[str, Any], repository: str) -> bool:
 
 
 def _status_link(url: Any) -> bool:
-    """A commit status's link as the backend shows it, or none: https without user info, a query
-    of only a numeric `buildId`, and no fragment."""
+    """A commit status's link as the backend shows it, or none: https without user info, a port
+    GitHub links can have, a query of only a numeric `buildId`, no fragment, and nothing in its path
+    that may carry a credential."""
     if url is None:
         return True
-    if not isinstance(url, str) or _STATUS_LINK.fullmatch(url) is None or "#" in url:
+    if not isinstance(url, str) or len(url) > 2048:
         return False
-    _, _, query = url.partition("?")
-    return query == "" or re.fullmatch(r"buildId=[0-9]{1,20}", query) is not None
+    found = _STATUS_LINK.fullmatch(url)
+    if found is None or int(found["port"] or 1) > 65535:
+        return False
+    text = found["path"]
+    for _ in range(3):
+        if (
+            re.fullmatch(r"[!-~]+", text) is None
+            or any(_SECRET_PARAMETER.search(name) for name in _PARAMETER_NAME.findall(text))
+            or _SECRET_VALUE.search(text)
+            or _NESTED_USER.search(text)
+        ):
+            return False
+        decoded = unquote(text)
+        if decoded == text:
+            return True
+        text = decoded
+    # Encoded more than twice: the backend shows no such link.
+    return False
 
 
 def _unicode(value: Any) -> bool:
@@ -1274,15 +1354,15 @@ def _unicode(value: Any) -> bool:
 
 
 def _counts_for(entry: dict[str, Any], check: dict[str, Any]) -> bool:
-    """Whether a required check counts this listed check: its name (cut at 255 characters, as shown;
-    a status's ignoring case), and the rule's app when it names one."""
+    """Whether a required check counts this listed check: its name (a status's ignoring case), and
+    the rule's app when it names one."""
     name, shown = entry.get("name"), check.get("name")
     if not isinstance(name, str) or not isinstance(shown, str):
         return False
     if check.get("kind") == "status":
-        return entry.get("app_id") is None and shown.lower() == name[:255].lower()
+        return entry.get("app_id") is None and shown.lower() == name.lower()
     app_id = entry.get("app_id")
-    return shown == name[:255] and (app_id is None or _same(check.get("app_id"), app_id))
+    return shown == name and (app_id is None or _same(check.get("app_id"), app_id))
 
 
 def _required_passed(entry: Any) -> bool:
@@ -1295,7 +1375,7 @@ def _required_passed(entry: Any) -> bool:
     if not isinstance(entry, dict) or entry.get("outcome") != "passed" or "app_id" not in entry:
         return False
     name, app_id, results = entry.get("name"), entry.get("app_id"), entry.get("results")
-    if not isinstance(name, str) or not name.strip():
+    if not isinstance(name, str) or not name.strip() or len(name) > _MAX_NAME:
         return False
     if app_id is not None and (type(app_id) is not int or app_id < 1):
         return False

@@ -399,14 +399,22 @@ memory, sticky disks, cross-job log search.
   pinned) are marked required in `checks`, listed first, and passed by their
   own evidence, as must any status or app-less check run carrying a pinned
   check's name; each check marked required is one the required checks'
-  results came from (a check run linking its newest result, having run at
-  least as often as they say), no check run is listed twice, and every
-  result's check is listed unless checks were left out, which only a full
-  list of 100 may do; the counts in all, by outcome and by kind match the
-  checks listed (no lower when some were left out), with at least one
-  passing, a run or status for each check left out, and room among them for
-  the required checks not listed, all passing; a status link is https with
-  no query but a numeric `buildId`, and a check run always has its link; each check's rule source is one of the rules
+  results came from (a check run with its newest result's link, status and
+  conclusion, the highest run ID, having run at least as often as they say,
+  and exactly as often with the same earlier results when it has one
+  result), each result's run is listed under no other check, two required
+  checks counting one check give it the same results, a result ran once more
+  than its earlier results and a status once, no check run is listed twice,
+  no name is longer than 255 characters, and every result's check is listed
+  unless checks were left out, which only a full list of 100 may do, all
+  marked required when a required check is left out; the counts in all, by
+  outcome and by kind match the checks listed (no lower when some were left
+  out), with at least one passing, a run for each check left out that isn't
+  a status (no more statuses than checks left out), and room among them for
+  the required checks not listed, all passing; a status link is https with a
+  port of at most 65535, no query but a numeric `buildId`, and no possible
+  credential in its path (also percent-decoded), as the backend shows it,
+  and a check run always has its link; each check's rule source is one of the rules
   read; the links are this repository's and commit's own GitHub pages; a
   `--sha` answer names no pull request; and all its text is Unicode.
   `indeterminate`, like `pending`,

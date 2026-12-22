@@ -1956,6 +1956,62 @@ def _contradicted(mode: str) -> dict[str, Any]:
         entry["app_id"] = None
         for item in (result, listed):
             item.update(as_status, url="https://ci.example.com/show?token=bogus")
+    elif mode in ("status link with a credential in its path", "status link with an encoded one"):
+        entry["app_id"] = None
+        path = (
+            "token=bogus"
+            if mode == "status link with a credential in its path"
+            else "%2574oken=bogus"
+        )
+        for item in (result, listed):
+            item.update(as_status, url=f"https://ci.example.com/show/{path}")
+    elif mode == "status link with a port links can't have":
+        entry["app_id"] = None
+        for item in (result, listed):
+            item.update(as_status, url="https://ci.example.com:99999/show")
+    elif mode == "status run twice":
+        entry["app_id"] = None
+        for item in (result, listed):
+            item.update(as_status, url="https://ci.example.com/show")
+        result.update(attempts=2, earlier=["failure"])
+    elif mode in ("run listed as a failed check of another name", "run listed as a passed one"):
+        # The newest result is listed; an earlier one is listed as "docs".
+        result.update(attempts=1, earlier=[])
+        entry["results"].insert(0, {**result, "url": f"{CHECKS_URL}10"})
+        listed["earlier"] = ["success"]
+        docs = {**listed, "name": "docs", "required": False, "url": f"{CHECKS_URL}10"}
+        docs.update(attempts=1, earlier=[])
+        if mode == "run listed as a failed check of another name":
+            docs.update(outcome="failed", conclusion="failure")
+        data["checks"].append(docs)
+    elif mode == "listed link not the newest result's":
+        result.update(attempts=1, earlier=[])
+        entry["results"].insert(0, {**result, "url": f"{CHECKS_URL}10"})
+        listed.update(earlier=["success"], url=f"{CHECKS_URL}10")
+    elif mode == "listed earlier results not its result's":
+        result["earlier"] = ["success"]
+    elif mode == "listed conclusion not its result's":
+        listed["conclusion"] = "skipped"
+    elif mode == "required name longer than 255 characters":
+        # Shown cut to 255 characters, a name can't say which check it is.
+        listed["name"] = "x" * 255
+        entry["name"] = listed["name"] + "extra"
+    elif mode == "listed name longer than 255 characters":
+        data["checks"].append(
+            {**listed, "name": "y" * 256, "required": False, "url": f"{CHECKS_URL}98"}
+        )
+    elif mode == "optional run listed twice":
+        docs = {**listed, "name": "docs", "required": False, "url": f"{CHECKS_URL}98"}
+        data["checks"] += [docs, dict(docs)]
+    elif mode == "fewer earlier results than attempts":
+        result["earlier"] = listed["earlier"] = []
+    elif mode == "listed more attempts than its one result":
+        listed["attempts"] = 3
+    elif mode == "same run's results disagree":
+        twin = copy.deepcopy(entry)
+        twin["app_id"] = None
+        twin["results"][0]["earlier"] = ["cancelled"]
+        data["required"].append(twin)
     data["counts"] = _counts(data["checks"])
     return data
 
@@ -1973,6 +2029,21 @@ def _contradicted(mode: str) -> dict[str, Any]:
         "check run marked required that no result came from",
         "status marked required that no result came from",
         "status link with a query",
+        "status link with a credential in its path",
+        "status link with an encoded one",
+        "status link with a port links can't have",
+        "status run twice",
+        "run listed as a failed check of another name",
+        "run listed as a passed one",
+        "listed link not the newest result's",
+        "listed earlier results not its result's",
+        "listed conclusion not its result's",
+        "required name longer than 255 characters",
+        "same run's results disagree",
+        "listed name longer than 255 characters",
+        "optional run listed twice",
+        "fewer earlier results than attempts",
+        "listed more attempts than its one result",
     ],
 )
 def test_status_refuses_a_pass_whose_results_and_listed_checks_disagree(
@@ -1991,6 +2062,10 @@ def test_status_refuses_a_pass_whose_results_and_listed_checks_disagree(
         "no run for an optional check left out",
         "two required checks left out",
         "failure left out",
+        "required check left out after optional ones",
+        "two statuses for one check left out",
+        "a status beside the run of the one check left out",
+        "required name longer than 255 characters left out",
     ],
 )
 def test_status_refuses_a_pass_whose_checks_left_out_cant_hold_its_required_checks(
@@ -2002,9 +2077,7 @@ def test_status_refuses_a_pass_whose_checks_left_out_cant_hold_its_required_chec
     for n in range(98):
         rule = _required(f"build-{n}", "passed", "success", n + 100)
         data["required"].append(rule)
-        data["checks"].append(
-            {**data["checks"][1], "name": rule["name"], "url": f"{CHECKS_URL}{n + 100}"}
-        )
+        data["checks"].extend(_listed([rule]))
     data["checks_omitted"] = 1
     data["counts"] = counts = _counts(data["checks"])
     counts["contexts"] += 1
@@ -2025,11 +2098,63 @@ def test_status_refuses_a_pass_whose_checks_left_out_cant_hold_its_required_chec
         counts["check_runs"] -= 1
     elif mode == "two required checks left out":
         data["required"].append(_required("security-2", "passed", "success", 212))
+    elif mode == "required check left out after optional ones":
+        # Required checks are listed first: none can be left out while an optional one is listed.
+        for check in data["checks"][2:]:
+            check["required"] = False
+        data["required"][2:-1] = []
+    elif mode == "two statuses for one check left out":
+        counts["statuses"] += 2
+    elif mode == "a status beside the run of the one check left out":
+        counts["statuses"] += 1
+    elif mode == "required name longer than 255 characters left out":
+        data["required"][-1]["name"] = "s" * 256
     else:
         counts.update(passed=counts["passed"] - 1, failed=1)
     backend.serve(STATUS, data)
     result = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
     assert (result.exit_code, _error(result)) == (1, INVALID_RESPONSE), mode
+
+
+def test_status_accepts_two_required_checks_that_share_one_status_left_out(
+    backend: Backend, run: Runner
+) -> None:
+    """Rules requiring "lint" and "LINT" both count one "lint" status: left out of the 100 checks
+    listed, it is one check left out, not two."""
+    status: dict[str, Any] = {
+        "kind": "status",
+        "app_id": None,
+        "app": None,
+        "status": "success",
+        "conclusion": None,
+        "outcome": "passed",
+        "url": "https://ci.example.com/lint",
+        "attempts": 1,
+        "earlier": [],
+        "note": None,
+    }
+    builds = [{**_required(f"build-{n:02}", "passed", None, 0), "app_id": None} for n in range(100)]
+    for n, rule in enumerate(builds):
+        rule["results"] = [{**status, "url": f"https://ci.example.com/build/{n}"}]
+    rules = [
+        *builds,
+        *({**_required(name, "passed", None, 0), "app_id": None} for name in ("lint", "LINT")),
+    ]
+    for rule in rules[100:]:
+        rule["results"] = [status]
+    data = _answer("passed", POST_MERGE, "All 102 required checks passed.", rules)
+    data["checks"] = _listed(builds)
+    data["checks_omitted"] = 1
+    data["counts"] = counts = _counts(data["checks"])
+    for key in ("contexts", "statuses", "passed"):
+        counts[key] += 1
+    backend.serve(STATUS, data)
+    assert run("status", "--repo", "acme/api", "--sha", POST_MERGE).exit_code == 0
+    # Two statuses, one for each name, are two checks left out: more than the one left out.
+    rules[-1]["results"] = [{**status, "url": "https://ci.example.com/LINT"}]
+    backend.serve(STATUS, data)
+    result = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
+    assert (result.exit_code, _error(result)) == (1, INVALID_RESPONSE)
 
 
 def test_status_refuses_rules_and_bodies_it_cant_read_without_crashing(
