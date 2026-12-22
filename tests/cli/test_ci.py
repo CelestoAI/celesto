@@ -1850,11 +1850,14 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     ):
         assert refused({**PASSED, "checks": checks, "counts": counted}, *exact), (checks, counted)
     # The backend lists 100 checks, required ones first, and counts the ones it left out.
-    pad = [
+    pad: list[dict[str, Any]] = [
         {
             **listed,
             "name": f"docs-{n}",
             "app_id": 999,
+            "app": None,
+            "attempts": 1,
+            "earlier": [],
             "required": False,
             "url": f"{CHECKS_URL}{200 + n}",
         }
@@ -3386,6 +3389,7 @@ def test_status_names_a_pull_requests_missing_commit_and_unreadable_rules(
     )
     # The commit the pull request resolved to and the base branch, when the backend names them
     # for this request.
+    request: dict[str, Any] = {"sha": None, "pull_request": 8, "target": "head", "branch": None}
     named = {
         "error_code": "commit_not_found",
         "message": "server text",
@@ -3393,6 +3397,7 @@ def test_status_names_a_pull_requests_missing_commit_and_unreadable_rules(
         "pull_request": 8,
         "target": "head",
         "sha": PRE_MERGE,
+        "requested": request,
     }
     backend.serve(STATUS, {"detail": {**named, "branch": "release/a'b$1"}}, 404)
     by_pr = run("status", "--repo", "acme/api", "--pr", "8", "--target", "head", "--json")
@@ -3415,6 +3420,24 @@ def test_status_names_a_pull_requests_missing_commit_and_unreadable_rules(
         ({**named, "branch": "main", "pull_request": True}, []),
         ({**named, "branch": "main", "target": "merged"}, []),
         ({key: value for key, value in named.items() if key != "target"} | {"branch": "main"}, []),
+        # An answer to another request: one that asked for a branch, or none at all.
+        (
+            {
+                **named,
+                "branch": "release/v2",
+                "requested": {**request, "branch": "release/v2"},
+            },
+            [],
+        ),
+        (
+            {**named, "branch": "main", "requested": {**request, "pull_request": True}},
+            [],
+        ),
+        ({**named, "branch": "main", "requested": {**request, "extra": 1}}, []),
+        (
+            {key: value for key, value in named.items() if key != "requested"} | {"branch": "main"},
+            [],
+        ),
     ):
         backend.serve(STATUS, {"detail": detail}, 404)
         by_pr = run(
@@ -3833,6 +3856,18 @@ _SLACK_HOOK = "/services/" + "T00000000/" + "B00000000/" + "X" * 24
         ("https://ci.example.com/go/https%3A%2F%2Fchat%2Fhooks%2Fabcdefghijklmnop%23build", False),
         ("https://chat.example.org/hooks/abcdefghijklmnopqrstuvwxyz.json", False),
         ("https://chat.example.org/hooks//abcdefghijklmnopqrstuvwxyz", False),
+        # Discord's after repeated slashes, raw or nested; a token as a host name; a Telegram
+        # bot's token.
+        ("https://discord.com/api//webhooks/123456789/abcdefghijklmnop", False),
+        (
+            "https://ci.example.com/go/https://discord.com//api/v10/webhooks/123456789/abcdefghijklmnop",
+            False,
+        ),
+        ("https://glpat-abcdefghijklmnopqrstuvwxyz.build.example.org/result", False),
+        (
+            "https://api.telegram.org/bot123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/sendMessage",
+            False,
+        ),
         ("https://ci.example.com/hooks/lint/42", True),
     ],
 )
@@ -4081,6 +4116,42 @@ def test_status_refuses_a_pass_on_a_rerun_whose_earlier_run_never_finished(
     data["checks"][-1]["earlier"] = ["failure"]
     data["counts"] = _counts(data["checks"])
     assert _verdict(backend, run, data) == (0, "passed")
+
+
+@pytest.mark.parametrize(
+    ("app_id", "app", "earlier", "verdict"),
+    [
+        # GitHub Actions' id with another app's name, or the reverse; no app named is no rerun.
+        (15368, "other-ci", [], (1, "cloud_invalid_response")),
+        (None, None, ["failure"], (1, "cloud_invalid_response")),
+        (None, None, [], (0, "passed")),
+        (999, "github-actions", [], (1, "cloud_invalid_response")),
+        # Another app's check never reruns: its earlier failure may count too.
+        (999, "other-ci", ["failure"], (1, "cloud_invalid_response")),
+        (999, "other-ci", ["success"], (0, "passed")),
+        (999, "other-ci", [], (0, "passed")),
+        (15368, "github-actions", ["failure"], (0, "passed")),
+    ],
+)
+def test_status_refuses_an_optional_pass_its_app_evidence_contradicts(
+    backend: Backend,
+    run: Runner,
+    app_id: int | None,
+    app: str | None,
+    earlier: list[str],
+    verdict: tuple[int, str],
+) -> None:
+    """A passing check no rule counts is never two apps', and one not from GitHub Actions passes
+    only over earlier passes, as the backend lists it."""
+    rule = _required("lint", "passed", "success", 3)
+    docs = {
+        **_optional("check_run", "docs", app_id, "https://github.com/acme/api/runs/9", "passed"),
+        "app": app,
+        "attempts": 1 + len(earlier),
+        "earlier": earlier,
+    }
+    data = _answer("passed", POST_MERGE, "lint passed.", [rule], checks=[*_listed([rule]), docs])
+    assert _verdict(backend, run, data) == verdict
 
 
 def test_status_refuses_a_pass_that_leaves_out_its_permission(

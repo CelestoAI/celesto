@@ -1188,6 +1188,7 @@ _SECRET_VALUE = re.compile(
     r"|ATATT[\w-]{20,}|ATBB[\w-]{20,}"
     r"|CCIPAT_[\w-]{20,}"
     r"|bk(?:ua|ct)_[A-Za-z0-9]{20,}"
+    r"|bot[0-9]{5,}:[\w-]{30,}"
 )
 # A nested link's user info, with or without its slashes ("//user@", ":user:password@").
 _NESTED_USER = re.compile(r"//[^/?#]*@|:[^/?#@]*@")
@@ -1256,8 +1257,14 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             or (check["kind"] == "status" and not _no_app(check))
         ):
             return False
-        # Every listed pass, required or not, is one its own evidence shows.
-        if check["outcome"] == "passed" and not _result_passed(check):
+        # Every listed pass, required or not, is one its own evidence shows: a check run never of
+        # two apps, and only passing earlier runs for a check not from GitHub Actions, which never
+        # reruns it (an earlier result of it may count too).
+        if check["outcome"] == "passed" and (
+            not _result_passed(check)
+            or _two_apps(check)
+            or (not _actions_result(check) and not set(check["earlier"]) <= _PASSING_CONCLUSIONS)
+        ):
             return False
         counted = any(_counts_for(entry, check) for entry in required)
         if check["required"] != counted or (counted and not _result_passed(check)):
@@ -1682,7 +1689,8 @@ def _webhook(host: str, path: str) -> bool:
         _HOOK_KEY.search(path) is not None
         or host in _WEBHOOK_HOSTS
         or host.endswith(".webhook.office.com")
-        or (hook is not None and hook.match(path) is not None)
+        # Repeated slashes reach the same page ("/api//webhooks/...").
+        or (hook is not None and hook.match(re.sub("/{2,}", "/", path)) is not None)
     )
 
 
@@ -1700,6 +1708,9 @@ def _status_link(url: Any) -> bool:
     if found is None or int(found["port"] or 1) > 65535:
         return False
     host, text = found["host"], found["path"]
+    # A host name can carry a token as well as a path can ("glpat-....ci.example.org").
+    if _SECRET_VALUE.search(host):
+        return False
     for _ in range(3):
         if (
             re.fullmatch(r"[!-~]+", text) is None
@@ -1854,8 +1865,19 @@ def _status_errors(
             # and the branch asked for kept.
             named = detail if isinstance(detail, dict) else {}
             resolved, rules, asked = named.get("sha"), named.get("branch"), named.get("repository")
+            # The request the backend answered, the branch asked for (or none) included.
+            echoed = named.get("requested")
+            request = {
+                "sha": None,
+                "pull_request": pull_request,
+                "target": target,
+                "branch": branch,
+            }
             if (
-                isinstance(asked, str)
+                isinstance(echoed, dict)
+                and echoed == request
+                and type(echoed["pull_request"]) is int
+                and isinstance(asked, str)
                 and asked.lower() == repository.lower()
                 and type(named.get("pull_request")) is int
                 and named["pull_request"] == pull_request
