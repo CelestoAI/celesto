@@ -568,7 +568,7 @@ RUN apk add --no-cache \\
     bash \\
     python3
 
-# Configure SSH. Host keys are generated at first boot in /init, not here,
+# Configure SSH. Host keys are generated on each cold boot in /init, not here,
 # so each VM gets a unique SSH identity — required for safely sharing images.
 # The 'rm -f' purges any keys planted by the openssh package install (e.g.
 # Debian's openssh-server postinst runs ssh-keygen -A automatically).
@@ -669,7 +669,7 @@ RUN apk add --no-cache \
     bash \
     python3
 
-# Host keys generated at first boot in /init so each VM has unique identity.
+# Host keys generated on each cold boot in /init so each VM has unique identity.
 # 'rm -f' purges keys planted by the openssh install postinst.
 RUN rm -f /etc/ssh/ssh_host_* && \
     mkdir -p /root/.ssh && chmod 700 /root/.ssh && \
@@ -771,7 +771,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\
     python3 \\
     && rm -rf /var/lib/apt/lists/*
 
-# Host keys generated at first boot in /init so each VM has unique identity.
+# Host keys generated on each cold boot in /init so each VM has unique identity.
 # 'rm -f' purges keys planted by the openssh-server postinst on Debian.
 RUN rm -f /etc/ssh/ssh_host_* && \\
     mkdir -p /run/sshd /root/.ssh && chmod 700 /root/.ssh && \\
@@ -1333,7 +1333,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\
     tar \\
     && rm -rf /var/lib/apt/lists/*
 
-# Host keys generated at first boot in /init so each VM has unique identity.
+# Host keys generated on each cold boot in /init so each VM has unique identity.
 # 'rm -f' purges keys planted by the openssh-server postinst on Debian.
 RUN rm -f /etc/ssh/ssh_host_* && \\
     mkdir -p /run/sshd /root/.ssh && chmod 700 /root/.ssh && \\
@@ -1687,19 +1687,29 @@ fi
 
 # ── SSH ──────────────────────────────────────────────────────
 log_ts "ssh-hostkey-check-start"
-if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
-    echo "Celesto init: SSH host keys missing; generating Ed25519 key..."
-    ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N "" -q 2>/dev/null
+# /run is tmpfs. Rotate on cold boot, even when the disk contains old keys.
+# Use the same identity for console pinning and sshd.
+HOSTKEY=/run/ssh_host_ed25519_key
+if grep -q ' /run tmpfs ' /proc/mounts &&
+    ssh-keygen -t ed25519 -f "$HOSTKEY" -N "" -q </dev/null &&
+    read -r KEY_TYPE KEY_DATA _ < "$HOSTKEY.pub" && [ -n "$KEY_DATA" ]; then
+    # -h adds to HostKey directives, including those in included files.
+    # Check the effective configuration before publishing the boot identity.
+    if ! SSHD_CONFIG=$(/usr/sbin/sshd -T -h "$HOSTKEY"); then
+        HOSTKEY=
+        echo "Celesto init: SSH disabled. Check the sshd configuration error above." >&2
+    elif HOSTKEYS=$(printf '%s\\n' "$SSHD_CONFIG" | awk 'tolower($1) == "hostkey" {{print $2}}') &&
+        [ "$HOSTKEYS" = "$HOSTKEY" ]; then
+        echo "CELESTO_SSH_HOST_KEY $KEY_TYPE $KEY_DATA"
+    else
+        HOSTKEY=
+        echo "Celesto init: SSH disabled. Remove extra HostKey entries from sshd_config." >&2
+    fi
+else
+    HOSTKEY=
+    echo "Celesto init: SSH host key generation failed. SSH is disabled." >&2
 fi
 log_ts "ssh-hostkey-check-done"
-# Publish only the public identity through the local boot console before SSH.
-for HOSTKEY in /etc/ssh/ssh_host_ed25519_key.pub \\
-    /etc/ssh/ssh_host_ecdsa_key.pub /etc/ssh/ssh_host_rsa_key.pub; do
-    if [ -s "$HOSTKEY" ]; then
-        awk '{{print "CELESTO_SSH_HOST_KEY " $1 " " $2; exit}}' "$HOSTKEY"
-        break
-    fi
-done
 
 # Pull authorized_keys from the kernel cmdline if the host injected one.
 # Format: celesto.authorized_key_b64=<base64-of-the-pubkey-line>. The legacy
@@ -1723,11 +1733,13 @@ if [ -n "$AUTHKEY_B64" ]; then
 fi
 log_ts "ssh-authkey-inject-done"
 
-log_ts "sshd-start"
-/usr/sbin/sshd -e
-log_ts "sshd-invoked"
+if [ -n "$HOSTKEY" ]; then
+    log_ts "sshd-start"
+    /usr/sbin/sshd -e -h "$HOSTKEY"
+    log_ts "sshd-invoked"
+fi
 
-echo "Celesto init complete: IP=${{GUEST_IP}}, SSH listening on port 22"
+echo "Celesto init complete: IP=${{GUEST_IP}}"
 log_ts "init-complete"
 
 # ── Custom Injections ───────────────────────────────────────
