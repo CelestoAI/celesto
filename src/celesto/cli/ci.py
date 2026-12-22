@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import sys
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, localcontext
@@ -953,10 +954,14 @@ def _answers_request(
             not isinstance(rules, dict)
             or rules.get("status") != "ok"
             or not isinstance(rules.get("branch"), str)
-            or not rules["branch"].strip()
+            # Blank only by ASCII whitespace, which Git refuses in a branch name: it allows one of
+            # only non-breaking spaces.
+            or rules["branch"].strip(" \t\n\r\f\v") == ""
             or rules.get("branch_source") != branch_source
             or not isinstance(required, list)
             or not required
+            # Nothing the backend read was incomplete.
+            or data.get("incomplete") != []
             or not all(_required_passed(entry) for entry in required)
             or not _checks_agree(data, required)
         ):
@@ -1070,6 +1075,8 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             or check.get("kind") not in kinds
             or type(attempts) is not int
             or not 1 <= attempts <= (1 if check["kind"] == "status" else attempts)
+            or not _ended_list(check.get("earlier"))
+            or len(check["earlier"]) != attempts - 1
             or type(check.get("required")) is not bool
             or not isinstance(check.get("name"), str)
             or len(check["name"]) > _MAX_NAME
@@ -1118,6 +1125,9 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
         return False
     if runs > left_runs or statuses > left_statuses:
         return False
+    # The check runs left out hold the required check runs not listed.
+    if contexts - statuses > omitted - left_statuses:
+        return False
     # A status left out is one check left out; any other check left out ran at least once.
     if left_statuses > omitted or (left_runs and left_statuses == omitted):
         return False
@@ -1128,11 +1138,13 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
     """How many checks the required checks' results came from are left out of the list, and their
     check runs and statuses; None when the results and the checks listed disagree.
 
-    A check run's check is its name and app; each result links its own run, listed under no other
-    check. A listed check's link, state and conclusion are its newest result's (the highest run id),
-    and it ran at least as often as its results say: exactly as often, with the same earlier
-    results, when it has one. A result ran once more than its earlier results, and a status is its
-    own check, run once. Every check marked required is one some result came from.
+    A check run's check is its name and app; each result links its own run, which belongs to no
+    other check, listed or not, and every required check that counts a check gives it the same
+    results. A listed check's link, state and conclusion are its newest result's (the highest run
+    id), and it ran at least as often as its results say, its earlier results holding every other
+    result and theirs: exactly as often, with the same earlier results, when it has one. A result
+    ran once more than its earlier results, and a status is its own check, run once. Every check
+    marked required is one some result came from.
     """
     listed_runs: dict[tuple[str, Any], dict[str, Any]] = {}
     listed_statuses: list[dict[str, Any]] = []
@@ -1153,16 +1165,20 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
         else:
             listed_runs[(check["name"], check["app_id"])] = check
     run_results: dict[tuple[str, Any], dict[int, dict[str, Any]]] = {}
+    # Each run's check, listed or not, and the runs each check's results came from.
+    owners = dict(run_checks)
+    counted: dict[tuple[str, Any], frozenset[int]] = {}
     matched_statuses: set[int] = set()
     # Statuses not listed: two required checks whose names differ only in case share one.
     left_statuses: set[tuple[str, Any, Any]] = set()
     for entry in required:
+        runs: dict[tuple[str, Any], set[int]] = {}
         for result in entry["results"]:
             attempts, earlier = result.get("attempts"), result.get("earlier")
             if (
                 type(attempts) is not int
                 or attempts < 1
-                or not isinstance(earlier, list)
+                or not _ended_list(earlier)
                 or len(earlier) != attempts - 1
                 or not _app_id_ok(result.get("app_id"))
             ):
@@ -1183,10 +1199,14 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
                     )
                 continue
             key, run_id = (entry["name"], result.get("app_id")), _run_id(result.get("url"))
-            if run_id is None or run_checks.get(run_id, key) != key:
+            if run_id is None or owners.setdefault(run_id, key) != key:
                 return None
             # Two required checks can count one check: its results are the same.
             if run_results.setdefault(key, {}).setdefault(run_id, result) != result:
+                return None
+            runs.setdefault(key, set()).add(run_id)
+        for key, ids in runs.items():
+            if counted.setdefault(key, frozenset(ids)) != ids:
                 return None
     if len(matched_statuses) != len(listed_statuses):
         return None
@@ -1207,9 +1227,28 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
             check["attempts"] != newest["attempts"] or check.get("earlier") != newest["earlier"]
         ):
             return None
+        # Its earlier results hold every result but the newest, and every result's earlier ones.
+        held = Counter(check["earlier"])
+        held.update([_ended(newest)])
+        for result in results.values():
+            held.subtract([_ended(result), *result["earlier"]])
+        if any(count < 0 for count in held.values()):
+            return None
     if listed_runs.keys() - run_results.keys():
         return None
     return left_runs + len(left_statuses), left_attempts, len(left_statuses)
+
+
+def _ended_list(earlier: Any) -> bool:
+    """Earlier results as the backend lists them: each a word or null."""
+    return isinstance(earlier, list) and all(
+        item is None or isinstance(item, str) for item in earlier
+    )
+
+
+def _ended(result: dict[str, Any]) -> Any:
+    """How a check run ended, as an earlier result shows it: its conclusion, else its state."""
+    return result.get("conclusion") or result.get("status")
 
 
 def _run_id(url: Any) -> int | None:
@@ -1480,6 +1519,11 @@ def _status_errors(
                 "CI runners, and too few others remain to answer."
             )
             return CIError(code, f"{why} Run '{again}' again {when}.")
+        if status_code == 502 and detail == GITHUB_UNAVAILABLE:
+            return CIError(
+                "github_unavailable",
+                f"GitHub is unavailable right now. In a minute, run '{again}' again.",
+            )
         if status_code == 504 and code == "github_timeout":
             return CIError(
                 code,

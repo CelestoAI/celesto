@@ -394,16 +394,18 @@ memory, sticky disks, cross-job log search.
   run with a passing conclusion, or a commit status in state success; only
   check runs naming that app's id for a check required from one app), and
   every required check is
-  named, gives its app id (null for any app), and the rules branch isn't
-  blank; exactly the checks a required check counts (name, and app when
+  named, gives its app id (null for any app), the rules branch isn't empty
+  or only ASCII whitespace, and the answer's `incomplete` list is empty; exactly the checks a required check counts (name, and app when
   pinned) are marked required in `checks`, listed first, and passed by their
   own evidence, as must any status or app-less check run carrying a pinned
   check's name; each check marked required is one the required checks'
   results came from (a check run with its newest result's link, status and
   conclusion, the highest run ID, having run at least as often as they say,
   and exactly as often with the same earlier results when it has one
-  result), each result's run is listed under no other check, two required
-  checks counting one check give it the same results, a result ran once more
+  result), each check lists one earlier result per run before its newest,
+  holding its other results' earlier results and how each ended, each
+  result's run belongs to one check only (listed or not), two required
+  checks counting one check give it the same runs, a result ran once more
   than its earlier results and a status once, no check run is listed twice,
   no name is longer than 255 characters, and every result's check is listed
   unless checks were left out, which only a full list of 100 may do, all
@@ -411,14 +413,16 @@ memory, sticky disks, cross-job log search.
   outcome and by kind match the checks listed (no lower when some were left
   out), with at least one passing, a run for each check left out that isn't
   a status (no more statuses than checks left out), and room among them for
-  the required checks not listed, all passing; a status link is https with a
+  the required checks not listed, all passing, with the required check runs
+  not listed among the checks left out that aren't statuses; a status link is https with a
   port of at most 65535, no query but a numeric `buildId`, and no possible
   credential in its path (also percent-decoded), as the backend shows it,
   and a check run always has its link; each check's rule source is one of the rules
   read; the links are this repository's and commit's own GitHub pages; a
   `--sha` answer names no pull request; and all its text is Unicode.
   `indeterminate`, like `pending`,
-  prints the command to ask again. Pull
+  prints the command to ask again, as do `github_timeout` and the backend's
+  own GitHub-outage 502 (`github_unavailable`). Pull
   request numbers must be JSON integers: `true` is not pull request 1. Each
   result of a check is printed with its own outcome and link.
 - Tests: one CLI test per non-passing verdict; backend rule tests.

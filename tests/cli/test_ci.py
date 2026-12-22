@@ -1503,6 +1503,7 @@ def _answer(
         "required": required,
         "checks": checks,
         "checks_omitted": 0,
+        "incomplete": [],
         "counts": _counts(checks),
         "permission": None,
         "warnings": [],
@@ -2007,6 +2008,14 @@ def _contradicted(mode: str) -> dict[str, Any]:
         result["earlier"] = listed["earlier"] = []
     elif mode == "listed more attempts than its one result":
         listed["attempts"] = 3
+    elif mode == "earlier result that isn't a word":
+        listed["earlier"] = [{"conclusion": "failure"}]
+    elif mode == "optional check with fewer earlier results than attempts":
+        docs = {**listed, "name": "docs", "required": False, "url": f"{CHECKS_URL}98"}
+        data["checks"].append({**docs, "attempts": 2, "earlier": []})
+    elif mode == "optional check's earlier result that isn't a word":
+        docs = {**listed, "name": "docs", "required": False, "url": f"{CHECKS_URL}98"}
+        data["checks"].append({**docs, "attempts": 2, "earlier": [{"conclusion": "failure"}]})
     elif mode == "same run's results disagree":
         twin = copy.deepcopy(entry)
         twin["app_id"] = None
@@ -2044,6 +2053,9 @@ def _contradicted(mode: str) -> dict[str, Any]:
         "optional run listed twice",
         "fewer earlier results than attempts",
         "listed more attempts than its one result",
+        "earlier result that isn't a word",
+        "optional check with fewer earlier results than attempts",
+        "optional check's earlier result that isn't a word",
     ],
 )
 def test_status_refuses_a_pass_whose_results_and_listed_checks_disagree(
@@ -2155,6 +2167,132 @@ def test_status_accepts_two_required_checks_that_share_one_status_left_out(
     backend.serve(STATUS, data)
     result = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
     assert (result.exit_code, _error(result)) == (1, INVALID_RESPONSE)
+
+
+def _two_results() -> dict[str, Any]:
+    """A passed answer whose one required check, "lint", passed in workflow runs 10 and 13."""
+    first = _required("lint", "passed", "success", 10)
+    rule = _required("lint", "passed", "success", 13)
+    rule["results"].insert(0, first["results"][0])
+    check = _listed([rule])[-1]
+    check.update(attempts=2, earlier=["success"])
+    return _answer("passed", POST_MERGE, "lint passed.", [rule], checks=[check])
+
+
+def _verdict(backend: Backend, run: Runner, data: dict[str, Any]) -> tuple[int, str]:
+    backend.serve(STATUS, data)
+    result = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
+    output = json.loads(result.output)
+    return result.exit_code, output["data"]["verdict"] if output.get("data") else output["error"][
+        "code"
+    ]
+
+
+def test_status_refuses_one_run_counted_for_two_checks_or_two_runs_for_one(
+    backend: Backend, run: Runner
+) -> None:
+    """A run belongs to one check, listed or not, and every rule that counts a check gives it the
+    same results."""
+    data = _two_results()
+    security = _required("security", "passed", "success", 15)
+    data["required"].append(security)
+    data["checks"].extend(_listed([security]))
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data) == (0, "passed")
+    # Run 10, not listed, is also a result of "security".
+    security["results"].insert(0, {**security["results"][0], "url": f"{CHECKS_URL}10"})
+    data["checks"][1].update(attempts=2, earlier=["success"])
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+    # A rule pinned to GitHub Actions and one for any app count the same "lint": the same runs.
+    data = _two_results()
+    data["required"].append(copy.deepcopy(data["required"][0]))
+    data["required"][1]["app_id"] = None
+    assert _verdict(backend, run, data) == (0, "passed")
+    data["required"][0]["results"].pop(1)
+    data["required"][1]["results"].pop(0)
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+@pytest.mark.parametrize("earlier", [["failure"], []])
+def test_status_refuses_earlier_results_that_cant_hold_the_other_results(
+    backend: Backend, run: Runner, earlier: list[str]
+) -> None:
+    """Listed "lint" ran twice, as its two results say: its earlier result is the other one's."""
+    data = _two_results()
+    assert _verdict(backend, run, data) == (0, "passed")
+    data["checks"][0]["earlier"] = earlier
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+@pytest.mark.parametrize("mode", ["a run claimed by two checks", "a status in the room left"])
+def test_status_refuses_checks_left_out_that_cant_be_its_required_checks(
+    backend: Backend, run: Runner, mode: str
+) -> None:
+    """102 passing required checks, 100 listed: the 2 left out are their own 2 check runs."""
+    rules = [_required(f"test-{n:03}", "passed", "success", n + 1) for n in range(102)]
+    data = _answer("passed", POST_MERGE, "All 102 required checks passed.", rules)
+    data["checks"] = data["checks"][:100]
+    data["checks_omitted"] = 2
+    assert _verdict(backend, run, data) == (0, "passed")
+    if mode == "a run claimed by two checks":
+        rules[101]["results"][0]["url"] = f"{CHECKS_URL}101"
+    else:
+        # Two required check runs and a status can't be the 2 checks left out.
+        data["counts"]["statuses"] = 1
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+def test_status_refuses_a_pass_on_evidence_the_backend_found_incomplete(
+    backend: Backend, run: Runner
+) -> None:
+    data = copy.deepcopy(PASSED)
+    data["incomplete"] = ["GitHub returned 1 commit status for another commit"]
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+    del data["incomplete"]
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+def test_status_accepts_a_pull_request_base_branch_of_non_breaking_spaces(
+    backend: Backend, run: Runner
+) -> None:
+    """Git and the backend accept a branch of non-breaking spaces; ASCII spaces they don't."""
+    data = _asked(_answer("passed", POST_MERGE, "Passed.", PASSED["required"]), 42, "head")
+    data.update(
+        source="pull_request_head",
+        pull_request={
+            "number": 42,
+            "target": "head",
+            "state": "open",
+            "head_sha": POST_MERGE,
+            "merge_commit_sha": None,
+            "base_branch": "\u00a0",
+            "url": "https://github.com/acme/api/pull/42",
+        },
+    )
+    data["rules"].update(branch="\u00a0", branch_source="pull_request_base")
+    backend.serve(STATUS, data)
+    passed = run("status", "--repo", "acme/api", "--pr", "42", "--target", "head", "--json")
+    assert passed.exit_code == 0, passed.output
+    data["rules"]["branch"] = data["pull_request"]["base_branch"] = " "
+    backend.serve(STATUS, data)
+    refused = run("status", "--repo", "acme/api", "--pr", "42", "--target", "head", "--json")
+    assert (refused.exit_code, _error(refused)) == (1, INVALID_RESPONSE)
+
+
+def test_status_gives_the_exact_command_to_retry_when_github_is_unavailable(
+    backend: Backend, run: Runner
+) -> None:
+    backend.serve(STATUS, {"detail": "GitHub is unavailable. Try again."}, status=502)
+    result = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
+    assert (result.exit_code, json.loads(result.output)["error"]) == (
+        1,
+        {
+            "code": "github_unavailable",
+            "message": "GitHub is unavailable right now. In a minute, run "
+            f"'celesto ci status --repo acme/api --sha {POST_MERGE}' again.",
+        },
+    )
 
 
 def test_status_refuses_rules_and_bodies_it_cant_read_without_crashing(

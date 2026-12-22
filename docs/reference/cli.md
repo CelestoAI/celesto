@@ -256,14 +256,16 @@ reason:
   repository `--pr` answers `permission_denied` and prints the `--sha` command
   to use instead.
 - `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
-  `required` with each result's app id and link, `warnings`, `permission` and
-  `links`. A non-passing
+  `required` with each result's app id and link, `warnings`, `incomplete`
+  (why the evidence Celesto read is incomplete), `permission` and `links`. A
+  non-passing
   answer also sets `error.code` to `ci_<verdict>`; `pending` and
   `indeterminate` add the command to ask again about the same commit and rules.
 - A non-passing answer exits 1 even when the reader closes early
   (`celesto ci status ... | head -1`).
 - If GitHub takes more than 20 seconds to answer, the command fails with
-  `github_timeout` and prints the same command to run again in a minute.
+  `github_timeout` and prints the same command to run again in a minute. When
+  GitHub is down (`github_unavailable`), it prints the same command too.
   Rate limits (`rate_limited`, `github_rate_limited`) print the same command
   with when to run it again. So does `github_quota_reserved`: Celesto keeps
   half of this hour's GitHub requests for Celesto CI for your CI runners,
@@ -282,10 +284,12 @@ reason:
   check marked required must be one the required checks' results came from:
   a check run's link, status and conclusion are its newest result's (the
   highest run ID), it ran at least as often as they say, and exactly as often
-  with the same earlier results when it has one result. Each result's run is
-  listed under no other check, two required checks that count one check give
-  it the same results, a result ran once more than its earlier results, and a
-  status ran once. No check run is listed twice, no name is longer than 255
+  with the same earlier results when it has one result. A check lists one
+  earlier result for each run before its newest, and those hold the earlier
+  results of each of its other results and how each ended. Each result's run
+  belongs to one check only, listed or not, two required checks that count
+  one check give it the same runs, a result ran once more than its earlier
+  results, and a status ran once. No check run is listed twice, no name is longer than 255
   characters, and every result's check is listed unless the answer left
   checks out, which it may do only after listing 100, and only after listing
   every check as required when a required check is among those left out.
@@ -293,8 +297,11 @@ reason:
   (be no lower when it left some out), with at least one passing, a check run
   for each check left out that isn't a status (and no more statuses than
   checks left out), and room among them for the required checks not listed,
-  all passing. It must name the branch whose rules it
-  read, and each check's rule source must be one of those rules. Its links
+  all passing, with the required check runs not listed among those left out
+  that aren't statuses. It must name the branch whose rules it read (a name
+  that isn't empty or only ASCII spaces, tabs or line breaks), each check's
+  rule source must be one of those rules, and its `incomplete` list must be
+  empty. Its links
   must be GitHub's pages for this repository and commit (a check run always
   has one), a status link must be https with a port of at most 65535, no
   query but a numeric `buildId`, and nothing in its path, also percent-decoded,
