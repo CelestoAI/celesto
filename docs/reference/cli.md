@@ -269,7 +269,8 @@ reason:
   gave. A pull request that isn't found (`pull_request_not_found`) prints the
   same command. A pull request whose commit isn't found (`commit_not_found`)
   prints the command with that commit's SHA and the branch whose rules apply,
-  when the backend names them, or else the same command.
+  when the backend names them for the same repository, pull request and
+  `--target`, or else the same command.
 - `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
   `rules` (its `status` is `incomplete` when Celesto couldn't read them whole,
   which a terminal shows as `not read whole`), `required` with each result's
@@ -360,9 +361,10 @@ reason:
   one, unless one of them is a matrix as above). It must
   name the branch whose rules it read, each check's
   rule source must be one of those rules, its `incomplete` list must be
-  empty, and its `permission` given as null. Every earlier run of a required
-  check run must have finished with one of GitHub's conclusions (GitHub reruns
-  a workflow run only once it finished). Its links
+  empty, and its `permission` given as null. Every listed check that passed,
+  required or not, must show it by its own result, and every earlier run of
+  such a check run must have finished with one of GitHub's conclusions (GitHub
+  reruns a workflow run only once it finished). Its links
   must be GitHub's pages for this repository and commit (a check run always
   has one), a status link must be https with a port of at most 65535, no
   query but a numeric `buildId`, and nothing in its path, also percent-decoded,
@@ -375,7 +377,8 @@ reason:
   backslash), no `.` or `..` segment, which a browser resolves to another
   path, nor a link to an incoming webhook (Slack, GovSlack, Zapier,
   Microsoft Teams, Discord, or a self-hosted one on any host: a `hooks` path
-  segment followed by a key, as Mattermost and Rocket.Chat give), or naming one in its path, such as a CI
+  segment followed by a key, after one or more slashes and whatever follows
+  it, as Mattermost and Rocket.Chat give), or naming one in its path, such as a CI
   server's redirect (also after a dotted segment such as `/v1.2/`, or with a
   trailing dot such as `discord.com.`), which lets
   anyone post with the link alone; a `--sha`

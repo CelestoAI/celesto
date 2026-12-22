@@ -1147,8 +1147,9 @@ _DOT_SEGMENT = re.compile(r"(?:^|/)\.\.?(?:/|$)")
 _WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com", "hooks.zapier.com"})
 _DISCORD_WEBHOOK = re.compile(r"/api(?:/v[0-9]+)?/webhooks(?:/|$)", re.IGNORECASE)
 # A self-hosted incoming webhook on any host, as the backend's `HOOK_KEY`: a `hooks` path segment
-# followed by a key (Mattermost's `/hooks/<key>`, Rocket.Chat's `/hooks/<id>/<token>`).
-_HOOK_KEY = re.compile(r"(?:^|/)hooks/[A-Za-z0-9_-]{16,}(?:/|$)", re.IGNORECASE)
+# followed, after one or more slashes, by a key, whatever follows it (Mattermost's `/hooks/<key>`,
+# Rocket.Chat's `/hooks/<id>/<token>`).
+_HOOK_KEY = re.compile(r"(?:^|/)hooks/+[A-Za-z0-9_-]{16,}", re.IGNORECASE)
 # A host name inside a path, from the start of a name (never mid-word), with the path after it;
 # a trailing dot ("discord.com.", the same host) is dropped.
 # Read ahead without taking it, so a dotted path segment before a host ("/v1.2/go/https://...")
@@ -1254,6 +1255,9 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             or not _app_ok(check.get("app"))
             or (check["kind"] == "status" and not _no_app(check))
         ):
+            return False
+        # Every listed pass, required or not, is one its own evidence shows.
+        if check["outcome"] == "passed" and not _result_passed(check):
             return False
         counted = any(_counts_for(entry, check) for entry in required)
         if check["required"] != counted or (counted and not _result_passed(check)):
@@ -1846,11 +1850,17 @@ def _status_errors(
             )
         if status_code == 404 and code == "commit_not_found" and sha is None:
             # The commit the pull request resolved to and the branch whose rules apply, when the
-            # backend names them: checked, and the branch asked for kept.
+            # backend names them for this request (repository, pull request and target): checked,
+            # and the branch asked for kept.
             named = detail if isinstance(detail, dict) else {}
-            resolved, rules = named.get("sha"), named.get("branch")
+            resolved, rules, asked = named.get("sha"), named.get("branch"), named.get("repository")
             if (
-                isinstance(resolved, str)
+                isinstance(asked, str)
+                and asked.lower() == repository.lower()
+                and type(named.get("pull_request")) is int
+                and named["pull_request"] == pull_request
+                and named.get("target") == target
+                and isinstance(resolved, str)
                 and _FULL_SHA.fullmatch(resolved) is not None
                 and isinstance(rules, str)
                 and _valid_branch(rules)

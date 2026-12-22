@@ -3384,8 +3384,16 @@ def test_status_names_a_pull_requests_missing_commit_and_unreadable_rules(
     _says_in_a_terminal(
         capsys, ["status", "--repo", "acme/api", "--pr", "8", "--target", "head"], missing
     )
-    # The commit the pull request resolved to and the base branch, when the backend names them.
-    named = {"error_code": "commit_not_found", "message": "server text", "sha": PRE_MERGE}
+    # The commit the pull request resolved to and the base branch, when the backend names them
+    # for this request.
+    named = {
+        "error_code": "commit_not_found",
+        "message": "server text",
+        "repository": "Acme/API",
+        "pull_request": 8,
+        "target": "head",
+        "sha": PRE_MERGE,
+    }
     backend.serve(STATUS, {"detail": {**named, "branch": "release/a'b$1"}}, 404)
     by_pr = run("status", "--repo", "acme/api", "--pr", "8", "--target", "head", "--json")
     exact = f"celesto ci status --repo acme/api --sha {PRE_MERGE} --branch 'release/a'\"'\"'b$1'"
@@ -3394,11 +3402,19 @@ def test_status_names_a_pull_requests_missing_commit_and_unreadable_rules(
         "message": f"Commit {PRE_MERGE}, which pull request #8 resolves to, was not found in "
         f"acme/api on GitHub. Check it again by its SHA once GitHub lists it with '{exact}'.",
     }
-    # Not a full SHA, a branch Git refuses, or another branch than the one asked for: placeholders.
+    # Not a full SHA, a branch Git refuses, another branch than the one asked for, or another
+    # request's commit (repository, pull request or target): placeholders.
     for detail, asked in (
         ({**named, "sha": PRE_MERGE[:7], "branch": "main"}, []),
         ({**named, "branch": "a..b"}, []),
         ({**named, "branch": "main"}, ["--branch", "release/v2"]),
+        ({**named, "branch": "main", "repository": "acme/web"}, []),
+        ({**named, "branch": "main", "repository": None}, []),
+        ({**named, "branch": "main", "pull_request": 9}, []),
+        ({**named, "branch": "main", "pull_request": "8"}, []),
+        ({**named, "branch": "main", "pull_request": True}, []),
+        ({**named, "branch": "main", "target": "merged"}, []),
+        ({key: value for key, value in named.items() if key != "target"} | {"branch": "main"}, []),
     ):
         backend.serve(STATUS, {"detail": detail}, 404)
         by_pr = run(
@@ -3805,6 +3821,18 @@ _SLACK_HOOK = "/services/" + "T00000000/" + "B00000000/" + "X" * 24
             "https://ci.example.com/go/https%3A%2F%2Fchat.example.org%2Fhooks%2Fabcdefghijklmnop",
             False,
         ),
+        # However the key ends (an encoded query or fragment, a file name), after any slashes.
+        (
+            "https://ci.example.com/go/https%3A%2F%2Fchat.example.org%2Fhooks%2Fabcdefghijklmnop%3Fx%3D1",
+            False,
+        ),
+        (
+            "https://ci.example.com/go/https%3A%2F%2Fchat.example.org%2Fhooks%2Fabcdefghijklmnop%23build",
+            False,
+        ),
+        ("https://ci.example.com/go/https%3A%2F%2Fchat%2Fhooks%2Fabcdefghijklmnop%23build", False),
+        ("https://chat.example.org/hooks/abcdefghijklmnopqrstuvwxyz.json", False),
+        ("https://chat.example.org/hooks//abcdefghijklmnopqrstuvwxyz", False),
         ("https://ci.example.com/hooks/lint/42", True),
     ],
 )
@@ -4042,6 +4070,17 @@ def test_status_refuses_a_pass_on_a_rerun_whose_earlier_run_never_finished(
         0,
         "passed",
     )
+    # Nor is a passing optional GitHub Actions check listed beside it with such an earlier run.
+    docs = {
+        **_optional("check_run", "docs", 15368, "https://github.com/acme/api/runs/9", "passed"),
+        "attempts": 2,
+        "earlier": [earlier],
+    }
+    data = _answer("passed", POST_MERGE, "lint passed.", [rule], checks=[*_listed([rule]), docs])
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+    data["checks"][-1]["earlier"] = ["failure"]
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data) == (0, "passed")
 
 
 def test_status_refuses_a_pass_that_leaves_out_its_permission(
