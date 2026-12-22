@@ -1257,12 +1257,13 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             or (check["kind"] == "status" and not _no_app(check))
         ):
             return False
-        # Every listed pass, required or not, is one its own evidence shows: a check run never of
-        # two apps, and only passing earlier runs for a check not from GitHub Actions, which never
-        # reruns it (an earlier result of it may count too).
+        # Every listed pass, required or not, is one its own evidence shows: a check run of one
+        # app (the backend never passes one naming no app, or two), and only passing earlier runs
+        # for a check not from GitHub Actions, which never reruns it (an earlier result of it may
+        # count too).
         if check["outcome"] == "passed" and (
             not _result_passed(check)
-            or _two_apps(check)
+            or (check["kind"] == "check_run" and not _one_app(check))
             or (not _actions_result(check) and not set(check["earlier"]) <= _PASSING_CONCLUSIONS)
         ):
             return False

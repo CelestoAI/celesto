@@ -3753,7 +3753,7 @@ def _optional(kind: str, name: str, app_id: Any, url: str, outcome: str) -> dict
         (("check_run", "docs", None), ("check_run", "docs", None), "cloud_invalid_response"),
         (("status", "docs", None), ("status", "Docs", None), "passed"),
         (("check_run", "docs", 999), ("check_run", "docs", 15368), "passed"),
-        (("status", "docs", None), ("check_run", "docs", None), "passed"),
+        (("status", "docs", None), ("check_run", "docs", 999), "passed"),
     ],
 )
 def test_status_refuses_two_checks_listed_as_one_context_also_when_no_rule_counts_them(
@@ -4121,10 +4121,10 @@ def test_status_refuses_a_pass_on_a_rerun_whose_earlier_run_never_finished(
 @pytest.mark.parametrize(
     ("app_id", "app", "earlier", "verdict"),
     [
-        # GitHub Actions' id with another app's name, or the reverse; no app named is no rerun.
+        # No app (the backend leaves such a check unknown), or GitHub Actions' id with another
+        # app's name, or the reverse.
+        (None, None, [], (1, "cloud_invalid_response")),
         (15368, "other-ci", [], (1, "cloud_invalid_response")),
-        (None, None, ["failure"], (1, "cloud_invalid_response")),
-        (None, None, [], (0, "passed")),
         (999, "github-actions", [], (1, "cloud_invalid_response")),
         # Another app's check never reruns: its earlier failure may count too.
         (999, "other-ci", ["failure"], (1, "cloud_invalid_response")),
@@ -4141,8 +4141,8 @@ def test_status_refuses_an_optional_pass_its_app_evidence_contradicts(
     earlier: list[str],
     verdict: tuple[int, str],
 ) -> None:
-    """A passing check no rule counts is never two apps', and one not from GitHub Actions passes
-    only over earlier passes, as the backend lists it."""
+    """A passing check no rule counts must still be one app's, and one not from GitHub Actions
+    passes only over earlier passes, as the backend lists it."""
     rule = _required("lint", "passed", "success", 3)
     docs = {
         **_optional("check_run", "docs", app_id, "https://github.com/acme/api/runs/9", "passed"),

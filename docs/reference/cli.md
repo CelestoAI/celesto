@@ -362,8 +362,8 @@ reason:
   name the branch whose rules it read, each check's
   rule source must be one of those rules, its `incomplete` list must be
   empty, and its `permission` given as null. Every listed check that passed,
-  required or not, must show it by its own result, a check run never with
-  GitHub Actions' id and another app's name (or the reverse), and every
+  required or not, must show it by its own result, a check run must name one
+  app (never GitHub Actions' id with another app's name, or the reverse), and every
   earlier run of such a check run must have finished with one of GitHub's
   conclusions (GitHub reruns a workflow run only once it finished), a passing
   one for a check not from GitHub Actions. Its links
