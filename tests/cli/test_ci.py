@@ -2582,6 +2582,60 @@ def test_status_refuses_another_apps_check_with_a_result_none_of_its_runs_is(
     assert _verdict(backend, run, data) == code
 
 
+@pytest.mark.parametrize(
+    ("each", "attempts", "earlier", "code"),
+    [
+        # Two workflow runs each ran "lint" twice: four runs, the earlier ones all passed.
+        ((2, 2), 4, ["success"] * 3, (0, "passed")),
+        ((2, 2), 5, ["success"] * 3 + ["failure"], (1, "cloud_invalid_response")),
+        ((2, 2), 5, ["success"] * 4, (1, "cloud_invalid_response")),
+        # One ran once, the other twice: no matrix, so no room for a fourth run.
+        ((1, 2), 4, ["success", "success", "failure"], (1, "cloud_invalid_response")),
+        # Two jobs of one latest attempt (a matrix), each run once: an earlier attempt failed.
+        ((1, 1), 3, ["failure", "success"], (0, "passed")),
+    ],
+)
+def test_status_refuses_a_github_actions_check_that_ran_more_often_than_its_results_say(
+    backend: Backend,
+    run: Runner,
+    each: tuple[int, int],
+    attempts: int,
+    earlier: list[str],
+    code: tuple[int, str],
+) -> None:
+    """GitHub Actions' "lint" passed in runs 10 and 13. When each result holds its own reruns, the
+    listed check ran exactly as often as they say: a run more (a failure, say) is no run of
+    theirs. Only results run once each (a matrix's jobs, whose earlier attempts no result holds)
+    leave room for more."""
+    data = _two_results()
+    for result, ran in zip(data["required"][0]["results"], each, strict=True):
+        result.update(attempts=ran, earlier=["success"] * (ran - 1))
+    data["checks"][0].update(attempts=attempts, earlier=earlier)
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data) == code
+
+
+@pytest.mark.parametrize(
+    ("earlier", "code"),
+    [(["success"], (0, "passed")), (["failure"], (1, "cloud_invalid_response"))],
+)
+def test_status_refuses_an_unpinned_check_of_another_app_that_failed_before(
+    backend: Backend, run: Runner, earlier: list[str], code: tuple[int, str]
+) -> None:
+    """A rule requires "lint" from app 999 ("other-ci"). Another "lint" check names that app
+    without its id, so it may be the pinned app's; another app never reruns a check, so its
+    earlier run's result may count too: a failure there is never passed."""
+    data = _two_results()
+    data["required"][0]["app_id"] = 999
+    for item in [data["checks"][0], *data["required"][0]["results"]]:
+        item.update(app_id=999, app="other-ci")
+    check = _optional("check_run", "lint", None, f"{CHECKS_URL}20", "passed")
+    check.update(app="other-ci", attempts=2, earlier=earlier)
+    data["checks"].append(check)
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data) == code
+
+
 def test_status_refuses_one_run_counted_for_two_checks_or_two_runs_for_one(
     backend: Backend, run: Runner
 ) -> None:
@@ -3632,6 +3686,10 @@ _SLACK_HOOK = "/services/" + "T00000000/" + "B00000000/" + "X" * 24
         ("https://ci.example.com/go/outlook.office.com:443/webhook/0000", False),
         ("https://ci.example.com/go/discord.com/channels/123/456", True),
         ("https://ci.example.com/go/myhooks.slack.com/builds/1", True),
+        # After a dotted path segment, which reads as a host name too.
+        ("https://ci.example.com/v1.2/go/https://hooks.zapier.com/hooks/catch/123/abc", False),
+        ("https://ci.example.com/v1.2/go/discord.com/api/webhooks/1/a", False),
+        ("https://ci.example.com/v1.2/go/discord.com/channels/123/456", True),
     ],
 )
 def test_status_refuses_a_status_link_to_an_incoming_webhook(
@@ -3745,17 +3803,19 @@ def test_status_shows_rules_it_could_not_read_whole(backend: Backend, run: Runne
     assert rules.endswith(": rulesets 77; branch protection; not read whole")
 
 
+@pytest.mark.parametrize("name", ["acme/api", "Acme/Api"])
 def test_status_shows_one_command_for_a_pull_request_it_cant_read_on_a_branch_with_a_control(
-    backend: Backend, run: Runner
+    backend: Backend, run: Runner, name: str
 ) -> None:
-    """Git allows a C1 control (U+0085) in a branch. The backend's summary quotes it for a shell;
-    a terminal never shows it raw, nor without it (another branch): the summary and the line
-    below give the same command, the character as its UTF-8 bytes."""
+    """Git allows a C1 control (U+0085) in a branch. The backend's summary quotes it for a shell,
+    under the repository's name as GitHub gives it (in other capitals than asked, say); a terminal
+    never shows it raw, nor without it (another branch): the summary and the line below give the
+    same command, the character as its UTF-8 bytes."""
     branch = "a\u0085b"
     summary = (
-        "Celesto's GitHub App can't read pull request #7 in acme/api: it does not have the Pull "
+        f"Celesto's GitHub App can't read pull request #7 in {name}: it does not have the Pull "
         "requests: read permission. Check the exact commit instead, by its full SHA (sha in place "
-        "of pull_request and target); from the CLI: celesto ci status --repo acme/api --sha <sha> "
+        f"of pull_request and target); from the CLI: celesto ci status --repo {name} --sha <sha> "
         f"--branch '{branch}'"
     )
     answer = _answer(
@@ -3767,6 +3827,7 @@ def test_status_shows_one_command_for_a_pull_request_it_cant_read_on_a_branch_wi
         rules=None,
         permission={"needed": "pull_requests:read", "reading": "pull request #7"},
     )
+    answer["repository"] = name
     backend.serve(STATUS, _asked(answer, 7, "head", branch))
     args = ["--pr", "7", "--target", "head", "--branch", branch]
     text = run("status", "--repo", "acme/api", *args)

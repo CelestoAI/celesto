@@ -1137,8 +1137,10 @@ _DOT_SEGMENT = re.compile(r"(?:^|/)\.\.?(?:/|$)")
 _WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com", "hooks.zapier.com"})
 _DISCORD_WEBHOOK = re.compile(r"/api(?:/v[0-9]+)?/webhooks(?:/|$)", re.IGNORECASE)
 # A host name inside a path, from the start of a name (never mid-word), with the path after it.
+# Read ahead without taking it, so a dotted path segment before a host ("/v1.2/go/https://...")
+# never hides it.
 _NESTED_HOST = re.compile(
-    r"(?<![A-Za-z0-9-])([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::[0-9]*)?(/[^?#]*)?"
+    r"(?<![A-Za-z0-9-])(?=([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::[0-9]*)?(/[^?#]*)?)"
 )
 _WEBHOOK_PATHS = {
     "outlook.office.com": re.compile(r"/webhook(?:/|$)", re.IGNORECASE),
@@ -1246,6 +1248,8 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             _two_apps(check)
             or not _result_passed(check)
             or (check["kind"] == "check_run" and _no_app(check))
+            # Another app's check never reruns: an earlier result of it may count too.
+            or (not _actions_result(check) and not set(check["earlier"]) <= _PASSING_CONCLUSIONS)
         ):
             return False
         tally[check["outcome"]] += 1
@@ -1422,6 +1426,14 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
         if (
             not all(_actions_result(result) for result in results.values())
             and check["attempts"] != ran
+        ):
+            return None
+        # A run no result holds is an earlier attempt of a workflow run whose latest attempt
+        # holds several checks of this name, each a result run once (a matrix): without two
+        # such results, it ran exactly as often as its results say.
+        if (
+            check["attempts"] != ran
+            and sum(result["attempts"] == 1 for result in results.values()) < 2
         ):
             return None
     if listed_runs.keys() - run_results.keys():
@@ -1972,9 +1984,11 @@ def _status(
         recovery = f"Run '{again}' with the full SHA of the commit to check" + (
             "." if branch else " and the pull request's base branch."
         )
-        # The backend writes the same command for a shell; a terminal shows it as the CLI does,
-        # never with a control character in --branch dropped.
-        summary = summary.replace(_exact_command(repository, branch, terminal=False), again)
+        # The backend writes the same command for a shell, under the repository's name as GitHub
+        # gives it; a terminal shows it as the CLI does, never with a control character in
+        # --branch dropped.
+        for name in {data["repository"], repository}:
+            summary = summary.replace(_exact_command(name, branch, terminal=False), again)
     requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
     if verdict == "pending":
         again = _retry_command(repository, data, requested, terminal=terminal)
