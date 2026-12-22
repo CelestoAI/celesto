@@ -3566,22 +3566,27 @@ def test_status_accepts_branches_named_like_head_but_not_head(
         "CCIPAT_" + "x" * 20,
         "bkua_" + "a" * 20,
         "build-" + "glpat-" + "x" * 20,
+        "cel_pat_" + "Ab9_-" * 17 + "x",
+        "cel_oat_" + "Ab9_-" * 12 + "xyzw",
+        "cel_ort_" + "Ab9_-" * 12 + "xyzw",
     ],
 )
 def test_status_refuses_a_status_link_holding_a_token_the_backend_hides(
     backend: Backend, run: Runner, value: str
 ) -> None:
     """The backend never shows a status link holding a token of GitHub, GitLab, Slack (an
-    app-level token too), AWS,
-    Google, npm, PyPI, Stripe, Atlassian, CircleCI or Buildkite by its documented prefix, also
-    after other text: an answer showing one is not the backend's."""
+    app-level token too), AWS, Google, npm, PyPI, Stripe, Atlassian, CircleCI, Buildkite or
+    Celesto (an API key or OAuth token) by its documented prefix, also after other text: an
+    answer showing one is not the backend's."""
     data = _two_status_rules(["0", "1"], ["0", "1"])
     for item in [data["checks"][0], *(entry["results"][0] for entry in data["required"])]:
         item["url"] = f"https://ci.example.com/download/{value}"
     assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
 
 
-@pytest.mark.parametrize("value", ["glossary-" + "x" * 20, "npm_install", "skeleton_live_x"])
+@pytest.mark.parametrize(
+    "value", ["glossary-" + "x" * 20, "npm_install", "skeleton_live_x", "cel_patch_" + "x" * 20]
+)
 def test_status_accepts_a_status_link_with_words_like_token_prefixes(
     backend: Backend, run: Runner, value: str
 ) -> None:
@@ -3940,3 +3945,50 @@ def test_status_shows_a_moved_pull_request_head_whatever_the_warnings_say(
         )
         ran = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
         assert _error(ran)["code"] == "cloud_invalid_response"
+
+
+@pytest.mark.parametrize("kind", ["check_runs", "statuses"])
+def test_status_refuses_a_pass_counting_more_checks_than_the_backend_reads(
+    backend: Backend, run: Runner, kind: str
+) -> None:
+    """The backend reads at most 1,000 check runs and 1,000 commit statuses for a commit; with
+    more its evidence is incomplete, never passed. A passed answer counting 1,001 is not its."""
+    rules = [_required(f"test-{n:03}", "passed", "success", n + 1) for n in range(100)]
+    data = _answer("passed", POST_MERGE, "All 100 required checks passed.", rules)
+    omitted = 1001 - data["counts"][kind]
+    data["checks_omitted"] = omitted
+    for key in (kind, "contexts", "failed"):
+        data["counts"][key] += omitted
+    assert data["counts"][kind] == 1001
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+    # 1,000 is as many as the backend reads.
+    data["checks_omitted"] -= 1
+    for key in (kind, "contexts", "failed"):
+        data["counts"][key] -= 1
+    assert _verdict(backend, run, data) == (0, "passed")
+
+
+@pytest.mark.parametrize("earlier", ["in_progress", "queued", "completed", None])
+def test_status_refuses_a_pass_on_a_rerun_whose_earlier_run_never_finished(
+    backend: Backend, run: Runner, earlier: str | None
+) -> None:
+    """GitHub reruns a workflow run only once it finished: a passing "lint" rerun whose earlier
+    run is still running, queued, or finished without a conclusion is not the backend's pass."""
+    rule = _required("lint", "passed", "success", 3, attempts=2, earlier=[earlier])
+    data = _answer("passed", POST_MERGE, "lint passed.", [rule])
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+    rule = _required("lint", "passed", "success", 3, attempts=2, earlier=["failure"])
+    assert _verdict(backend, run, _answer("passed", POST_MERGE, "lint passed.", [rule])) == (
+        0,
+        "passed",
+    )
+
+
+def test_status_refuses_a_pass_that_leaves_out_its_permission(
+    backend: Backend, run: Runner
+) -> None:
+    """A passed answer gives its permission as null: one without the field doesn't say that no
+    permission was missing."""
+    data = copy.deepcopy(PASSED)
+    del data["permission"]
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")

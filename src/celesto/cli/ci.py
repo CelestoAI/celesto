@@ -1044,7 +1044,9 @@ def _answers_request(
             or len({_required_key(entry) for entry in required}) != len(required)
             # Nothing the backend read was incomplete, and it needed no permission it lacks.
             or data.get("incomplete") != []
-            or data.get("permission") is not None
+            # Given, as null: an answer without it doesn't say no permission was missing.
+            or "permission" not in data
+            or data["permission"] is not None
             or not all(_required_passed(entry) for entry in required)
             or not _checks_agree(data, required)
         ):
@@ -1120,6 +1122,12 @@ _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 
 _OUTCOMES = ("passed", "failed", "pending", "unknown")
+# GitHub's states of a check run that hasn't finished (or finished without a conclusion): an
+# earlier result in one of them, or in none, never finished.
+_UNFINISHED = frozenset({"queued", "in_progress", "waiting", "requested", "pending", "completed"})
+# The backend reads at most this many check runs and commit statuses for a passed answer: more
+# leave its evidence incomplete.
+_MAX_READ = 1000
 # The backend lists at most this many checks, required ones first, and counts the rest left out.
 _MAX_LISTED_CHECKS = 100
 _RULESET_SOURCE = re.compile(r"ruleset ([1-9][0-9]{0,18})")
@@ -1165,6 +1173,7 @@ _SECRET_VALUE = re.compile(
     r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}"
     r"|gl(?:pat|oas|dt|rt|rtr|cbt|ptt|ft|imt|agent|soat|ffct|wt)-[\w-]{20,}"
     r"|xox[abeoprs]-[\w-]{10,}|xapp-[\w-]{10,}"
+    r"|cel_(?:pat|oat|ort)_[\w-]{20,}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
     r"|AIza[\w-]{35}"
     r"|npm_[A-Za-z0-9]{36}"
@@ -1262,6 +1271,8 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             return False
         numbers[key] = number
     if numbers["contexts"] != len(checks) + omitted or numbers["passed"] < 1:
+        return False
+    if numbers["check_runs"] > _MAX_READ or numbers["statuses"] > _MAX_READ:
         return False
     if sum(numbers[outcome] for outcome in _OUTCOMES) != numbers["contexts"]:
         return False
@@ -1763,8 +1774,13 @@ def _result_passed(result: Any) -> bool:
     if not isinstance(result, dict) or result.get("outcome") != "passed":
         return False
     if result.get("kind") == "check_run":
+        earlier = result.get("earlier")
         return (
-            result.get("status") == "completed" and result.get("conclusion") in _PASSING_CONCLUSIONS
+            result.get("status") == "completed"
+            and result.get("conclusion") in _PASSING_CONCLUSIONS
+            # Every earlier run finished: GitHub reruns a workflow run only once it finished.
+            and isinstance(earlier, list)
+            and all(isinstance(item, str) and item not in _UNFINISHED for item in earlier)
         )
     # A commit status has a state and no conclusion.
     return (

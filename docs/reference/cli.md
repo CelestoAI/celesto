@@ -234,10 +234,8 @@ reason:
   could report is `permission_denied` (it needs **Actions: read**) unless it
   failed; if they are unavailable or keep changing, it is `indeterminate`. A
   refused job list or job lookup leaves that run's checks `indeterminate`.
-- Each time Celesto reads a commit's checks it reads at most 20 of these job
-  lists and looks up at most 20 single jobs. It reads the checks a second time
-  when something changed meanwhile, so one answer makes at most 40 of each.
-  Checks those limits leave unconfirmed are `indeterminate`.
+- One answer reads at most 20 of these job lists and looks up at most 20
+  single jobs. Checks those limits leave unconfirmed are `indeterminate`.
 - While a workflow run is still running, a required check it hasn't reported is
   `pending`, and while it runs a rerun, its checks are `pending`. A `passed`
   answer while one still runs warns that a check it reports later can change
@@ -250,10 +248,13 @@ reason:
   every check run and commit status of that name to pass. When several results
   decide a check, each gets its own row, outcome and link.
 - Evidence Celesto can't read completely is `indeterminate`, never `passed`:
-  more rules, check runs or statuses than it reads, a list that kept changing
-  while Celesto read it, workflow runs, commit statuses or required checks
-  that changed while it read the checks, an entry without its name or ID, or a
-  ruleset that requires workflows. A failure in check runs or statuses Celesto couldn't
+  more rules, check runs or statuses than it reads, a list longer than one
+  page whose first two reads differ, workflow runs, commit statuses or
+  required checks that changed while it read the checks, an entry without its
+  name or ID, or a ruleset that requires workflows. Celesto reads each answer
+  once and never again, so while CI for the commit is changing (a rerun
+  starting, a status being posted) the answer is `indeterminate`: ask again
+  in a minute. A failure in check runs or statuses Celesto couldn't
   read completely is `indeterminate` too, since a result it didn't read may
   have replaced it.
 - `--pr NUMBER --target head|merged` resolves a pull request to its current head
@@ -345,7 +346,8 @@ reason:
   checks out, which it may do only after listing 100, and only after listing
   every check as required when a required check is among those left out.
   Its counts, in all and by outcome and kind, must match the checks it lists
-  (be no lower when it left some out), with at least one passing, a check run
+  (be no lower when it left some out, and count no more than the 1,000 check
+  runs and 1,000 commit statuses the backend reads), with at least one passing, a check run
   for each check left out that isn't a status (and no more statuses than
   checks left out), and room among them for the required checks not listed,
   all passing (each status given and not listed is one, even when several
@@ -356,7 +358,9 @@ reason:
   one, unless one of them is a matrix as above). It must
   name the branch whose rules it read, each check's
   rule source must be one of those rules, its `incomplete` list must be
-  empty, and its `permission` null. Its links
+  empty, and its `permission` given as null. Every earlier run of a required
+  check run must have finished (GitHub reruns a workflow run only once it
+  finished). Its links
   must be GitHub's pages for this repository and commit (a check run always
   has one), a status link must be https with a port of at most 65535, no
   query but a numeric `buildId`, and nothing in its path, also percent-decoded,
@@ -364,7 +368,7 @@ reason:
   as `token=`, a word naming one, split at marks and capitals, such as
   `access_token/`, `auth:bearer:` or `apiKey`, a value shaped like a JSON web
   token or a GitHub, GitLab, Slack (an app-level `xapp-` token too), AWS, Google, npm, PyPI, Stripe,
-  Atlassian, CircleCI or Buildkite token, a
+  Atlassian, CircleCI, Buildkite or Celesto (`cel_pat_`, `cel_oat_`, `cel_ort_`) token, a
   nested link's user info such as `//robot@` or `robot:hunter2@`, or a
   backslash), no `.` or `..` segment, which a browser resolves to another
   path, nor a link to an incoming webhook (Slack, GovSlack, Zapier,
