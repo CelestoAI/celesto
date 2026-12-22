@@ -18,6 +18,7 @@ import copy
 import io
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -2016,6 +2017,59 @@ def _contradicted(mode: str) -> dict[str, Any]:
     elif mode == "optional check's earlier result that isn't a word":
         docs = {**listed, "name": "docs", "required": False, "url": f"{CHECKS_URL}98"}
         data["checks"].append({**docs, "attempts": 2, "earlier": [{"conclusion": "failure"}]})
+    elif mode == "required result naming no app":
+        entry["app_id"] = None
+        result.update(app_id=None, app=None)
+        listed["app_id"] = None
+    elif mode == "listed required check naming no app":
+        entry["app_id"] = None
+        result["app_id"] = listed["app_id"] = None
+        listed["app"] = None
+    elif mode == "required result naming two apps":
+        result["app"] = "other-ci"
+    elif mode == "listed required check naming two apps":
+        listed["app"] = "other-ci"
+    elif mode == "same-name check run with another app's id and GitHub Actions' name":
+        # Not passing, and it may be GitHub Actions', the app the rule requires.
+        data["checks"].append(
+            {**listed, "app_id": 999, "required": False, "url": f"{CHECKS_URL}99"}
+            | {"outcome": "unknown", "conclusion": "failure"}
+        )
+    elif mode == "same-name check run with GitHub Actions' id and another app's name":
+        # The rule requires app 999; GitHub didn't give the id of the app this name is.
+        entry["app_id"] = result["app_id"] = listed["app_id"] = 999
+        result["app"] = listed["app"] = "other-ci"
+        data["checks"].append(
+            {**listed, "app_id": 15368, "required": False, "url": f"{CHECKS_URL}99"}
+            | {"outcome": "unknown", "conclusion": "failure"}
+        )
+    elif mode == "permission it lacks":
+        data["permission"] = {"needed": "checks:read", "reading": "check runs"}
+    elif mode in (
+        "status link with a credential word in its path",
+        "status link with credential words between colons",
+        "status link with a credential word in capitals",
+        "status link with a credential word in upper case",
+        "status link with an encoded credential word",
+    ):
+        entry["app_id"] = None
+        path = {
+            "status link with a credential word in its path": "access_token/bogus",
+            "status link with credential words between colons": "auth:bearer:bogus",
+            "status link with a credential word in capitals": "accessToken/bogus",
+            "status link with a credential word in upper case": "API_KEY/bogus",
+            "status link with an encoded credential word": "%2561pi_key/bogus",
+        }[mode]
+        for item in (result, listed):
+            item.update(as_status, url=f"https://ci.example.com/builds/1/{path}")
+    elif mode == "any-app rule without a run a pinned rule gives":
+        # "tests" from GitHub Actions is run 13; a rule for "tests" from any app must count it.
+        other = _required("tests", "passed", "success", 8, app_id=None)
+        other["results"][0].update(app_id=999, app="other-ci")
+        data["required"].append(other)
+        data["checks"].insert(2, _listed([other])[0])
+    elif mode == "result repeated":
+        entry["results"] *= 2
     elif mode == "same run's results disagree":
         twin = copy.deepcopy(entry)
         twin["app_id"] = None
@@ -2056,6 +2110,20 @@ def _contradicted(mode: str) -> dict[str, Any]:
         "earlier result that isn't a word",
         "optional check with fewer earlier results than attempts",
         "optional check's earlier result that isn't a word",
+        "required result naming no app",
+        "listed required check naming no app",
+        "required result naming two apps",
+        "listed required check naming two apps",
+        "same-name check run with another app's id and GitHub Actions' name",
+        "same-name check run with GitHub Actions' id and another app's name",
+        "permission it lacks",
+        "status link with a credential word in its path",
+        "status link with credential words between colons",
+        "status link with a credential word in capitals",
+        "status link with a credential word in upper case",
+        "status link with an encoded credential word",
+        "any-app rule without a run a pinned rule gives",
+        "result repeated",
     ],
 )
 def test_status_refuses_a_pass_whose_results_and_listed_checks_disagree(
@@ -2169,6 +2237,172 @@ def test_status_accepts_two_required_checks_that_share_one_status_left_out(
     assert (result.exit_code, _error(result)) == (1, INVALID_RESPONSE)
 
 
+def test_status_refuses_checks_left_out_without_a_run_each(backend: Backend, run: Runner) -> None:
+    """100 checks listed and two left out, with 102 check runs in all: a required check left out
+    that ran twice leaves no run for the other check left out."""
+    rules = [_required(f"test-{n:03}", "passed", "success", n + 1) for n in range(100)]
+    data = _answer("passed", POST_MERGE, "Passed.", rules)
+    data["required"].append(_required("test-100", "passed", "success", 102))
+    data["checks_omitted"] = 2
+    data["counts"].update(contexts=102, check_runs=102, passed=101, failed=1)
+    backend.serve(STATUS, data)
+    assert run("status", "--repo", "acme/api", "--sha", POST_MERGE).exit_code == 0
+    data["required"][-1] = _required(
+        "test-100", "passed", "success", 102, attempts=2, earlier=["failure"]
+    )
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+def _two_status_rules(*given: list[str]) -> dict[str, Any]:
+    """A passed answer whose rules "lint" and "Lint" count the statuses "lint" (link /0) and "Lint"
+    (link /1), each rule giving the statuses at the links named."""
+    status: dict[str, Any] = {
+        "kind": "status",
+        "app_id": None,
+        "app": None,
+        "status": "success",
+        "conclusion": None,
+        "outcome": "passed",
+        "attempts": 1,
+        "earlier": [],
+        "note": None,
+    }
+    rules = []
+    for name, links in zip(("lint", "Lint"), given, strict=True):
+        rule = {**_required(name, "passed", None, 0), "app_id": None}
+        rule["results"] = [{**status, "url": f"https://ci.example.com/{link}"} for link in links]
+        rules.append(rule)
+    data = _answer("passed", POST_MERGE, "Passed.", rules)
+    data["checks"] = [
+        {**_listed([rule])[0], "name": name, "url": f"https://ci.example.com/{n}"}
+        for n, (name, rule) in enumerate(zip(("lint", "Lint"), rules, strict=True))
+    ]
+    data["counts"] = _counts(data["checks"])
+    return data
+
+
+def test_status_refuses_rules_for_one_status_name_that_give_other_statuses(
+    backend: Backend, run: Runner
+) -> None:
+    """Status names ignore case: rules "lint" and "Lint" both count both statuses, every one listed
+    with that name."""
+    assert _verdict(backend, run, _two_status_rules(["0", "1"], ["0", "1"])) == (0, "passed")
+    for given in ((["0", "1"], ["1"]), (["0"], ["0"]), (["0", "1", "1"], ["0", "1", "1"])):
+        assert _verdict(backend, run, _two_status_rules(*given)) == (
+            1,
+            "cloud_invalid_response",
+        ), given
+
+
+def _statuses_left_out(lint: list[str], upper: list[str], listed: int = 0) -> dict[str, Any]:
+    """A passed answer listing 100 checks, all required statuses, and leaving out 3 (2 statuses and
+    a check run): rules "lint" and "LINT" give the statuses at the links named, and the first
+    `listed` of the statuses "lint" and "Lint" at link "a" are listed first."""
+    status = {**_listed([_required("x", "passed", None, 0)])[0], "kind": "status"}
+    status.update(app_id=None, app=None, status="success", conclusion=None)
+    builds = []
+    for n in range(100 - listed):
+        rule = {**_required(f"build-{n:02}", "passed", None, 0), "app_id": None}
+        rule["results"] = [{**status, "url": f"https://ci.example.com/build/{n}"}]
+        builds.append(rule)
+    rules = [*builds]
+    for name, links in (("lint", lint), ("LINT", upper)):
+        rule = {**_required(name, "passed", None, 0), "app_id": None}
+        rule["results"] = [{**status, "url": f"https://ci.example.com/{link}"} for link in links]
+        rules.append(rule)
+    data = _answer("passed", POST_MERGE, "Passed.", rules)
+    shown = [
+        {**status, "name": name, "url": "https://ci.example.com/a"} for name in ("lint", "Lint")
+    ]
+    shown = shown[:listed]
+    data["checks"] = [{**check, "required": True} for check in [*shown, *_listed(builds)]]
+    data["checks_omitted"] = 3
+    data["counts"] = counts = _counts(data["checks"])
+    counts.update(contexts=103, statuses=counts["statuses"] + 2, check_runs=1)
+    counts["passed"] += 3
+    return data
+
+
+def test_status_refuses_rules_for_one_status_name_disagreeing_about_statuses_left_out(
+    backend: Backend, run: Runner
+) -> None:
+    """Statuses "lint" and "Lint" are left out of the 100 checks listed: rules "lint" and "LINT"
+    both count both, so they give the same statuses."""
+    assert _verdict(backend, run, _statuses_left_out(["a", "b"], ["a", "b"])) == (0, "passed")
+    assert _verdict(backend, run, _statuses_left_out(["a", "b"], ["b"])) == (
+        1,
+        "cloud_invalid_response",
+    )
+
+
+def test_status_refuses_a_rule_giving_fewer_of_the_statuses_listed_with_its_name(
+    backend: Backend, run: Runner
+) -> None:
+    """Two statuses named "lint" in different case, with one link, are listed: a rule for "lint"
+    gives both, even when other checks were left out."""
+    assert _verdict(backend, run, _statuses_left_out(["a", "a"], ["a", "a"], listed=2)) == (
+        0,
+        "passed",
+    )
+    assert _verdict(backend, run, _statuses_left_out(["a"], ["a"], listed=2)) == (
+        1,
+        "cloud_invalid_response",
+    )
+
+
+def test_status_accepts_a_pinned_check_beside_a_passing_status_of_its_name(
+    backend: Backend, run: Runner
+) -> None:
+    """A rule requiring "tests" from GitHub Actions never counts a commit status: one named "tests"
+    that passed is listed, not required, and the pass stands."""
+    data = copy.deepcopy(PASSED)
+    status = {**data["checks"][0], "kind": "status", "app_id": None, "app": None}
+    status.update(status="success", conclusion=None, required=False, attempts=1, earlier=[])
+    data["checks"].append({**status, "url": "https://ci.example.com/tests"})
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data) == (0, "passed")
+
+
+def test_status_accepts_a_check_run_naming_two_apps_the_pinned_app_cant_be(
+    backend: Backend, run: Runner
+) -> None:
+    """A rule requires "tests" from app 999. A failed "tests" naming app 777's id and GitHub
+    Actions' name is either of those two apps, so it can't be 999's and doesn't block the pass."""
+    data = copy.deepcopy(PASSED)
+    entry, listed = data["required"][0], data["checks"][0]
+    entry["app_id"] = entry["results"][0]["app_id"] = listed["app_id"] = 999
+    entry["results"][0]["app"] = listed["app"] = "other-ci"
+    stray = {**listed, "app_id": 777, "app": "github-actions", "required": False}
+    data["checks"].append(
+        stray | {"url": f"{CHECKS_URL}99", "outcome": "unknown", "conclusion": "failure"}
+    )
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data) == (0, "passed")
+
+
+def test_status_accepts_status_links_whose_words_only_contain_credential_words(
+    backend: Backend, run: Runner
+) -> None:
+    """Only a whole word of the path names a credential: "passport", "keycloak" and "monkey" don't,
+    so their links are shown and the pass stands."""
+    data = copy.deepcopy(PASSED)
+    entry, listed = data["required"][0], data["checks"][0]
+    entry["app_id"] = None
+    for item in (entry["results"][0], listed):
+        item.update(
+            kind="status",
+            status="success",
+            conclusion=None,
+            app=None,
+            app_id=None,
+            attempts=1,
+            earlier=[],
+            url="https://ci.example.com/passport/keycloak/monkey/BuildPage/1",
+        )
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data) == (0, "passed")
+
+
 def _two_results() -> dict[str, Any]:
     """A passed answer whose one required check, "lint", passed in workflow runs 10 and 13."""
     first = _required("lint", "passed", "success", 10)
@@ -2280,6 +2514,91 @@ def test_status_accepts_a_pull_request_base_branch_of_non_breaking_spaces(
     assert (refused.exit_code, _error(refused)) == (1, INVALID_RESPONSE)
 
 
+@pytest.mark.parametrize("branch", ["\u00a0", "a\x85b", "it's", "it's\x85"])
+def test_status_retry_command_asks_for_exactly_the_pull_request_base_branch(
+    backend: Backend, run: Runner, branch: str
+) -> None:
+    """Git allows a base branch of non-breaking spaces or with a C1 control character: the command
+    to ask again names exactly that branch. JSON gives it as it is; a terminal never gets the
+    control character, so the command writes it in bash and zsh ANSI-C quoting."""
+    data = _asked(_answer("pending", POST_MERGE, "Pending.", []), 42, "head")
+    data.update(
+        source="pull_request_head",
+        pull_request={
+            "number": 42,
+            "target": "head",
+            "state": "open",
+            "head_sha": POST_MERGE,
+            "merge_commit_sha": None,
+            "base_branch": branch,
+            "url": "https://github.com/acme/api/pull/42",
+        },
+    )
+    data["rules"].update(branch=branch, branch_source="pull_request_base")
+    backend.serve(STATUS, data)
+    args = ["status", "--repo", "acme/api", "--pr", "42", "--target", "head"]
+    recovery = _error(run(*args, "--json"))["recovery"]
+    command = recovery.removeprefix("Run '").removesuffix("' again when the checks finish.")
+    assert shlex.split(command)[-2:] == ["--branch", branch]
+    backend.serve(STATUS, _asked({**data, "pull_request": None}, sha=POST_MERGE, branch=branch))
+    assert run(*shlex.split(command)[2:], "--json").exit_code == 1
+    assert backend.requests[-1]["query"] == {
+        "repository": "acme/api",
+        "sha": POST_MERGE,
+        "branch": branch,
+    }
+    backend.serve(STATUS, data)
+    text = run(*args).output.splitlines()[-1]
+    quoted = {"a\x85b": "$'a\\xc2\\x85b'", "it's\x85": "$'it\\'s\\xc2\\x85'"}
+    if branch in quoted:
+        assert text == (
+            f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE} --branch {quoted[branch]}' "
+            "again when the checks finish."
+        )
+    else:
+        assert text == recovery
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [" ", "release v2", "a..b", "-x", "x.lock", "x/.y", "@", "x/", "x.", "a~b", "a\\b", "é" * 128],
+)
+def test_status_refuses_a_branch_git_refuses_before_asking(
+    backend: Backend, capsys: pytest.CaptureFixture[str], branch: str
+) -> None:
+    """The backend accepts only a branch name Git accepts, of at most 255 bytes: so does --branch,
+    and so the command to ask again never names a branch the CLI would refuse."""
+    capsys.readouterr()
+    args = ["ci", "status", "--repo", "acme/api", "--sha", POST_MERGE, "--branch", branch]
+    assert main([*args, "--json"]) == 2
+    assert (
+        "--branch needs a branch name Git accepts"
+        in json.loads(capsys.readouterr().out)["error"]["message"]
+    )
+    assert backend.requests == []
+
+
+def test_status_gives_the_exact_command_to_retry_when_celesto_cant_be_reached(
+    backend: Backend,
+    run: Runner,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def unreachable(_transport: Any, request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", unreachable)
+    args = ["status", "--repo", "acme/api", "--sha", POST_MERGE, "--branch", "release/v1"]
+    message = (
+        "Could not reach Celesto (ReadTimeout). Check your connection, then run "
+        f"'celesto ci status --repo acme/api --sha {POST_MERGE} --branch release/v1' again."
+    )
+    assert _error(run(*args, "--json")) == {"code": "cloud_transport_error", "message": message}
+    capsys.readouterr()
+    assert main(["ci", *args]) == 1
+    assert message in " ".join(capsys.readouterr().err.replace("│", " ").split())
+
+
 def test_status_gives_the_exact_command_to_retry_when_github_is_unavailable(
     backend: Backend, run: Runner
 ) -> None:
@@ -2352,21 +2671,25 @@ def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run
         _asked(
             {
                 **pending,
-                "rules": {**pending["rules"], "branch": "release v2", "branch_source": "requested"},
+                "rules": {
+                    **pending["rules"],
+                    "branch": "release(v2)",
+                    "branch_source": "requested",
+                },
             },
             sha=PRE_MERGE,
-            branch="release v2",
+            branch="release(v2)",
         ),
     )
-    args = ["--sha", PRE_MERGE, "--branch", "release v2", "--json"]
+    args = ["--sha", PRE_MERGE, "--branch", "release(v2)", "--json"]
     by_sha = json.loads(run("status", "--repo", "acme/api", *args).output)
     assert by_sha["error"]["recovery"] == (
-        f"Run 'celesto ci status --repo acme/api --sha {PRE_MERGE} --branch 'release v2'' "
+        f"Run 'celesto ci status --repo acme/api --sha {PRE_MERGE} --branch 'release(v2)'' "
         "again when the checks finish."
     )
-    assert backend.requests[-1]["query"]["branch"] == "release v2"
+    assert backend.requests[-1]["query"]["branch"] == "release(v2)"
     # Text output gives the same command.
-    text = run("status", "--repo", "acme/api", "--sha", PRE_MERGE, "--branch", "release v2")
+    text = run("status", "--repo", "acme/api", "--sha", PRE_MERGE, "--branch", "release(v2)")
     assert (text.exit_code, text.output.splitlines()[-1]) == (1, by_sha["error"]["recovery"])
 
 
@@ -2600,6 +2923,18 @@ def test_status_resolves_a_pull_request_only_to_the_named_target(
             "Celesto keeps half of this hour's GitHub requests for Celesto CI for your CI runners, "
             "and too few others remain to answer. "
             f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE}' again in 900 seconds.",
+        ),
+        (
+            503,
+            {
+                "error_code": "github_requests_uncounted",
+                "message": "server text",
+                "retry_after": 60,
+            },
+            "github_requests_uncounted",
+            "Celesto couldn't count its GitHub requests just now, so it stopped before using "
+            "requests kept for your CI runners. "
+            f"Run 'celesto ci status --repo acme/api --sha {POST_MERGE}' again in 60 seconds.",
         ),
         (
             504,

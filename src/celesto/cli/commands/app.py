@@ -543,14 +543,17 @@ def _check_sha(_ctx: click.Context, param: click.Parameter, value: str | None) -
 
 
 def _check_branch(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
-    if value is not None and not value.strip():
+    """Exactly the branch names the backend accepts: ones Git accepts, at most 255 bytes."""
+    from celesto.cli import ci as handlers
+
+    if value is not None and not handlers._valid_branch(value):
         raise click.BadParameter(
-            "--branch needs a branch name, for example main. "
-            "Leave it out to use the default rules.",
+            "--branch needs a branch name Git accepts, at most 255 bytes, for example main or "
+            "release/v2. Run 'git branch --all' to see your branches, or leave --branch out to "
+            "use the default rules.",
             param=param,
         )
-    checked: str | None = _at_most(255)(ctx, param, value)
-    return checked
+    return value
 
 
 @ci.command("status")

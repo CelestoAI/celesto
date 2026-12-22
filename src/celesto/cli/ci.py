@@ -80,6 +80,7 @@ class _Connection:
         subject: str = "CI jobs",
         wait: float | None = None,
         timed_out: CIError | None = None,
+        retry: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """GET one CI route.
@@ -91,7 +92,8 @@ class _Connection:
         ``None`` for any detail, to the error to report; ``subject`` names what
         a refused API key can't read. ``wait`` is how many seconds the server
         may stay silent once connected, instead of the client's limit;
-        ``timed_out`` is the error to report then.
+        ``timed_out`` is the error to report then. ``retry`` is the command
+        that asks again, given when Celesto can't be reached.
         """
         if job_id is not None:
             kwargs["job_id"] = job_id
@@ -107,6 +109,12 @@ class _Connection:
         except httpx.TransportError as exc:
             if timed_out is not None and isinstance(exc, httpx.ReadTimeout):
                 raise timed_out from None
+            if retry is not None:
+                raise CIError(
+                    "cloud_transport_error",
+                    f"Could not reach Celesto ({type(exc).__name__}). "
+                    f"Check your connection, then run '{retry}' again.",
+                ) from None
             raise CIError(
                 "cloud_transport_error",
                 f"Could not reach Celesto ({type(exc).__name__}). Check your connection and retry.",
@@ -881,12 +889,52 @@ def _plain(value: Any) -> str:
     return str(value if value is not None else "").translate(_CONTROL)
 
 
+# What Git refuses in a branch name (`git check-ref-format --branch`), as the backend checks it.
+_BRANCH_FORBIDDEN = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|//|@\{")
+
+
+def _valid_branch(name: str) -> bool:
+    """A branch name the backend accepts: one Git accepts, at most 255 bytes of UTF-8."""
+    try:
+        size = len(name.encode())
+    except UnicodeEncodeError:
+        return False
+    if not 0 < size <= 255 or name == "@" or _BRANCH_FORBIDDEN.search(name):
+        return False
+    if name.startswith(("-", "/")) or name.endswith(("/", ".")):
+        return False
+    return not any(part.startswith(".") or part.endswith(".lock") for part in name.split("/"))
+
+
+def _quote_branch(branch: str, terminal: bool) -> str:
+    """A branch for a shell command that asks for exactly it.
+
+    JSON output quotes it as it is. A terminal never gets a control character
+    (Git allows C1 ones, such as U+0085), so a branch with one is written in
+    bash and zsh ANSI-C quoting, each such character as its UTF-8 bytes
+    (`$'a\\xc2\\x85b'`).
+    """
+    if not terminal or not any(ord(char) in _CONTROL for char in branch):
+        return shlex.quote(branch)
+    escaped = "".join(
+        "".join(f"\\x{byte:02x}" for byte in char.encode())
+        if ord(char) in _CONTROL
+        else "\\" + char
+        if char in "\\'"
+        else char
+        for char in branch
+    )
+    return f"$'{escaped}'"
+
+
 def _status_command(
     repository: str,
     sha: str | None,
     pull_request: int | None,
     target: str | None,
     branch: str | None = None,
+    *,
+    terminal: bool = True,
 ) -> str:
     parts = ["celesto", "ci", "status", "--repo", shlex.quote(repository)]
     if sha:
@@ -894,11 +942,13 @@ def _status_command(
     else:
         parts += ["--pr", str(pull_request), "--target", str(target)]
     if branch:
-        parts += ["--branch", shlex.quote(_plain(branch))]
+        parts += ["--branch", _quote_branch(branch, terminal)]
     return " ".join(parts)
 
 
-def _retry_command(repository: str, data: dict[str, Any], requested: dict[str, Any]) -> str:
+def _retry_command(
+    repository: str, data: dict[str, Any], requested: dict[str, Any], *, terminal: bool = True
+) -> str:
     """The command that asks again about the same commit under the same rules."""
     resolved = data.get("sha")
     rules: dict[str, Any] = data["rules"] if isinstance(data.get("rules"), dict) else {}
@@ -908,9 +958,14 @@ def _retry_command(repository: str, data: dict[str, Any], requested: dict[str, A
         # without it, a moved default branch or pull request base would change the rules.
         branch = rules["branch"]
     if isinstance(resolved, str) and _FULL_SHA.fullmatch(resolved):
-        return _status_command(repository, resolved, None, None, branch)
+        return _status_command(repository, resolved, None, None, branch, terminal=terminal)
     return _status_command(
-        repository, requested["sha"], requested["pull_request"], requested["target"], branch
+        repository,
+        requested["sha"],
+        requested["pull_request"],
+        requested["target"],
+        branch,
+        terminal=terminal,
     )
 
 
@@ -960,8 +1015,9 @@ def _answers_request(
             or rules.get("branch_source") != branch_source
             or not isinstance(required, list)
             or not required
-            # Nothing the backend read was incomplete.
+            # Nothing the backend read was incomplete, and it needed no permission it lacks.
             or data.get("incomplete") != []
+            or data.get("permission") is not None
             or not all(_required_passed(entry) for entry in required)
             or not _checks_agree(data, required)
         ):
@@ -1042,6 +1098,19 @@ _SECRET_PARAMETER = re.compile(
 _SECRET_VALUE = re.compile(r"eyJ[\w-]*\.[\w-]+\.|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}")
 _NESTED_USER = re.compile(r"//[^/?#]*@")
 _PARAMETER_NAME = re.compile(r"[?&#;/]([^?&#;/=]*)=")
+# A word of a status link's path, split at marks and capitals ("access_token", "auth:bearer:",
+# "accessToken"): one naming a credential hides the link.
+_PATH_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
+_SECRET_WORDS = frozenset(
+    {
+        *("token", "tokens", "secret", "secrets", "pass", "passwd", "password", "passwords"),
+        *("passphrase", "pwd", "key", "keys", "apikey", "sig", "signature", "auth"),
+        *("authorization", "credential", "credentials", "session", "sessionid", "jwt"),
+        *("bearer", "hmac", "otp", "ticket", "saml", "assertion", "nonce", "cookie", "private"),
+    }
+)
+# GitHub Actions, by the id and the name GitHub gives its app.
+_ACTIONS_APP_ID, _ACTIONS_APP = 15368, "github-actions"
 
 
 def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
@@ -1086,8 +1155,10 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
         counted = any(_counts_for(entry, check) for entry in required)
         if check["required"] != counted or (counted and not _result_passed(check)):
             return False
+        if counted and check["kind"] == "check_run" and not _one_app(check):
+            return False
         # One no rule counts but that may be a pinned check's app's (a commit status, or a check
-        # run that names no app, with its name) passed too: otherwise it can't be ruled out.
+        # run that names no app or two, with its name) passed too: otherwise it can't be ruled out.
         if any(_maybe_from(entry, check) for entry in required) and not _result_passed(check):
             return False
         tally[check["outcome"]] += 1
@@ -1125,13 +1196,16 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
         return False
     if runs > left_runs or statuses > left_statuses:
         return False
-    # The check runs left out hold the required check runs not listed.
+    # The check runs left out hold the required check runs not listed, with a run for each other
+    # check left out that isn't a status.
     if contexts - statuses > omitted - left_statuses:
+        return False
+    if runs + (omitted - left_statuses) - (contexts - statuses) > left_runs:
         return False
     # A status left out is one check left out; any other check left out ran at least once.
     if left_statuses > omitted or (left_runs and left_statuses == omitted):
         return False
-    return _sources_agree(data, required)
+    return _rules_agree(checks, required, omitted) and _sources_agree(data, required)
 
 
 def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, int] | None:
@@ -1239,6 +1313,55 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
     return left_runs + len(left_statuses), left_attempts, len(left_statuses)
 
 
+def _rules_agree(checks: list[Any], required: list[Any], omitted: int) -> bool:
+    """Each required check gives exactly the results it counts of all the answer shows.
+
+    Every check run with its name (and app, when it names one) by run id, once each, wherever the
+    answer shows it: another required check's results or the checks listed. A required check that
+    names no app gives the same commit statuses as any other of its name ignoring case, and every
+    status listed with that name: exactly those, as often, when no check was left out. Read after
+    `_results_listed`, so each run belongs to one check.
+    """
+    runs: dict[Any, tuple[str, Any]] = {
+        _run_id(check["url"]): (check["name"], check["app_id"])
+        for check in checks
+        if check["kind"] == "check_run"
+    }
+    for entry in required:
+        for result in entry["results"]:
+            if result.get("kind") == "check_run":
+                runs[_run_id(result.get("url"))] = (entry["name"], result.get("app_id"))
+    listed: dict[str, Counter[tuple[Any, Any]]] = {}
+    for check in checks:
+        if check["kind"] == "status":
+            found = listed.setdefault(check["name"].lower(), Counter())
+            found[(check.get("url"), check.get("status"))] += 1
+    given: dict[str, Counter[tuple[Any, Any]]] = {}
+    for entry in required:
+        name, app_id, results = entry["name"], entry["app_id"], entry["results"]
+        ids = [_run_id(result.get("url")) for result in results if result.get("kind") != "status"]
+        counted = {
+            run_id
+            for run_id, (other, app) in runs.items()
+            if other == name and (app_id is None or app == app_id)
+        }
+        if len(ids) != len(set(ids)) or set(ids) != counted:
+            return False
+        if app_id is not None:
+            continue
+        statuses = Counter(
+            (result.get("url"), result.get("status"))
+            for result in results
+            if result.get("kind") == "status"
+        )
+        shown = listed.get(name.lower(), Counter())
+        if given.setdefault(name.lower(), statuses) != statuses:
+            return False
+        if (shown - statuses) if omitted else (shown != statuses):
+            return False
+    return True
+
+
 def _ended_list(earlier: Any) -> bool:
     """Earlier results as the backend lists them: each a word or null."""
     return isinstance(earlier, list) and all(
@@ -1266,13 +1389,39 @@ def _app_id_ok(app_id: Any) -> bool:
 
 def _maybe_from(entry: dict[str, Any], check: dict[str, Any]) -> bool:
     """Whether a check a rule pinned to one app doesn't count may still be that app's: GitHub
-    doesn't say which app posted a commit status, and this check run names no app."""
-    name, shown = entry.get("name"), check.get("name")
-    if entry.get("app_id") is None or not isinstance(name, str) or not isinstance(shown, str):
+    doesn't say which app posted a commit status, and this check run names no app id, or two apps
+    (GitHub Actions' id with another app's name, which may be any app's; or another app's id with
+    GitHub Actions' name)."""
+    name, shown, app_id = entry.get("name"), check.get("name"), entry.get("app_id")
+    if app_id is None or not isinstance(name, str) or not isinstance(shown, str):
         return False
     if check.get("kind") == "status":
         return shown.lower() == name.lower()
-    return check.get("app_id") is None and shown == name
+    if shown != name:
+        return False
+    return check.get("app_id") is None or (
+        _two_apps(check) and _ACTIONS_APP_ID in (check.get("app_id"), app_id)
+    )
+
+
+def _two_apps(item: dict[str, Any]) -> bool:
+    """A check run GitHub gave GitHub Actions' app id with another app's name, or the reverse."""
+    app_id, app = item.get("app_id"), item.get("app")
+    return (
+        type(app_id) is int
+        and isinstance(app, str)
+        and ((app_id == _ACTIONS_APP_ID) != (app == _ACTIONS_APP))
+    )
+
+
+def _one_app(item: dict[str, Any]) -> bool:
+    """A check run naming the app that reported it, by its id or name, and not two apps."""
+    app_id, app = item.get("app_id"), item.get("app")
+    return (
+        (app_id is not None or app is not None)
+        and (app is None or isinstance(app, str))
+        and not _two_apps(item)
+    )
 
 
 def _sources_agree(data: dict[str, Any], required: list[Any]) -> bool:
@@ -1348,7 +1497,8 @@ def _links_agree(data: dict[str, Any], repository: str) -> bool:
 def _status_link(url: Any) -> bool:
     """A commit status's link as the backend shows it, or none: https without user info, a port
     GitHub links can have, a query of only a numeric `buildId`, no fragment, and nothing in its path
-    that may carry a credential."""
+    that may carry a credential (a secret-looking parameter name or word, a token-shaped value, or a
+    nested link's user info)."""
     if url is None:
         return True
     if not isinstance(url, str) or len(url) > 2048:
@@ -1363,6 +1513,7 @@ def _status_link(url: Any) -> bool:
             or any(_SECRET_PARAMETER.search(name) for name in _PARAMETER_NAME.findall(text))
             or _SECRET_VALUE.search(text)
             or _NESTED_USER.search(text)
+            or any(word.lower() in _SECRET_WORDS for word in _PATH_WORD.findall(text))
         ):
             return False
         decoded = unquote(text)
@@ -1420,6 +1571,8 @@ def _required_passed(entry: Any) -> bool:
         return False
     if not isinstance(results, list) or not results or not all(map(_result_passed, results)):
         return False
+    if not all(_one_app(result) for result in results if result.get("kind") == "check_run"):
+        return False
     return app_id is None or all(
         result.get("kind") == "check_run" and _same(result.get("app_id"), app_id)
         for result in results
@@ -1449,8 +1602,15 @@ def _status_errors(
     pull_request: int | None,
     target: str | None,
     branch: str | None,
+    *,
+    terminal: bool = True,
 ) -> Callable[[int, bytes], CIError | None]:
     """The commit-status route's own error codes, each with this CLI's recovery."""
+
+    def command(
+        repository: str, sha: str | None, pull_request: int | None, target: str | None
+    ) -> str:
+        return _status_command(repository, sha, pull_request, target, branch, terminal=terminal)
 
     def interpret(status_code: int, content: bytes) -> CIError | None:
         try:
@@ -1468,8 +1628,8 @@ def _status_errors(
         if status_code == 404 and code == "repository_renamed":
             renamed = detail.get("repository") if isinstance(detail, dict) else None
             if isinstance(renamed, str) and _REPOSITORY.fullmatch(renamed):
-                command = _status_command(renamed, sha, pull_request, target, branch)
-                return CIError(code, f"{repository} is now {renamed} on GitHub. Run '{command}'.")
+                again = command(renamed, sha, pull_request, target)
+                return CIError(code, f"{repository} is now {renamed} on GitHub. Run '{again}'.")
             return CIError(
                 code,
                 f"{repository} has a new name on GitHub. "
@@ -1480,7 +1640,7 @@ def _status_errors(
                 code,
                 f"The commit pull request #{pull_request} resolves to was not found in "
                 f"{repository} on GitHub. Give the exact commit with "
-                f"'{_status_command(repository, '<sha>', None, None, branch)}'.",
+                f"'{command(repository, '<sha>', None, None)}'.",
             )
         if status_code == 404 and code == "commit_not_found":
             return CIError(
@@ -1495,29 +1655,34 @@ def _status_errors(
                 code,
                 f"Pull request #{pull_request} in {repository} is not merged, "
                 "so it has no merge commit. "
-                f"Run '{_status_command(repository, None, pull_request, 'head', branch)}' "
+                f"Run '{command(repository, None, pull_request, 'head')}' "
                 "for its head commit.",
             )
-        again = _status_command(repository, sha, pull_request, target, branch)
+        again = command(repository, sha, pull_request, target)
         if status_code == 429 and code == "rate_limited":
             return CIError(
                 code,
                 "Too many CI status checks for your organization in the last minute. "
                 f"In a minute, run '{again}' again.",
             )
-        if status_code == 503 and code in {"github_rate_limited", "github_quota_reserved"}:
+        if status_code == 503 and code in {
+            "github_rate_limited",
+            "github_quota_reserved",
+            "github_requests_uncounted",
+        }:
             wait = detail.get("retry_after") if isinstance(detail, dict) else None
             when = (
                 f"in {wait} seconds"
                 if type(wait) is int and 0 < wait <= 86400
                 else "in a few minutes"
             )
-            why = (
-                "GitHub's rate limit for Celesto CI is used up."
-                if code == "github_rate_limited"
-                else "Celesto keeps half of this hour's GitHub requests for Celesto CI for your "
-                "CI runners, and too few others remain to answer."
-            )
+            why = {
+                "github_rate_limited": "GitHub's rate limit for Celesto CI is used up.",
+                "github_quota_reserved": "Celesto keeps half of this hour's GitHub requests for "
+                "Celesto CI for your CI runners, and too few others remain to answer.",
+                "github_requests_uncounted": "Celesto couldn't count its GitHub requests just "
+                "now, so it stopped before using requests kept for your CI runners.",
+            }[code]
             return CIError(code, f"{why} Run '{again}' again {when}.")
         if status_code == 502 and detail == GITHUB_UNAVAILABLE:
             return CIError(
@@ -1596,13 +1761,17 @@ def _status(
     )
     from _celesto_cloud_api.types import UNSET
 
+    terminal = not json_output
     code, data = _run(
         command,
         json_output,
         lambda connection: connection.get(
             endpoint,
-            interpret=_status_errors(repository, sha, pull_request, target, branch),
+            interpret=_status_errors(
+                repository, sha, pull_request, target, branch, terminal=terminal
+            ),
             subject="CI status",
+            retry=_status_command(repository, sha, pull_request, target, branch, terminal=terminal),
             repository=repository,
             sha=sha or UNSET,
             pull_request=pull_request if pull_request is not None else UNSET,
@@ -1630,17 +1799,17 @@ def _status(
     if verdict == "permission_denied" and permission.get("needed") == "pull_requests:read":
         # Without Pull requests: read, the pull request can't be resolved; the commit can.
         recovery = (
-            f"Run '{_status_command(repository, '<sha>', None, None, branch)}' "
+            f"Run '{_status_command(repository, '<sha>', None, None, branch, terminal=terminal)}' "
             "with the full SHA of the commit to check."
         )
     requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
     if verdict == "pending":
-        recovery = (
-            f"Run '{_retry_command(repository, data, requested)}' again when the checks finish."
-        )
+        again = _retry_command(repository, data, requested, terminal=terminal)
+        recovery = f"Run '{again}' again when the checks finish."
     if verdict == "indeterminate":
         # The summary says what is missing; GitHub may list it in a minute.
-        recovery = f"Run '{_retry_command(repository, data, requested)}' again in a minute."
+        again = _retry_command(repository, data, requested, terminal=terminal)
+        recovery = f"Run '{again}' again in a minute."
     if json_output:
         error = None
         if not passed:

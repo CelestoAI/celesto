@@ -205,6 +205,9 @@ reason:
   so the answer is always about one fixed commit.
 - `--branch` picks whose required checks apply. With `--sha` it defaults to the
   repository's default branch; with `--pr`, to the pull request's base branch.
+  It takes the branch names the backend takes: ones Git accepts
+  (`git check-ref-format --branch`), at most 255 bytes. Others are usage
+  errors that make no request.
 - A GitHub Actions check counts as GitHub counts it for a required check: only
   from the latest workflow run of its workflow, and only when that run was
   triggered by `push`, `pull_request`, `pull_request_review`,
@@ -261,6 +264,11 @@ reason:
   non-passing
   answer also sets `error.code` to `ci_<verdict>`; `pending` and
   `indeterminate` add the command to ask again about the same commit and rules.
+- A command to run again names exactly the branch asked about. JSON quotes it
+  as it is. Git allows control characters such as U+0085 in a branch name, and
+  a terminal never gets one: the printed command writes such a branch in bash
+  and zsh ANSI-C quoting, each control character as its UTF-8 bytes
+  (`--branch $'a\xc2\x85b'`).
 - A non-passing answer exits 1 even when the reader closes early
   (`celesto ci status ... | head -1`).
 - If GitHub takes more than 20 seconds to answer, the command fails with
@@ -271,16 +279,29 @@ reason:
   half of this hour's GitHub requests for Celesto CI for your CI runners,
   which use the same limit, counts every request any answer sends (and ones
   still on their way to GitHub), and stops reading before it would spend one
-  of them.
+  of them. So does `github_requests_uncounted`: Celesto couldn't count its
+  GitHub requests just then, so it stopped before using requests kept for
+  your CI runners. If Celesto can't be reached (`cloud_transport_error`), the
+  command prints the same command to run once your connection works.
 - The CLI accepts `passed` only when every required check is named and its
   results show it passed: a finished check run that ended success, neutral or
   skipped, or a commit status in state success (for a check required from one
   app, only check runs whose `app_id` is that app's; each required check must
   give its `app_id`, null for any app; a commit status has no conclusion).
-  The answer must mark required exactly the checks a required check counts
-  (same name, and the rule's app when it names one), list them first, and
-  each must have passed by its own status and conclusion; a status or a check
-  run without an app id carrying a pinned check's name must pass too. Each
+  Each required check run must name its app, by id or name, and not two apps
+  (GitHub Actions' id 15368 with another app's name, or another id with the
+  name `github-actions`). The answer must mark required exactly the checks a
+  required check counts (same name, and the rule's app when it names one),
+  list them first, and each must have passed by its own status and
+  conclusion; a status, a check run without an app id, or a check run naming
+  two apps that may be the pinned app (its id, or GitHub Actions on either
+  side) carrying a pinned check's name must pass too. Each required check
+  gives exactly the results it counts of all the answer shows, once each:
+  every check run of its name (from its app, when it names one) that any
+  required check or listed check shows, and, for a rule for any app, the same
+  commit statuses as any other rule of its name ignoring case, including
+  every status listed with that name (exactly those when none were left
+  out). Each
   check marked required must be one the required checks' results came from:
   a check run's link, status and conclusion are its newest result's (the
   highest run ID), it ran at least as often as they say, and exactly as often
@@ -298,15 +319,18 @@ reason:
   for each check left out that isn't a status (and no more statuses than
   checks left out), and room among them for the required checks not listed,
   all passing, with the required check runs not listed among those left out
-  that aren't statuses. It must name the branch whose rules it read (a name
+  that aren't statuses, and enough check runs left out for every attempt of
+  those and one for each other check left out that isn't a status. It must name the branch whose rules it read (a name
   that isn't empty or only ASCII spaces, tabs or line breaks), each check's
-  rule source must be one of those rules, and its `incomplete` list must be
-  empty. Its links
+  rule source must be one of those rules, its `incomplete` list must be
+  empty, and its `permission` null. Its links
   must be GitHub's pages for this repository and commit (a check run always
   has one), a status link must be https with a port of at most 65535, no
   query but a numeric `buildId`, and nothing in its path, also percent-decoded,
   that the backend would hide as a possible credential (a parameter name such
-  as `token=`, a token-shaped value, or a nested link's user info), a `--sha`
+  as `token=`, a word naming one, split at marks and capitals, such as
+  `access_token/`, `auth:bearer:` or `apiKey`, a token-shaped value, or a
+  nested link's user info), a `--sha`
   answer must name no pull request, and all its text
   must be Unicode. Any other answer, or one nested too deep to read, is
   `cloud_invalid_response`.

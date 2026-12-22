@@ -240,7 +240,8 @@ memory, sticky disks, cross-job log search.
   - 502, `github_unavailable`: "GitHub is unavailable right now. Retry in a
     minute."
   - transport failure, `cloud_transport_error`: "Could not reach Celesto
-    (<error type>). Check your connection and retry."
+    (<error type>). Check your connection and retry." For `ci status`: "...
+    Check your connection, then run '<the same command>' again."
   - unreadable body, `cloud_invalid_response`: "Celesto returned an invalid
     response. Retry, or run 'celesto update' if it keeps happening."
   - any other status, `http_<status>`: "Celesto CI returned HTTP <status>.
@@ -395,10 +396,19 @@ memory, sticky disks, cross-job log search.
   check runs naming that app's id for a check required from one app), and
   every required check is
   named, gives its app id (null for any app), the rules branch isn't empty
-  or only ASCII whitespace, and the answer's `incomplete` list is empty; exactly the checks a required check counts (name, and app when
+  or only ASCII whitespace, the answer's `incomplete` list is empty and its
+  `permission` null, and each required check run names its app (id or name)
+  and not two (GitHub Actions' id 15368 with another name, or another id with
+  `github-actions`); exactly the checks a required check counts (name, and app when
   pinned) are marked required in `checks`, listed first, and passed by their
-  own evidence, as must any status or app-less check run carrying a pinned
-  check's name; each check marked required is one the required checks'
+  own evidence, as must any status, app-less check run, or check run naming
+  two apps that may be the pinned one (its id, or GitHub Actions on either
+  side) carrying a pinned check's name; each required check gives exactly the
+  results it counts of all the answer shows, once each (every check run of
+  its name, and app when pinned, that any required or listed check shows, and
+  for an any-app rule the same statuses as every rule of its name ignoring
+  case, including every status listed with that name, exactly those when none
+  were left out); each check marked required is one the required checks'
   results came from (a check run with its newest result's link, status and
   conclusion, the highest run ID, having run at least as often as they say,
   and exactly as often with the same earlier results when it has one
@@ -414,15 +424,25 @@ memory, sticky disks, cross-job log search.
   out), with at least one passing, a run for each check left out that isn't
   a status (no more statuses than checks left out), and room among them for
   the required checks not listed, all passing, with the required check runs
-  not listed among the checks left out that aren't statuses; a status link is https with a
+  not listed among the checks left out that aren't statuses, and enough runs
+  left out for every attempt of those plus one for each other check left out
+  that isn't a status; a status link is https with a
   port of at most 65535, no query but a numeric `buildId`, and no possible
-  credential in its path (also percent-decoded), as the backend shows it,
+  credential in its path (also percent-decoded; a parameter name, a word
+  naming one split at marks and capitals, a token-shaped value or a nested
+  link's user info), as the backend shows it,
   and a check run always has its link; each check's rule source is one of the rules
   read; the links are this repository's and commit's own GitHub pages; a
   `--sha` answer names no pull request; and all its text is Unicode.
   `indeterminate`, like `pending`,
-  prints the command to ask again, as do `github_timeout` and the backend's
-  own GitHub-outage 502 (`github_unavailable`). Pull
+  prints the command to ask again, as do `github_timeout`, the backend's
+  own GitHub-outage 502 (`github_unavailable`), its 503s
+  (`github_rate_limited`, `github_quota_reserved`, and
+  `github_requests_uncounted` when it couldn't count its GitHub requests), and
+  a transport failure (`cloud_transport_error`). `--branch` takes only names
+  the backend takes (Git's, at most 255 bytes); the command to ask again
+  quotes the branch exactly, in JSON as it is and on a terminal in ANSI-C
+  quoting when it has a control character (`$'a\xc2\x85b'`). Pull
   request numbers must be JSON integers: `true` is not pull request 1. Each
   result of a check is printed with its own outcome and link.
 - Tests: one CLI test per non-passing verdict; backend rule tests.
