@@ -266,8 +266,10 @@ reason:
   repository `--pr` answers `permission_denied` and prints the `--sha` command
   to use instead: `celesto ci status --repo OWNER/REPO --sha <sha> --branch <base-branch>`, with the pull request's base branch, since `--sha` alone
   checks the default branch's required checks, or with the `--branch` you
-  gave. A pull request that isn't found (`pull_request_not_found`), or whose
-  commit isn't (`commit_not_found`), prints the same command.
+  gave. A pull request that isn't found (`pull_request_not_found`) prints the
+  same command. A pull request whose commit isn't found (`commit_not_found`)
+  prints the command with that commit's SHA and the branch whose rules apply,
+  when the backend names them, or else the same command.
 - `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
   `rules` (its `status` is `incomplete` when Celesto couldn't read them whole,
   which a terminal shows as `not read whole`), `required` with each result's
@@ -343,7 +345,7 @@ reason:
   results ran once each (a matrix's jobs, whose earlier attempts no result
   holds), and a status ran once. No check run is listed twice, no name is longer than 255
   characters, and every result's check is listed unless the answer left
-  checks out, which it may do only after listing 100, and only after listing
+  checks out, which it may do only after listing 100 (it lists no more), and only after listing
   every check as required when a required check is among those left out.
   Its counts, in all and by outcome and kind, must match the checks it lists
   (be no lower when it left some out, and count no more than the 1,000 check
@@ -359,8 +361,8 @@ reason:
   name the branch whose rules it read, each check's
   rule source must be one of those rules, its `incomplete` list must be
   empty, and its `permission` given as null. Every earlier run of a required
-  check run must have finished (GitHub reruns a workflow run only once it
-  finished). Its links
+  check run must have finished with one of GitHub's conclusions (GitHub reruns
+  a workflow run only once it finished). Its links
   must be GitHub's pages for this repository and commit (a check run always
   has one), a status link must be https with a port of at most 65535, no
   query but a numeric `buildId`, and nothing in its path, also percent-decoded,
@@ -372,7 +374,8 @@ reason:
   nested link's user info such as `//robot@` or `robot:hunter2@`, or a
   backslash), no `.` or `..` segment, which a browser resolves to another
   path, nor a link to an incoming webhook (Slack, GovSlack, Zapier,
-  Microsoft Teams or Discord), or naming one in its path, such as a CI
+  Microsoft Teams, Discord, or a self-hosted one on any host: a `hooks` path
+  segment followed by a key, as Mattermost and Rocket.Chat give), or naming one in its path, such as a CI
   server's redirect (also after a dotted segment such as `/v1.2/`, or with a
   trailing dot such as `discord.com.`), which lets
   anyone post with the link alone; a `--sha`

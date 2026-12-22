@@ -1122,9 +1122,11 @@ _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
 
 _OUTCOMES = ("passed", "failed", "pending", "unknown")
-# GitHub's states of a check run that hasn't finished (or finished without a conclusion): an
-# earlier result in one of them, or in none, never finished.
-_UNFINISHED = frozenset({"queued", "in_progress", "waiting", "requested", "pending", "completed"})
+# GitHub's conclusions of a finished check run: an earlier result in none of them never finished,
+# or is no result GitHub gives.
+_CONCLUSIONS = _PASSING_CONCLUSIONS | frozenset(
+    {"failure", "cancelled", "timed_out", "action_required", "stale", "startup_failure"}
+)
 # The backend reads at most this many check runs and commit statuses for a passed answer: more
 # leave its evidence incomplete.
 _MAX_READ = 1000
@@ -1144,6 +1146,9 @@ _STATUS_LINK = re.compile(
 _DOT_SEGMENT = re.compile(r"(?:^|/)\.\.?(?:/|$)")
 _WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com", "hooks.zapier.com"})
 _DISCORD_WEBHOOK = re.compile(r"/api(?:/v[0-9]+)?/webhooks(?:/|$)", re.IGNORECASE)
+# A self-hosted incoming webhook on any host, as the backend's `HOOK_KEY`: a `hooks` path segment
+# followed by a key (Mattermost's `/hooks/<key>`, Rocket.Chat's `/hooks/<id>/<token>`).
+_HOOK_KEY = re.compile(r"(?:^|/)hooks/[A-Za-z0-9_-]{16,}(?:/|$)", re.IGNORECASE)
 # A host name inside a path, from the start of a name (never mid-word), with the path after it;
 # a trailing dot ("discord.com.", the same host) is dropped.
 # Read ahead without taking it, so a dotted path segment before a host ("/v1.2/go/https://...")
@@ -1218,7 +1223,11 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
     checks, counts, omitted = data.get("checks"), data.get("counts"), data.get("checks_omitted")
     if not isinstance(checks, list) or not isinstance(counts, dict) or type(omitted) is not int:
         return False
-    if omitted < 0 or (omitted and len(checks) != _MAX_LISTED_CHECKS):
+    if (
+        omitted < 0
+        or len(checks) > _MAX_LISTED_CHECKS
+        or (omitted and len(checks) != _MAX_LISTED_CHECKS)
+    ):
         return False
     if not all(isinstance(check, dict) for check in checks):
         return False
@@ -1666,7 +1675,8 @@ def _webhook(host: str, path: str) -> bool:
     """Whether a host and its path are an incoming webhook's."""
     hook = _WEBHOOK_PATHS.get(host)
     return (
-        host in _WEBHOOK_HOSTS
+        _HOOK_KEY.search(path) is not None
+        or host in _WEBHOOK_HOSTS
         or host.endswith(".webhook.office.com")
         or (hook is not None and hook.match(path) is not None)
     )
@@ -1780,7 +1790,7 @@ def _result_passed(result: Any) -> bool:
             and result.get("conclusion") in _PASSING_CONCLUSIONS
             # Every earlier run finished: GitHub reruns a workflow run only once it finished.
             and isinstance(earlier, list)
-            and all(isinstance(item, str) and item not in _UNFINISHED for item in earlier)
+            and all(item in _CONCLUSIONS for item in earlier)
         )
     # A commit status has a state and no conclusion.
     return (
@@ -1835,6 +1845,25 @@ def _status_errors(
                 "Run 'celesto ci status' again with --repo set to its new name.",
             )
         if status_code == 404 and code == "commit_not_found" and sha is None:
+            # The commit the pull request resolved to and the branch whose rules apply, when the
+            # backend names them: checked, and the branch asked for kept.
+            named = detail if isinstance(detail, dict) else {}
+            resolved, rules = named.get("sha"), named.get("branch")
+            if (
+                isinstance(resolved, str)
+                and _FULL_SHA.fullmatch(resolved) is not None
+                and isinstance(rules, str)
+                and _valid_branch(rules)
+                and branch in (None, rules)
+            ):
+                exact = _status_command(repository, resolved, None, None, rules, terminal=terminal)
+                return CIError(
+                    code,
+                    f"Commit {resolved}, which pull request #{pull_request} resolves to, was not "
+                    f"found in {repository} on GitHub. Check it again by its SHA once GitHub lists "
+                    f"it with '{exact}'.",
+                    command=exact,
+                )
             exact = _exact_command(repository, branch, terminal=terminal)
             return CIError(
                 code,

@@ -2721,6 +2721,22 @@ def test_status_refuses_one_run_counted_for_two_checks_or_two_runs_for_one(
     assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
 
 
+def test_status_refuses_a_pass_listing_more_checks_than_the_backend_lists(
+    backend: Backend, run: Runner
+) -> None:
+    """The backend lists at most 100 checks and counts the rest as left out: a passed answer
+    listing 101, with none left out, is not its."""
+    rules = [_required(f"test-{n:03}", "passed", "success", n + 1) for n in range(101)]
+    assert _verdict(backend, run, _answer("passed", POST_MERGE, "Passed.", rules)) == (
+        1,
+        "cloud_invalid_response",
+    )
+    assert _verdict(backend, run, _answer("passed", POST_MERGE, "Passed.", rules[:100])) == (
+        0,
+        "passed",
+    )
+
+
 @pytest.mark.parametrize("earlier", [["failure"], []])
 def test_status_refuses_earlier_results_that_cant_hold_the_other_results(
     backend: Backend, run: Runner, earlier: list[str]
@@ -3368,6 +3384,27 @@ def test_status_names_a_pull_requests_missing_commit_and_unreadable_rules(
     _says_in_a_terminal(
         capsys, ["status", "--repo", "acme/api", "--pr", "8", "--target", "head"], missing
     )
+    # The commit the pull request resolved to and the base branch, when the backend names them.
+    named = {"error_code": "commit_not_found", "message": "server text", "sha": PRE_MERGE}
+    backend.serve(STATUS, {"detail": {**named, "branch": "release/a'b$1"}}, 404)
+    by_pr = run("status", "--repo", "acme/api", "--pr", "8", "--target", "head", "--json")
+    exact = f"celesto ci status --repo acme/api --sha {PRE_MERGE} --branch 'release/a'\"'\"'b$1'"
+    assert _error(by_pr) == {
+        "code": "commit_not_found",
+        "message": f"Commit {PRE_MERGE}, which pull request #8 resolves to, was not found in "
+        f"acme/api on GitHub. Check it again by its SHA once GitHub lists it with '{exact}'.",
+    }
+    # Not a full SHA, a branch Git refuses, or another branch than the one asked for: placeholders.
+    for detail, asked in (
+        ({**named, "sha": PRE_MERGE[:7], "branch": "main"}, []),
+        ({**named, "branch": "a..b"}, []),
+        ({**named, "branch": "main"}, ["--branch", "release/v2"]),
+    ):
+        backend.serve(STATUS, {"detail": detail}, 404)
+        by_pr = run(
+            "status", "--repo", "acme/api", "--pr", "8", "--target", "head", *asked, "--json"
+        )
+        assert "--sha <sha>" in _error(by_pr)["message"], detail
     # Rules GitHub refused to show are unknown, not "no required checks".
     denied = _answer(
         "permission_denied",
@@ -3760,6 +3797,15 @@ _SLACK_HOOK = "/services/" + "T00000000/" + "B00000000/" + "X" * 24
         ("https://ci.example.com/go/https://discord.com./api/webhooks/123/abc", False),
         ("https://ci.example.com/go/https://outlook.office.com.:443/webhook/123/abc", False),
         ("https://ci.example.com/go/https://discord.com./channels/123/456", True),
+        # A self-hosted incoming webhook on any host (Mattermost's, Rocket.Chat's), also named
+        # inside a path; a hooks page without a key is shown.
+        ("https://chat.example.org/hooks/abcdefghijklmnopqrstuvwxyz", False),
+        ("https://chat.example.org/HOOKS/AbCdEfGhIjKlMnOpQ/abcdefghijklmnopqrstuvwxyz0123", False),
+        (
+            "https://ci.example.com/go/https%3A%2F%2Fchat.example.org%2Fhooks%2Fabcdefghijklmnop",
+            False,
+        ),
+        ("https://ci.example.com/hooks/lint/42", True),
     ],
 )
 def test_status_refuses_a_status_link_to_an_incoming_webhook(
@@ -3968,12 +4014,26 @@ def test_status_refuses_a_pass_counting_more_checks_than_the_backend_reads(
     assert _verdict(backend, run, data) == (0, "passed")
 
 
-@pytest.mark.parametrize("earlier", ["in_progress", "queued", "completed", None])
+@pytest.mark.parametrize(
+    "earlier",
+    [
+        "in_progress",
+        "queued",
+        "completed",
+        None,
+        "",
+        " ",
+        "in-progress",
+        "still running",
+        "Success",
+    ],
+)
 def test_status_refuses_a_pass_on_a_rerun_whose_earlier_run_never_finished(
     backend: Backend, run: Runner, earlier: str | None
 ) -> None:
     """GitHub reruns a workflow run only once it finished: a passing "lint" rerun whose earlier
-    run is still running, queued, or finished without a conclusion is not the backend's pass."""
+    run is still running, queued, finished without a conclusion, or has a result that is none of
+    GitHub's conclusions is not the backend's pass."""
     rule = _required("lint", "passed", "success", 3, attempts=2, earlier=[earlier])
     data = _answer("passed", POST_MERGE, "lint passed.", [rule])
     assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
