@@ -256,14 +256,19 @@ reason:
 - `--pr NUMBER --target head|merged` resolves a pull request to its current head
   commit or to the commit its merge created. It never uses GitHub's test merge
   commit. If the head moves while checks are read, the answer stays about the
-  commit it read and warns, as it does if the pull request's base changes.
+  commit it read and warns, as it does if the pull request's base changes; a
+  terminal also shows the head's new commit (`Head now:`).
   Celesto's GitHub App does not have **Pull requests: read**, so on a private
   repository `--pr` answers `permission_denied` and prints the `--sha` command
-  to use instead (`celesto ci status --repo OWNER/REPO --sha <sha>`, with the
-  `--branch` you gave).
+  to use instead: `celesto ci status --repo OWNER/REPO --sha <sha> --branch <base-branch>`, with the pull request's base branch, since `--sha` alone
+  checks the default branch's required checks, or with the `--branch` you
+  gave. A pull request that isn't found (`pull_request_not_found`), or whose
+  commit isn't (`commit_not_found`), prints the same command.
 - `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
-  `required` with each result's app id and link, `warnings`, `incomplete`
-  (why the evidence Celesto read is incomplete), `permission` and `links`. A
+  `rules` (its `status` is `incomplete` when Celesto couldn't read them whole,
+  which a terminal shows as `not read whole`), `required` with each result's
+  app id and link, `warnings`, `incomplete` (why the evidence Celesto read is
+  incomplete), `permission` and `links`. A
   non-passing
   answer also sets `error.code` to `ci_<verdict>`; `pending` and
   `indeterminate` add the command to ask again about the same commit and rules.
@@ -292,8 +297,9 @@ reason:
   it can't read on a line of its own, so a quoted `--branch` never nests
   quotes; JSON keeps it in `error.recovery`, inside the outer quotes.
 - The CLI accepts `passed` only when every required check is named and its
-  results show it passed: a finished check run that ended success, neutral or
-  skipped, or a commit status in state success (for a check required from one
+  results show it passed, each required check (name and app id) once: a
+  finished check run that ended success, neutral or skipped, or a commit
+  status in state success (for a check required from one
   app, only check runs whose `app_id` is that app's; each required check must
   give its `app_id`, null for any app; a commit status has no conclusion).
   Each required check run must name its app, by id or name, and not two apps
@@ -324,7 +330,8 @@ reason:
   results of each of its other results and how each ended. Each result's run
   belongs to one check only, listed or not, two required checks that count
   one check give it the same runs, a result ran once more than its earlier
-  results, and a status ran once. No check run is listed twice, no name is longer than 255
+  results, only a GitHub Actions check run ran more than once (only its runs
+  are ordered by attempt), and a status ran once. No check run is listed twice, no name is longer than 255
   characters, and every result's check is listed unless the answer left
   checks out, which it may do only after listing 100, and only after listing
   every check as required when a required check is among those left out.
@@ -348,7 +355,8 @@ reason:
   token or a GitHub, GitLab, Slack, AWS, Google, npm, PyPI, Stripe,
   Atlassian, CircleCI or Buildkite token, a
   nested link's user info such as `//robot@` or `robot:hunter2@`, or a
-  backslash), nor a link to an incoming webhook (Slack, GovSlack, Zapier,
+  backslash), no `.` or `..` segment, which a browser resolves to another
+  path, nor a link to an incoming webhook (Slack, GovSlack, Zapier,
   Microsoft Teams or Discord), which lets anyone post with the link alone; a `--sha`
   answer must name no pull request, and all its text
   must be Unicode. Any other answer, or one nested too deep to read, is

@@ -1679,8 +1679,8 @@ def test_status_refuses_an_answer_about_another_commit(backend: Backend, run: Ru
     assert json.loads(unread.output)["error"] == {
         "code": "ci_permission_denied",
         "message": "Celesto's GitHub App can't read pull request #7 in acme/api.",
-        "recovery": "Run 'celesto ci status --repo acme/api --sha <sha>' "
-        "with the full SHA of the commit to check.",
+        "recovery": "Run 'celesto ci status --repo acme/api --sha <sha> --branch <base-branch>' "
+        "with the full SHA of the commit to check and the pull request's base branch.",
     }
     backend.serve(STATUS, _asked({**unresolved, "pull_request": None}, 7, "head", "release"))
     args = ["--pr", "7", "--target", "head", "--branch", "release"]
@@ -2458,6 +2458,9 @@ def test_status_accepts_a_check_run_naming_two_apps_the_pinned_app_cant_be(
     entry, listed = data["required"][0], data["checks"][0]
     entry["app_id"] = entry["results"][0]["app_id"] = listed["app_id"] = 999
     entry["results"][0]["app"] = listed["app"] = "other-ci"
+    # Another app's check runs are never ordered as reruns: one run.
+    for item in (entry["results"][0], listed):
+        item.update(attempts=1, earlier=[])
     stray = {**listed, "app_id": 777, "app": "github-actions", "required": False}
     data["checks"].append(
         stray | {"url": f"{CHECKS_URL}99", "outcome": "unknown", "conclusion": "failure"}
@@ -3221,7 +3224,8 @@ def test_status_names_a_pull_requests_missing_commit_and_unreadable_rules(
     by_pr = run("status", "--repo", "acme/api", "--pr", "8", "--target", "head", "--json")
     missing = (
         "The commit pull request #8 resolves to was not found in acme/api on GitHub. "
-        "Give the exact commit with 'celesto ci status --repo acme/api --sha <sha>'."
+        "Give the exact commit with "
+        "'celesto ci status --repo acme/api --sha <sha> --branch <base-branch>'."
     )
     assert _error(by_pr) == {"code": "commit_not_found", "message": missing}
     _says_in_a_terminal(
@@ -3607,3 +3611,131 @@ def test_status_refuses_a_status_link_to_an_incoming_webhook(
         data["checks"].append(_optional("status", "docs", None, link, "passed"))
         data["counts"] = _counts(data["checks"])
         assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+@pytest.mark.parametrize(
+    ("app_id", "app", "code"),
+    [
+        (999, "other-ci", (1, "cloud_invalid_response")),
+        (None, "other-ci", (1, "cloud_invalid_response")),
+        (None, "github-actions", (0, "passed")),
+    ],
+)
+def test_status_refuses_a_rerun_from_an_app_other_than_github_actions(
+    backend: Backend, run: Runner, app_id: Any, app: str, code: tuple[int, str]
+) -> None:
+    """Only GitHub Actions' check runs are ordered by attempt, so only its result may say an
+    earlier failure was replaced by a rerun; another app's two results are never a pass."""
+    data = copy.deepcopy(PASSED)
+    entry = data["required"][0]
+    entry["app_id"] = app_id
+    for item in (entry["results"][0], data["checks"][0]):
+        item.update(app_id=app_id, app=app)
+    data["warnings"] = []
+    assert data["required"][0]["results"][0]["attempts"] == 2
+    assert _verdict(backend, run, data) == code
+
+
+def test_status_refuses_a_required_check_listed_twice(backend: Backend, run: Runner) -> None:
+    """The backend lists each required check (name and app id) once: two entries for one are
+    no pass, even when the listed checks and counts are unchanged."""
+    data = copy.deepcopy(PASSED)
+    data["required"].append(copy.deepcopy(data["required"][0]))
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/a/%2e%2e/api/v10/webhooks/123456789/abcdefghijklmnop",
+        "/a/../api/webhooks/123456789/abcdefghijklmnop",
+        "/a/.%2E/ci/lint",
+        "/./ci/lint",
+    ],
+)
+def test_status_refuses_a_status_link_with_a_dot_segment(
+    backend: Backend, run: Runner, path: str
+) -> None:
+    """A browser resolves `.` and `..` segments, so the page a link opens isn't the path the
+    backend checked; it hides such links, and a pass with one is refused."""
+    data = _two_status_rules(["0", "1"], ["0", "1"])
+    for item in [data["checks"][0], *(entry["results"][0] for entry in data["required"])]:
+        item["url"] = f"https://discord.com{path}"
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+    # Dots inside a segment are no dot segment.
+    for item in [data["checks"][0], *(entry["results"][0] for entry in data["required"])]:
+        item["url"] = "https://ci.example.com/builds/v1.2..3/.well/lint"
+    assert _verdict(backend, run, data) == (0, "passed")
+
+
+@pytest.mark.parametrize(
+    ("args", "command"),
+    [
+        ((), "celesto ci status --repo acme/api --sha <sha> --branch <base-branch>"),
+        (("--branch", "fix$x"), "celesto ci status --repo acme/api --sha <sha> --branch 'fix$x'"),
+    ],
+)
+def test_status_gives_a_missing_pull_request_the_exact_commit_command(
+    backend: Backend, run: Runner, args: tuple[str, ...], command: str
+) -> None:
+    """A pull request that isn't found can still be checked by its commit: the command keeps the
+    branch asked for, or names the pull request's base branch, whose required checks apply."""
+    backend.serve(STATUS, {"detail": {"error_code": "pull_request_not_found"}}, 404)
+    ran = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", *args, "--json")
+    assert _error(ran) == {
+        "code": "pull_request_not_found",
+        "message": f"Pull request #7 was not found in acme/api. Check its number, "
+        f"or check the exact commit with '{command}'.",
+    }
+
+
+def test_status_shows_rules_it_could_not_read_whole(backend: Backend, run: Runner) -> None:
+    """Rules the backend couldn't read whole are never shown as requiring no checks."""
+    data = _answer("indeterminate", POST_MERGE, "Celesto couldn't read the branch's rules.", [])
+    data["rules"].update(rulesets=[], branch_protection=False, status="incomplete")
+    data["incomplete"] = ["the required checks of branch main changed while Celesto read them"]
+    backend.serve(STATUS, data)
+    ran = run("status", "--repo", "acme/api", "--sha", POST_MERGE)
+    rules = next(line for line in ran.output.splitlines() if line.startswith("Rules:"))
+    assert rules == "Rules:       main (default branch): not read whole"
+    data["rules"].update(rulesets=[77], branch_protection=True)
+    backend.serve(STATUS, data)
+    ran = run("status", "--repo", "acme/api", "--sha", POST_MERGE)
+    rules = next(line for line in ran.output.splitlines() if line.startswith("Rules:"))
+    assert rules.endswith(": rulesets 77; branch protection; not read whole")
+
+
+@pytest.mark.parametrize("warnings", [[], None])
+def test_status_shows_a_moved_pull_request_head_whatever_the_warnings_say(
+    backend: Backend, run: Runner, warnings: Any
+) -> None:
+    """A pull request's head that moved while the checks were read is shown from the answer's
+    own field, with or without the warning; a moved head that isn't another full SHA is
+    refused."""
+    data = _asked(copy.deepcopy(PASSED), 7, "head")
+    data["source"] = "pull_request_head"
+    data["rules"]["branch_source"] = "pull_request_base"
+    data["pull_request"] = {
+        "number": 7,
+        "state": "open",
+        "target": "head",
+        "head_sha": POST_MERGE,
+        "head_moved_to": PRE_MERGE,
+        "base_branch": "main",
+        "merge_commit_sha": None,
+    }
+    if warnings is not None:
+        data["warnings"] = warnings
+    backend.serve(STATUS, data)
+    ran = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head")
+    assert ran.exit_code == 0, ran.output
+    assert (
+        f"Head now:    {PRE_MERGE} (pull request #7 moved while Celesto read its checks)"
+        in ran.output.splitlines()
+    )
+    for moved in (POST_MERGE, PRE_MERGE[:7], True):
+        backend.serve(
+            STATUS, {**data, "pull_request": {**data["pull_request"], "head_moved_to": moved}}
+        )
+        ran = run("status", "--repo", "acme/api", "--pr", "7", "--target", "head", "--json")
+        assert _error(ran)["code"] == "cloud_invalid_response"

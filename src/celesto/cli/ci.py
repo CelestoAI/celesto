@@ -961,6 +961,14 @@ def _status_command(
     return " ".join(parts)
 
 
+def _exact_command(repository: str, branch: str | None, *, terminal: bool = True) -> str:
+    """The command that checks a pull request's commit by its full SHA instead: under the branch
+    asked for, or else the pull request's base branch (a placeholder), since a SHA alone is
+    checked against the default branch's required checks."""
+    command = _status_command(repository, "<sha>", None, None, branch, terminal=terminal)
+    return command if branch else f"{command} --branch <base-branch>"
+
+
 def _retry_command(
     repository: str, data: dict[str, Any], requested: dict[str, Any], *, terminal: bool = True
 ) -> str:
@@ -1032,6 +1040,8 @@ def _answers_request(
             or rules.get("branch_source") != branch_source
             or not isinstance(required, list)
             or not required
+            # Each required check once: the backend lists a name and app id one time.
+            or len({_required_key(entry) for entry in required}) != len(required)
             # Nothing the backend read was incomplete, and it needed no permission it lacks.
             or data.get("incomplete") != []
             or data.get("permission") is not None
@@ -1075,12 +1085,29 @@ def _answers_request(
         and rules.get("branch") == pull["base_branch"]
     ):
         return False
+    # A head that moved while the checks were read is another full SHA, and only a head moves.
+    moved = pull.get("head_moved_to")
+    moved_ok = moved is None or (
+        target == "head"
+        and isinstance(moved, str)
+        and _FULL_SHA.fullmatch(moved) is not None
+        and moved != resolved
+    )
     return (
         rules_asked
+        and moved_ok
         and isinstance(resolved, str)
         and _FULL_SHA.fullmatch(resolved) is not None
         and resolved == pull.get("head_sha" if target == "head" else "merge_commit_sha")
     )
+
+
+def _required_key(entry: Any) -> Any:
+    """A required check's name and app id, or the entry's identity when it is no object (an
+    entry refused later)."""
+    if not isinstance(entry, dict):
+        return id(entry)
+    return (repr(entry.get("name")), repr(entry.get("app_id")))
 
 
 def _same(value: Any, expected: Any) -> bool:
@@ -1106,6 +1133,7 @@ _STATUS_LINK = re.compile(
 )
 # Incoming webhooks, whose link alone lets anyone post, as the backend's `WEBHOOK_HOSTS` and
 # `WEBHOOK_PATHS`: Slack's and GovSlack's, Zapier's, Microsoft Teams' and Discord's.
+_DOT_SEGMENT = re.compile(r"(?:^|/)\.\.?(?:/|$)")
 _WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com", "hooks.zapier.com"})
 _DISCORD_WEBHOOK = re.compile(r"/api(?:/v[0-9]+)?/webhooks(?:/|$)", re.IGNORECASE)
 _WEBHOOK_PATHS = {
@@ -1319,6 +1347,9 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
                 or not _app_ok(result.get("app"))
             ):
                 return None
+            if attempts > 1 and not _actions_result(result):
+                # Only GitHub Actions' runs are ordered by attempt: another app's can't be reruns.
+                return None
             if result.get("kind") == "status":
                 if attempts != 1 or not _no_app(result):
                     return None
@@ -1490,6 +1521,16 @@ def _no_app(item: dict[str, Any]) -> bool:
     return item.get("app_id") is None and item.get("app") is None
 
 
+def _actions_result(result: dict[str, Any]) -> bool:
+    """A check run result from GitHub Actions, by its app id or, without one, its name."""
+    app_id, app = result.get("app_id"), result.get("app")
+    return (
+        result.get("kind") == "check_run"
+        and not _two_apps(result)
+        and (app_id == _ACTIONS_APP_ID or (app_id is None and app == _ACTIONS_APP))
+    )
+
+
 def _two_apps(item: dict[str, Any]) -> bool:
     """A check run GitHub gave GitHub Actions' app id with another app's name, or the reverse."""
     app_id, app = item.get("app_id"), item.get("app")
@@ -1578,8 +1619,8 @@ def _links_agree(data: dict[str, Any], repository: str) -> bool:
 def _status_link(url: Any) -> bool:
     """A commit status's link as the backend shows it, or none: https without user info, a port
     GitHub links can have, a query of only a numeric `buildId`, no fragment, not an incoming
-    webhook's, and nothing in its path that may carry a credential (a secret-looking parameter name
-    or word, a token-shaped value, or a nested link's user info)."""
+    webhook's, no `.` or `..` path segment, and nothing in its path that may carry a credential (a
+    secret-looking parameter name or word, a token-shaped value, or a nested link's user info)."""
     if url is None:
         return True
     if not isinstance(url, str) or len(url) > 2048:
@@ -1601,6 +1642,8 @@ def _status_link(url: Any) -> bool:
             or _NESTED_USER.search(text)
             # A backslash can stand for a slash, hiding a nested link's user info.
             or "\\" in text
+            # A browser resolves a `.` or `..` segment: the page it opens isn't the path checked.
+            or _DOT_SEGMENT.search(text)
             or any(word.lower() in _SECRET_WORDS for word in _PATH_WORD.findall(text))
         ):
             return False
@@ -1729,7 +1772,7 @@ def _status_errors(
                 "Run 'celesto ci status' again with --repo set to its new name.",
             )
         if status_code == 404 and code == "commit_not_found" and sha is None:
-            exact = command(repository, "<sha>", None, None)
+            exact = _exact_command(repository, branch, terminal=terminal)
             return CIError(
                 code,
                 f"The commit pull request #{pull_request} resolves to was not found in "
@@ -1743,7 +1786,13 @@ def _status_errors(
                 "Push it, or run 'git rev-parse HEAD' to get the SHA of your checked-out commit.",
             )
         if status_code == 404 and code == "pull_request_not_found":
-            return CIError(code, f"Pull request #{pull_request} was not found in {repository}.")
+            exact = _exact_command(repository, branch, terminal=terminal)
+            return CIError(
+                code,
+                f"Pull request #{pull_request} was not found in {repository}. "
+                f"Check its number, or check the exact commit with '{exact}'.",
+                command=exact,
+            )
         if status_code == 409 and code == "pull_request_not_merged":
             head = command(repository, None, pull_request, "head")
             return CIError(
@@ -1895,8 +1944,10 @@ def _status(
     permission = data["permission"] if isinstance(data.get("permission"), dict) else {}
     if verdict == "permission_denied" and permission.get("needed") == "pull_requests:read":
         # Without Pull requests: read, the pull request can't be resolved; the commit can.
-        again = _status_command(repository, "<sha>", None, None, branch, terminal=terminal)
-        recovery = f"Run '{again}' with the full SHA of the commit to check."
+        again = _exact_command(repository, branch, terminal=terminal)
+        recovery = f"Run '{again}' with the full SHA of the commit to check" + (
+            "." if branch else " and the pull request's base branch."
+        )
     requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
     if verdict == "pending":
         again = _retry_command(repository, data, requested, terminal=terminal)
@@ -1945,6 +1996,15 @@ def _print_status(data: dict[str, Any]) -> None:
         ("Repository", data.get("repository")),
         ("Commit", f"{data.get('sha') or 'not resolved'} ({source})"),
     ]
+    if pull.get("head_moved_to"):
+        # Shown whatever the warnings say: this answer is not about the pull request's head now.
+        rows.append(
+            (
+                "Head now",
+                f"{pull['head_moved_to']} "
+                f"(pull request #{number} moved while Celesto read its checks)",
+            )
+        )
     rules = data.get("rules") or {}
     if rules:
         where = BRANCH_SOURCES.get(str(rules.get("branch_source")), "")
@@ -1960,6 +2020,8 @@ def _print_status(data: dict[str, Any]) -> None:
                 + (
                     "unavailable (permission denied)"
                     if rules.get("status") == "permission_denied"
+                    else "; ".join([*found, "not read whole"])
+                    if rules.get("status") == "incomplete"
                     else "; ".join(found) or "no required checks"
                 ),
             )
