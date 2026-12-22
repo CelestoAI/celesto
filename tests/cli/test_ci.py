@@ -2615,6 +2615,65 @@ def test_status_refuses_a_github_actions_check_that_ran_more_often_than_its_resu
     assert _verdict(backend, run, data) == code
 
 
+@pytest.mark.parametrize(("app_id", "slug"), [(15368, "github-actions"), (999, "other-ci")])
+def test_status_refuses_an_unexplained_run_of_a_required_check_left_out(
+    backend: Backend, run: Runner, app_id: int, slug: str
+) -> None:
+    """101 required checks passed, one result each, run once; the list shows the first 100 and
+    leaves "test-100" out. The only check left out is that required one, so the check runs are
+    exactly 101: one more is a run no check explains, from GitHub Actions or another app."""
+    rules = [_required(f"test-{n:03}", "passed", "success", n + 1) for n in range(101)]
+    rules[-1]["app_id"] = app_id
+    rules[-1]["results"][0].update(app_id=app_id, app=slug)
+    data = _answer("passed", POST_MERGE, "All 101 required checks passed.", rules)
+    data["checks"] = data["checks"][:100]
+    data["checks_omitted"] = 1
+    assert _verdict(backend, run, data) == (0, "passed")
+    data["counts"]["check_runs"] += 1
+    assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+def test_status_accepts_more_runs_of_a_matrix_left_out_than_its_results_say(
+    backend: Backend, run: Runner
+) -> None:
+    """The required check left out, "test-100", is a GitHub Actions matrix: two jobs of its
+    workflow run's latest attempt, run once each. An earlier attempt may have run it again, so a
+    check run more than its results say is no contradiction."""
+    rules = [_required(f"test-{n:03}", "passed", "success", n + 1) for n in range(101)]
+    rules[-1]["results"].append({**rules[-1]["results"][0], "url": f"{CHECKS_URL}500"})
+    data = _answer("passed", POST_MERGE, "All 101 required checks passed.", rules)
+    data["checks"] = data["checks"][:100]
+    data["checks_omitted"] = 1
+    # The 100 listed, and "test-100" left out with its two check runs.
+    counts = _counts(data["checks"])
+    counts.update(contexts=101, passed=101, check_runs=102)
+    data["counts"] = counts
+    assert _verdict(backend, run, data) == (0, "passed")
+    data["counts"]["check_runs"] += 1
+    assert _verdict(backend, run, data) == (0, "passed")
+
+
+def test_status_shows_the_earlier_failure_only_a_matrix_s_results_note(
+    backend: Backend, run: Runner
+) -> None:
+    """Two "lint" jobs of one workflow run's latest attempt passed (runs 10 and 13); an earlier
+    attempt failed, which only their results' note says. The terminal output shows that note
+    once."""
+    data = _two_results()
+    note = (
+        "2 checks with this name count in the latest attempt of one workflow run "
+        "(earlier: failure)."
+    )
+    for result in data["required"][0]["results"]:
+        result["note"] = note
+    data["checks"][0].update(attempts=3, earlier=["failure", "success"])
+    data["counts"] = _counts(data["checks"])
+    backend.serve(STATUS, data)
+    result = run("status", "--repo", "acme/api", "--sha", POST_MERGE)
+    assert result.exit_code == 0, result.output
+    assert result.output.count(f"Note on lint: {note}") == 1
+
+
 @pytest.mark.parametrize(
     ("earlier", "code"),
     [(["success"], (0, "passed")), (["failure"], (1, "cloud_invalid_response"))],
@@ -3494,6 +3553,7 @@ def test_status_accepts_branches_named_like_head_but_not_head(
         "glpat-" + "x" * 20,
         "gloas-" + "x" * 20,
         "xoxb-" + "1" * 10,
+        "xapp-" + "1-A0000000000-1000000000000-" + "a" * 64,
         "AKIA" + "A" * 16,
         "ASIA" + "B" * 16,
         "AIza" + "x" * 35,
@@ -3511,7 +3571,8 @@ def test_status_accepts_branches_named_like_head_but_not_head(
 def test_status_refuses_a_status_link_holding_a_token_the_backend_hides(
     backend: Backend, run: Runner, value: str
 ) -> None:
-    """The backend never shows a status link holding a token of GitHub, GitLab, Slack, AWS,
+    """The backend never shows a status link holding a token of GitHub, GitLab, Slack (an
+    app-level token too), AWS,
     Google, npm, PyPI, Stripe, Atlassian, CircleCI or Buildkite by its documented prefix, also
     after other text: an answer showing one is not the backend's."""
     data = _two_status_rules(["0", "1"], ["0", "1"])
@@ -3690,6 +3751,10 @@ _SLACK_HOOK = "/services/" + "T00000000/" + "B00000000/" + "X" * 24
         ("https://ci.example.com/v1.2/go/https://hooks.zapier.com/hooks/catch/123/abc", False),
         ("https://ci.example.com/v1.2/go/discord.com/api/webhooks/1/a", False),
         ("https://ci.example.com/v1.2/go/discord.com/channels/123/456", True),
+        # With a trailing dot, the same host.
+        ("https://ci.example.com/go/https://discord.com./api/webhooks/123/abc", False),
+        ("https://ci.example.com/go/https://outlook.office.com.:443/webhook/123/abc", False),
+        ("https://ci.example.com/go/https://discord.com./channels/123/456", True),
     ],
 )
 def test_status_refuses_a_status_link_to_an_incoming_webhook(

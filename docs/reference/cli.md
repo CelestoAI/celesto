@@ -189,6 +189,9 @@ Checks:      https://github.com/acme/api/commit/22222222222222222222222222222222
 This describes the CI checks GitHub reports for this commit. It does not show that the commit was deployed.
 ```
 
+Each required check's note, and each other note its results carry (a matrix's
+earlier failure, say), prints once as `Note on NAME: ...`.
+
 The command exits 0 only for `passed`. Every other answer exits 1 and names the
 reason:
 
@@ -348,7 +351,9 @@ reason:
   all passing (each status given and not listed is one, even when several
   share a link and state), with the required check runs not listed among those left out
   that aren't statuses, and enough check runs left out for every attempt of
-  those and one for each other check left out that isn't a status. It must
+  those and one for each other check left out that isn't a status (exactly
+  their attempts when every check left out that isn't a status is a required
+  one, unless one of them is a matrix as above). It must
   name the branch whose rules it read, each check's
   rule source must be one of those rules, its `incomplete` list must be
   empty, and its `permission` null. Its links
@@ -358,13 +363,14 @@ reason:
   that the backend would hide as a possible credential (a parameter name such
   as `token=`, a word naming one, split at marks and capitals, such as
   `access_token/`, `auth:bearer:` or `apiKey`, a value shaped like a JSON web
-  token or a GitHub, GitLab, Slack, AWS, Google, npm, PyPI, Stripe,
+  token or a GitHub, GitLab, Slack (an app-level `xapp-` token too), AWS, Google, npm, PyPI, Stripe,
   Atlassian, CircleCI or Buildkite token, a
   nested link's user info such as `//robot@` or `robot:hunter2@`, or a
   backslash), no `.` or `..` segment, which a browser resolves to another
   path, nor a link to an incoming webhook (Slack, GovSlack, Zapier,
   Microsoft Teams or Discord), or naming one in its path, such as a CI
-  server's redirect (also after a dotted segment such as `/v1.2/`), which lets
+  server's redirect (also after a dotted segment such as `/v1.2/`, or with a
+  trailing dot such as `discord.com.`), which lets
   anyone post with the link alone; a `--sha`
   answer must name no pull request, and all its text
   must be Unicode. Any other answer, or one nested too deep to read, is

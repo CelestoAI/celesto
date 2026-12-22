@@ -1136,11 +1136,12 @@ _STATUS_LINK = re.compile(
 _DOT_SEGMENT = re.compile(r"(?:^|/)\.\.?(?:/|$)")
 _WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com", "hooks.zapier.com"})
 _DISCORD_WEBHOOK = re.compile(r"/api(?:/v[0-9]+)?/webhooks(?:/|$)", re.IGNORECASE)
-# A host name inside a path, from the start of a name (never mid-word), with the path after it.
+# A host name inside a path, from the start of a name (never mid-word), with the path after it;
+# a trailing dot ("discord.com.", the same host) is dropped.
 # Read ahead without taking it, so a dotted path segment before a host ("/v1.2/go/https://...")
 # never hides it.
 _NESTED_HOST = re.compile(
-    r"(?<![A-Za-z0-9-])(?=([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::[0-9]*)?(/[^?#]*)?)"
+    r"(?<![A-Za-z0-9-])(?=([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\.*(?::[0-9]*)?(/[^?#]*)?)"
 )
 _WEBHOOK_PATHS = {
     "outlook.office.com": re.compile(r"/webhook(?:/|$)", re.IGNORECASE),
@@ -1163,7 +1164,7 @@ _SECRET_VALUE = re.compile(
     r"eyJ[\w-]*\.[\w-]+\."
     r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}"
     r"|gl(?:pat|oas|dt|rt|rtr|cbt|ptt|ft|imt|agent|soat|ffct|wt)-[\w-]{20,}"
-    r"|xox[abeoprs]-[\w-]{10,}"
+    r"|xox[abeoprs]-[\w-]{10,}|xapp-[\w-]{10,}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
     r"|AIza[\w-]{35}"
     r"|npm_[A-Za-z0-9]{36}"
@@ -1278,7 +1279,7 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
     left_out = _results_listed(checks, required)
     if left_out is None:
         return False
-    contexts, runs, statuses = left_out
+    contexts, runs, statuses, elastic = left_out
     # The required checks' results not listed are among the checks left out, all passed; checks
     # are listed required first, so with one left out every listed check is required.
     if contexts > min(omitted, numbers["passed"] - tally["passed"]) or (
@@ -1293,15 +1294,20 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
         return False
     if runs + (omitted - left_statuses) - (contexts - statuses) > left_runs:
         return False
+    # When every check left out that isn't a status is a required one, its check runs are exactly
+    # its results' runs, unless one of them is a matrix that may have run more often.
+    if not elastic and omitted - left_statuses == contexts - statuses and runs != left_runs:
+        return False
     # A status left out is one check left out; any other check left out ran at least once.
     if left_statuses > omitted or (left_runs and left_statuses == omitted):
         return False
     return _rules_agree(checks, required, omitted) and _sources_agree(data, required)
 
 
-def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, int] | None:
-    """How many checks the required checks' results came from are left out of the list, and their
-    check runs and statuses; None when the results and the checks listed disagree.
+def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, int, bool] | None:
+    """How many checks the required checks' results came from are left out of the list, their
+    check runs and statuses, and whether one left out may have run more often than its results say
+    (a matrix, as below); None when the results and the checks listed disagree.
 
     A check run's check is its name and app; each result links its own run, which belongs to no
     other check, listed or not, and every required check that counts a check gives it the same
@@ -1394,6 +1400,7 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
         )
         left_statuses += (given - shown).total()
     left_runs = left_attempts = 0
+    elastic = False
     for key, results in run_results.items():
         # A check's runs all come from one app: GitHub gives each check suite one.
         if len({result.get("app") for result in results.values()} - {None}) > 1:
@@ -1403,6 +1410,11 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
         if check is None:
             left_runs += 1
             left_attempts += ran
+            # Like a listed check (below): only a GitHub Actions matrix may have run more often.
+            elastic = elastic or (
+                all(_actions_result(result) for result in results.values())
+                and sum(result["attempts"] == 1 for result in results.values()) >= 2
+            )
             continue
         newest = results[max(results)]
         if ran > check["attempts"] or any(
@@ -1438,7 +1450,7 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
             return None
     if listed_runs.keys() - run_results.keys():
         return None
-    return left_runs + left_statuses, left_attempts, left_statuses
+    return left_runs + left_statuses, left_attempts, left_statuses, elastic
 
 
 def _rules_agree(checks: list[Any], required: list[Any], omitted: int) -> bool:
@@ -2108,8 +2120,16 @@ def _print_status(data: dict[str, Any], summary: str) -> None:
                 ).rstrip()
             )
         for entry in required:
-            if entry.get("note"):
-                print(f"Note on {_plain(entry.get('name'))}: {_plain(entry['note'])}")
+            # The check's note, then each other note its results carry once: a matrix's earlier
+            # failure, say, is in its results' note only.
+            notes = [entry.get("note")]
+            notes += [
+                result.get("note")
+                for result in entry.get("results") or []
+                if isinstance(result, dict)
+            ]
+            for note in dict.fromkeys(_plain(note) for note in notes if note):
+                print(f"Note on {_plain(entry.get('name'))}: {note}")
     for warning in data.get("warnings") or []:
         print(f"Warning: {_plain(warning)}")
     links = data.get("links") or {}
