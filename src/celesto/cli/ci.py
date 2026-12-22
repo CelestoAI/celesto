@@ -125,7 +125,8 @@ class _Connection:
             )
         try:
             body = response.json()
-        except ValueError:
+        except (ValueError, RecursionError):
+            # Not JSON, or JSON nested deeper than Python reads.
             body = None
         items = body.get(list_field) if isinstance(body, dict) and list_field else None
         if not isinstance(body, dict) or (
@@ -1016,7 +1017,9 @@ _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _OUTCOMES = ("passed", "failed", "pending", "unknown")
 # The backend lists at most this many checks, required ones first, and counts the rest left out.
 _MAX_LISTED_CHECKS = 100
-_RULESET_SOURCE = re.compile(r"ruleset ([1-9][0-9]*)")
+_RULESET_SOURCE = re.compile(r"ruleset ([1-9][0-9]{0,18})")
+# A commit status link as the backend shows it: https, no user info, only a numeric build id kept.
+_STATUS_LINK = re.compile(r"https://[a-z0-9.-]+(:[0-9]{1,5})?/[!-~]*")
 
 
 def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
@@ -1024,11 +1027,12 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
 
     A listed check is marked required exactly when a required check counts it
     (its name, and its app when the rule names one), and then passed by its
-    own evidence; the required ones come first. Every required check is among
-    them, unless a full list of required checks left some out. The counts are
-    at least what is listed, by outcome and by kind, exactly so when nothing
-    was left out, with at least one check passing; and every required check
-    comes from a ruleset or the branch protection the rules name.
+    own evidence; the required ones come first. Each is one a required
+    check's results came from, and every result's check is listed unless the
+    full list left it out. The counts are at least what is listed, by outcome
+    and by kind, exactly so when nothing was left out, with at least one check
+    passing and room for the required checks left out; and every required
+    check comes from a ruleset or the branch protection the rules name.
     """
     checks, counts, omitted = data.get("checks"), data.get("counts"), data.get("checks_omitted")
     if not isinstance(checks, list) or not isinstance(counts, dict) or type(omitted) is not int:
@@ -1050,6 +1054,8 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             or type(attempts) is not int
             or not 1 <= attempts <= (1 if check["kind"] == "status" else attempts)
             or type(check.get("required")) is not bool
+            or not isinstance(check.get("name"), str)
+            or not _app_id_ok(check.get("app_id"))
         ):
             return False
         counted = any(_counts_for(entry, check) for entry in required)
@@ -1075,13 +1081,85 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
     for key, value in shown.items():
         if numbers[key] < value or (not omitted and numbers[key] != value):
             return False
-    every = not omitted or not all(marked)
-    if every and not all(
-        any(check["required"] and _counts_for(entry, check) for check in checks)
-        for entry in required
-    ):
+    # Every check left out has a check run or a status of its own.
+    left_runs, left_statuses = (
+        numbers["check_runs"] - kinds["check_run"],
+        numbers["statuses"] - kinds["status"],
+    )
+    if left_runs + left_statuses < omitted:
+        return False
+    left_out = _results_listed(checks, required)
+    if left_out is None:
+        return False
+    contexts, runs, statuses = left_out
+    # The required checks' results not listed are among the checks left out, all passed.
+    if contexts > min(omitted, numbers["passed"] - tally["passed"]):
+        return False
+    if runs > left_runs or statuses > left_statuses:
         return False
     return _sources_agree(data, required)
+
+
+def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, int] | None:
+    """How many checks the required checks' results came from are left out of the list, and their
+    check runs and statuses; None when the results and the checks marked required disagree.
+
+    A check run's check is its name and app: listed, its link is its newest result's (each result
+    links its own run), and it ran at least as often as its results say. A status is its own check.
+    Every check marked required is one some result came from, and no check run is listed twice.
+    """
+    listed_runs: dict[tuple[str, Any], dict[str, Any]] = {}
+    listed_statuses: list[dict[str, Any]] = []
+    links = [check["url"] for check in checks if check["kind"] == "check_run"]
+    if len(set(links)) != len(links):
+        return None
+    for check in checks:
+        if not check["required"]:
+            continue
+        if check["kind"] == "status":
+            listed_statuses.append(check)
+        elif (check["name"], check["app_id"]) in listed_runs:
+            return None
+        else:
+            listed_runs[(check["name"], check["app_id"])] = check
+    run_results: dict[tuple[str, Any], dict[Any, int]] = {}
+    matched_statuses: set[int] = set()
+    left_statuses = 0
+    for entry in required:
+        for result in entry["results"]:
+            attempts = result.get("attempts")
+            if type(attempts) is not int or attempts < 1 or not _app_id_ok(result.get("app_id")):
+                return None
+            if result.get("kind") == "status":
+                same = [
+                    index
+                    for index, check in enumerate(listed_statuses)
+                    if check["name"].lower() == entry["name"][:255].lower()
+                    and all(check.get(key) == result.get(key) for key in ("url", "status"))
+                ]
+                matched_statuses.update(same)
+                left_statuses += not same
+            else:
+                key = (entry["name"][:255], result.get("app_id"))
+                run_results.setdefault(key, {})[result.get("url")] = attempts
+    if len(matched_statuses) != len(listed_statuses):
+        return None
+    left_runs = left_attempts = 0
+    for key, by_link in run_results.items():
+        check = listed_runs.get(key)
+        if check is None:
+            left_runs += 1
+            left_attempts += sum(by_link.values())
+        elif check["url"] not in by_link or sum(by_link.values()) > check["attempts"]:
+            return None
+    if listed_runs.keys() - run_results.keys():
+        return None
+    return left_runs + left_statuses, left_attempts, left_statuses
+
+
+def _app_id_ok(app_id: Any) -> bool:
+    """An app id as the backend gives it: a number of 1 or more, or null for none or any."""
+    return app_id is None or (type(app_id) is int and app_id >= 1)
 
 
 def _maybe_from(entry: dict[str, Any], check: dict[str, Any]) -> bool:
@@ -1099,7 +1177,11 @@ def _sources_agree(data: dict[str, Any], required: list[Any]) -> bool:
     """Each required check comes from a ruleset or the classic branch protection the rules name."""
     rules: dict[str, Any] = data["rules"] if isinstance(data.get("rules"), dict) else {}
     rulesets, protected = rules.get("rulesets"), rules.get("branch_protection")
-    if not isinstance(rulesets, list) or type(protected) is not bool:
+    if (
+        not isinstance(rulesets, list)
+        or not all(type(ruleset) is int and ruleset >= 1 for ruleset in rulesets)
+        or type(protected) is not bool
+    ):
         return False
     for entry in required:
         sources = entry.get("sources")
@@ -1124,7 +1206,10 @@ def _links_agree(data: dict[str, Any], repository: str) -> bool:
         return False
     for key, path in (("commit", f"/commit/{resolved}"), ("checks", f"/commit/{resolved}/checks")):
         link = links[key]
-        if link is not None and not (
+        # Both links exactly when a commit was resolved.
+        if resolved is None and link is None:
+            continue
+        if not (
             isinstance(resolved, str) and isinstance(link, str) and link.lower() == page + path
         ):
             return False
@@ -1149,11 +1234,24 @@ def _links_agree(data: dict[str, Any], repository: str) -> bool:
     listed: list[Any] = data["checks"] if isinstance(data.get("checks"), list) else []
     return all(
         not isinstance(item, dict)
-        or item.get("kind") != "check_run"
-        or item.get("url") is None
-        or (isinstance(item["url"], str) and run_page.fullmatch(item["url"].lower()) is not None)
+        or (
+            isinstance(item.get("url"), str) and run_page.fullmatch(item["url"].lower()) is not None
+            if item.get("kind") == "check_run"
+            else _status_link(item.get("url"))
+        )
         for item in [*results, *listed]
     )
+
+
+def _status_link(url: Any) -> bool:
+    """A commit status's link as the backend shows it, or none: https without user info, a query
+    of only a numeric `buildId`, and no fragment."""
+    if url is None:
+        return True
+    if not isinstance(url, str) or _STATUS_LINK.fullmatch(url) is None or "#" in url:
+        return False
+    _, _, query = url.partition("?")
+    return query == "" or re.fullmatch(r"buildId=[0-9]{1,20}", query) is not None
 
 
 def _unicode(value: Any) -> bool:

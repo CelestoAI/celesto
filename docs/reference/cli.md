@@ -267,8 +267,9 @@ reason:
   Rate limits (`rate_limited`, `github_rate_limited`) print the same command
   with when to run it again. So does `github_quota_reserved`: Celesto keeps
   half of this hour's GitHub requests for Celesto CI for your CI runners,
-  which use the same limit, counts every request any answer sends, and stops
-  reading before it would spend one of them.
+  which use the same limit, counts every request any answer sends (and ones
+  still on their way to GitHub), and stops reading before it would spend one
+  of them.
 - The CLI accepts `passed` only when every required check is named and its
   results show it passed: a finished check run that ended success, neutral or
   skipped, or a commit status in state success (for a check required from one
@@ -277,14 +278,20 @@ reason:
   The answer must mark required exactly the checks a required check counts
   (same name, and the rule's app when it names one), list them first, and
   each must have passed by its own status and conclusion; a status or a check
-  run without an app id carrying a pinned check's name must pass too. Every
-  required check must be among them unless the answer left checks out, which
-  it may do only after listing 100. Its counts, in all and by outcome and
-  kind, must match the checks it lists (be no lower when it left some out),
-  with at least one passing. It must name the branch whose rules it read, and
-  each check's rule source must be one of those rules. Its links must be
-  GitHub's pages for this repository and commit, a `--sha` answer must name
-  no pull request, and all its text must be Unicode. Any other answer is
+  run without an app id carrying a pinned check's name must pass too. Each
+  check marked required must be one the required checks' results came from
+  (a check run's link is its newest result's, and it ran at least as often as
+  they say), no check run is listed twice, and every result's check is listed
+  unless the answer left checks out, which it may do only after listing 100.
+  Its counts, in all and by outcome and kind, must match the checks it lists
+  (be no lower when it left some out), with at least one passing, a check run
+  or status for each check left out, and room among them for the required
+  checks not listed, all passing. It must name the branch whose rules it
+  read, and each check's rule source must be one of those rules. Its links
+  must be GitHub's pages for this repository and commit (a check run always
+  has one), a status link must be https with no query but a numeric
+  `buildId`, a `--sha` answer must name no pull request, and all its text
+  must be Unicode. Any other answer, or one nested too deep to read, is
   `cloud_invalid_response`.
 
 The repository must run on Celesto CI for your organization; others answer

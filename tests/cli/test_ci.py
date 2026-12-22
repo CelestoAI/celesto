@@ -14,6 +14,7 @@ Ways it can go wrong, each covered below:
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
@@ -1791,18 +1792,24 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
         )
     # A check required from any app may pass on a commit status; one required from an app may not,
     # since GitHub doesn't say which app posted a status.
-    status_pass = {
+    status_pass: dict[str, Any] = {
         **shown,
         "kind": "status",
         "app_id": None,
         "app": None,
         "status": "success",
         "conclusion": None,
+        "url": "https://ci.example.com/tests/2222222",
+        "attempts": 1,
+        "earlier": [],
     }
     by_status = {**tests, "results": [status_pass]}
     assert refused({**PASSED, "required": [by_status, PASSED["required"][1]]}, *exact)
-    any_app = {**by_status, "app_id": None}
-    backend.serve(STATUS, {**PASSED, "required": [any_app, PASSED["required"][1]]})
+    any_app = [{**by_status, "app_id": None}, PASSED["required"][1]]
+    listed_any = _listed(any_app)
+    backend.serve(
+        STATUS, {**PASSED, "required": any_app, "checks": listed_any, "counts": _counts(listed_any)}
+    )
     assert run("status", "--repo", "acme/api", *exact).exit_code == 0
     # A check run from another app, or one that doesn't name its app, can't pass a pinned check.
     for app in (999, None, "15368"):
@@ -1836,7 +1843,16 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     ):
         assert refused({**PASSED, "checks": checks, "counts": counted}, *exact), (checks, counted)
     # The backend lists 100 checks, required ones first, and counts the ones it left out.
-    pad = [{**listed, "name": f"docs-{n}", "app_id": 999, "required": False} for n in range(98)]
+    pad = [
+        {
+            **listed,
+            "name": f"docs-{n}",
+            "app_id": 999,
+            "required": False,
+            "url": f"{CHECKS_URL}{200 + n}",
+        }
+        for n in range(98)
+    ]
     full = [listed, built, *pad]
 
     def left_out(checks: list[dict[str, Any]], **changed: int) -> dict[str, Any]:
@@ -1882,7 +1898,7 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
     assert refused(_answer("passed", POST_MERGE, "All 3 passed.", contradicted), *exact)
     # A failing check no rule requires doesn't contradict a pass; checks left out of the list count.
     optional = {**listed, "name": "docs", "outcome": "failed", "conclusion": "failure"}
-    optional["required"] = False
+    optional.update(required=False, url=f"{CHECKS_URL}99")
     with_optional = [listed, built, optional]
     backend.serve(STATUS, {**PASSED, "checks": with_optional, "counts": _counts(with_optional)})
     assert run("status", "--repo", "acme/api", *exact).exit_code == 0
@@ -1893,6 +1909,145 @@ def test_status_refuses_a_pass_without_passing_required_checks_or_asked_rules(
         unnamed = {**PASSED, "required": [entry, PASSED["required"][1]]}
         assert refused(unnamed, *exact), entry
     assert refused({**PASSED, "rules": {**PASSED["rules"], "branch": "  "}}, *exact)
+
+
+def _contradicted(mode: str) -> dict[str, Any]:
+    """PASSED with its required results and listed checks made to disagree in one way."""
+    data = copy.deepcopy(PASSED)
+    listed, entry = data["checks"][0], data["required"][0]
+    result = entry["results"][0]
+    as_status: dict[str, Any] = {
+        "kind": "status",
+        "status": "success",
+        "conclusion": None,
+        "app": None,
+        "app_id": None,
+        "attempts": 1,
+        "earlier": [],
+    }
+    if mode == "listed link of another run":
+        listed["url"] = f"{CHECKS_URL}99"
+    elif mode == "same run listed again, failing":
+        data["checks"].append({**listed, "name": "docs", "required": False, "outcome": "failed"})
+        data["checks"][-1]["conclusion"] = "failure"
+    elif mode == "status result for a listed check run":
+        entry["app_id"] = None
+        result.update(as_status, url="https://ci.example.com/build/7")
+    elif mode == "more attempts than the check ran":
+        result.update(attempts=12, earlier=["failure"] * 11)
+    elif mode == "app id as text":
+        failing = {**listed, "app_id": "15368", "required": False, "outcome": "failed"}
+        data["checks"].append({**failing, "conclusion": "failure", "url": f"{CHECKS_URL}99"})
+    elif mode == "no links":
+        listed["url"] = result["url"] = data["links"]["checks"] = data["links"]["commit"] = None
+    elif mode == "no commit links":
+        data["links"]["checks"] = data["links"]["commit"] = None
+    elif mode == "check run marked required that no result came from":
+        entry["app_id"] = None
+        data["checks"].insert(
+            1, {**listed, "app_id": 999, "app": "other", "url": f"{CHECKS_URL}99"}
+        )
+    elif mode == "status marked required that no result came from":
+        entry["app_id"] = None
+        data["checks"].insert(
+            1, {**listed, **as_status, "url": "https://ci.example.com/tests/2222222"}
+        )
+    elif mode == "status link with a query":
+        entry["app_id"] = None
+        for item in (result, listed):
+            item.update(as_status, url="https://ci.example.com/show?token=bogus")
+    data["counts"] = _counts(data["checks"])
+    return data
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "listed link of another run",
+        "same run listed again, failing",
+        "status result for a listed check run",
+        "more attempts than the check ran",
+        "app id as text",
+        "no links",
+        "no commit links",
+        "check run marked required that no result came from",
+        "status marked required that no result came from",
+        "status link with a query",
+    ],
+)
+def test_status_refuses_a_pass_whose_results_and_listed_checks_disagree(
+    backend: Backend, run: Runner, mode: str
+) -> None:
+    backend.serve(STATUS, _contradicted(mode))
+    result = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
+    assert (result.exit_code, _error(result)) == (1, INVALID_RESPONSE), mode
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "no run for the check left out",
+        "a status, not a run, for the check left out",
+        "no run for an optional check left out",
+        "two required checks left out",
+        "failure left out",
+    ],
+)
+def test_status_refuses_a_pass_whose_checks_left_out_cant_hold_its_required_checks(
+    backend: Backend, run: Runner, mode: str
+) -> None:
+    """100 checks listed, every one required and passing, and one left out: it must have a run or
+    status of its own, and can hold one passing required check not listed, not two or a failure."""
+    data = copy.deepcopy(PASSED)
+    for n in range(98):
+        rule = _required(f"build-{n}", "passed", "success", n + 100)
+        data["required"].append(rule)
+        data["checks"].append(
+            {**data["checks"][1], "name": rule["name"], "url": f"{CHECKS_URL}{n + 100}"}
+        )
+    data["checks_omitted"] = 1
+    data["counts"] = counts = _counts(data["checks"])
+    counts["contexts"] += 1
+    counts["passed"] += 1
+    counts["check_runs"] += 1
+    data["required"].append(_required("security", "passed", "success", 211))
+    backend.serve(STATUS, data)
+    assert run("status", "--repo", "acme/api", "--sha", POST_MERGE).exit_code == 0
+    if mode == "no run for the check left out":
+        counts["check_runs"] -= 1
+    elif mode == "a status, not a run, for the check left out":
+        counts["check_runs"] -= 1
+        counts["statuses"] += 1
+    elif mode == "no run for an optional check left out":
+        data["required"].pop()
+        backend.serve(STATUS, data)
+        assert run("status", "--repo", "acme/api", "--sha", POST_MERGE).exit_code == 0
+        counts["check_runs"] -= 1
+    elif mode == "two required checks left out":
+        data["required"].append(_required("security-2", "passed", "success", 212))
+    else:
+        counts.update(passed=counts["passed"] - 1, failed=1)
+    backend.serve(STATUS, data)
+    result = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
+    assert (result.exit_code, _error(result)) == (1, INVALID_RESPONSE), mode
+
+
+def test_status_refuses_rules_and_bodies_it_cant_read_without_crashing(
+    backend: Backend, run: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for sources, rulesets in ((["ruleset 1"], [True]), (["ruleset " + "9" * 5000], [77])):
+        data = copy.deepcopy(PASSED)
+        data["rules"]["rulesets"] = rulesets
+        for entry in data["required"]:
+            entry["sources"] = sources
+        backend.serve(STATUS, data)
+        result = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
+        assert (result.exit_code, _error(result)) == (1, INVALID_RESPONSE), sources[0][:20]
+    # JSON nested deeper than Python reads.
+    deep = b'{"extra":' + b"[" * 100000 + b"0" + b"]" * 100000 + b"}"
+    monkeypatch.setattr(httpx.Client, "request", lambda *_, **__: httpx.Response(200, content=deep))
+    result = run("status", "--repo", "acme/api", "--sha", POST_MERGE, "--json")
+    assert (result.exit_code, _error(result)) == (1, INVALID_RESPONSE)
 
 
 def test_status_retry_asks_about_the_same_commit_and_rules(backend: Backend, run: Runner) -> None:

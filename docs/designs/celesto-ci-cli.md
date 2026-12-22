@@ -398,10 +398,15 @@ memory, sticky disks, cross-job log search.
   blank; exactly the checks a required check counts (name, and app when
   pinned) are marked required in `checks`, listed first, and passed by their
   own evidence, as must any status or app-less check run carrying a pinned
-  check's name; every required check is among them unless checks were left
-  out, which only a full list of 100 may do; the counts in all, by outcome
-  and by kind match the checks listed (no lower when some were left out),
-  with at least one passing; each check's rule source is one of the rules
+  check's name; each check marked required is one the required checks'
+  results came from (a check run linking its newest result, having run at
+  least as often as they say), no check run is listed twice, and every
+  result's check is listed unless checks were left out, which only a full
+  list of 100 may do; the counts in all, by outcome and by kind match the
+  checks listed (no lower when some were left out), with at least one
+  passing, a run or status for each check left out, and room among them for
+  the required checks not listed, all passing; a status link is https with
+  no query but a numeric `buildId`, and a check run always has its link; each check's rule source is one of the rules
   read; the links are this repository's and commit's own GitHub pages; a
   `--sha` answer names no pull request; and all its text is Unicode.
   `indeterminate`, like `pending`,
