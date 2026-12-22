@@ -379,7 +379,7 @@ def billing_auto_topup(json_output: bool) -> int:
 
 @cli.group(context_settings=CONTEXT_SETTINGS)
 def ci() -> None:
-    """See your Celesto CI jobs, their logs, machine sizes and billed usage."""
+    """See Celesto CI jobs and logs, whether a commit passed, machine sizes and billed usage."""
 
 
 def _at_most(limit: int) -> Any:
@@ -515,6 +515,113 @@ def ci_usage(from_day: date | None, to_day: date | None, json_output: bool) -> A
     from celesto.cli import ci as handlers
 
     return handlers.run_usage(from_day=from_day, to_day=to_day, json_output=json_output)
+
+
+def _check_repository(_ctx: click.Context, param: click.Parameter, value: str) -> str:
+    owner, _, name = value.partition("/")
+    if not all(
+        part
+        and len(part) <= 100
+        and part not in {".", ".."}
+        and all(c.isascii() and (c.isalnum() or c in "-_.") for c in part)
+        for part in (owner, name)
+    ):
+        raise click.BadParameter("--repo must be OWNER/REPO, for example acme/api.", param=param)
+    return value
+
+
+def _check_sha(_ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    if value is None:
+        return None
+    if len(value) != 40 or not all(c in "0123456789abcdefABCDEF" for c in value):
+        raise click.BadParameter(
+            "--sha must be the full 40-character commit SHA, not a branch, tag or short SHA. "
+            "Run 'git rev-parse <ref>' to get it.",
+            param=param,
+        )
+    return value.lower()
+
+
+def _check_branch(ctx: click.Context, param: click.Parameter, value: str | None) -> str | None:
+    """Exactly the branch names the backend accepts: ones Git accepts, at most 255 bytes."""
+    from celesto.cli import ci as handlers
+
+    if value is not None and not handlers._valid_branch(value):
+        raise click.BadParameter(
+            "--branch needs a branch name Git accepts, at most 255 bytes, for example main or "
+            "release/v2. Run 'git branch --all' to see your branches, or leave --branch out to "
+            "use the default rules.",
+            param=param,
+        )
+    return value
+
+
+@ci.command("status")
+@click.option(
+    "--repo",
+    "repository",
+    required=True,
+    callback=_check_repository,
+    help="The repository, as OWNER/REPO.",
+)
+@click.option(
+    "--sha", default=None, callback=_check_sha, help="The full 40-character commit SHA to check."
+)
+@click.option(
+    "--pr",
+    "pull_request",
+    type=click.IntRange(1, 2**31 - 1),
+    default=None,
+    help="Instead of --sha: a pull request, resolved to one commit by --target.",
+)
+@click.option(
+    "--target",
+    type=click.Choice(["head", "merged"]),
+    default=None,
+    help="With --pr: head (its current head commit) or merged (the commit its merge created).",
+)
+@click.option(
+    "--branch",
+    default=None,
+    callback=_check_branch,
+    help="Branch whose required checks apply. Defaults to the PR's base or the default branch.",
+)
+@json_option
+def ci_status(
+    repository: str,
+    sha: str | None,
+    pull_request: int | None,
+    target: str | None,
+    branch: str | None,
+    json_output: bool,
+) -> Any:
+    """Say whether CI passed for one exact commit.
+
+    Reads the branch's required checks from GitHub for that commit only. Exits 0
+    only when every required check passed. CI status does not show that a
+    commit was deployed.
+    """
+    if (sha is None) == (pull_request is None):
+        raise click.UsageError("Give either --sha SHA or --pr NUMBER --target head|merged.")
+    if pull_request is not None and target is None:
+        raise click.UsageError(
+            "--pr needs --target head (its head commit) or --target merged (its merge commit)."
+        )
+    if sha is not None and target is not None:
+        raise click.UsageError(
+            "--target only applies with --pr; --sha is already one exact commit."
+        )
+    _before_command(json_output=json_output)
+    from celesto.cli import ci as handlers
+
+    return handlers.run_status(
+        repository=repository,
+        sha=sha,
+        pull_request=pull_request,
+        target=target,
+        branch=branch,
+        json_output=json_output,
+    )
 
 
 @ci.group("runners", context_settings=CONTEXT_SETTINGS)

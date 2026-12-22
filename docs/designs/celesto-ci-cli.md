@@ -240,7 +240,8 @@ memory, sticky disks, cross-job log search.
   - 502, `github_unavailable`: "GitHub is unavailable right now. Retry in a
     minute."
   - transport failure, `cloud_transport_error`: "Could not reach Celesto
-    (<error type>). Check your connection and retry."
+    (<error type>). Check your connection and retry." For `ci status`: "...
+    Check your connection, then run '<the same command>' again."
   - unreadable body, `cloud_invalid_response`: "Celesto returned an invalid
     response. Retry, or run 'celesto update' if it keeps happening."
   - any other status, `http_<status>`: "Celesto CI returned HTTP <status>.
@@ -325,6 +326,160 @@ memory, sticky disks, cross-job log search.
   the hint with filters, and for usage errors through `main`.
 - Acceptance: the live check re-run against production.
 
+### D-20: `celesto ci status` says whether CI passed for one exact commit
+
+- Why: Celesto's MCP connector could not read CI jobs, and the PR tools showed
+  checks for the pre-merge commit, so a release check could not answer "did CI
+  pass for the commit we ship?" (user request, 2026-12-21). D-01's non-goals
+  still hold: this is no new job list.
+- Rejected: reading the PR's checks (they describe the head or GitHub's test
+  merge commit, not the release commit); `ci jobs list` filtered by SHA (Celesto
+  only knows jobs that ran on Celesto, not the branch's required checks).
+- Implementation: backend route `GET /v1/integrations/github/actions/commit-status`
+  and hosted MCP tool `ci_commit_status` (CelestoAI/backend#1835) share one service
+  (`backend/src/celesto_cloud_core/services/github_commit_ci_status.py`).
+  The CLI command is `celesto ci status --repo OWNER/REPO --sha SHA`
+  (`src/celesto/cli/ci.py`, `run_status`), human by default, `--json` for the
+  backend's answer in `data`.
+- Tests: `tests/cli/test_ci.py` (`test_status_*`); backend
+  `tests/e2e/test_ci_commit_status.py`.
+- Acceptance: A-06, A-07.
+
+### D-21: Only a full SHA, and an answer about exactly that SHA, can pass
+
+- Why: GitHub's check-runs endpoint also accepts branch names and short SHAs,
+  which can move or become ambiguous between the check and the release.
+- Implementation: `--sha` must be 40 hex characters (lowercased); branch names
+  and short SHAs are usage errors that make no request. The CLI rejects an
+  answer whose `sha` differs from `--sha` as an invalid response. The backend
+  ignores check runs GitHub lists for another commit and never falls back to a
+  PR head, test merge commit or branch.
+- Tests: usage-error and other-commit CLI tests; backend pre/post-merge test.
+
+### D-22: Six verdicts; exit 0 only for `passed`
+
+- Why: "no checks" or "checks unreadable" must not read as success.
+- Implementation: `passed`, `failed`, `pending`, `no_run`, `permission_denied`,
+  `indeterminate`. GitHub's rules apply: success, neutral and skipped pass
+  (with warnings); an Actions check (app id 15368) counts only from its
+  workflow's latest run (highest run number) and from events GitHub accepts
+  for required checks; within one workflow run the latest run attempt counts
+  (read from the Actions job of that workflow run) when it reran every job of
+  that name, and two jobs with one name, runs Celesto can't order, the
+  same check in separate workflow runs that disagree, or a finished workflow
+  run whose latest attempt's job list (carried-over jobs included) the check
+  runs don't all match yet, or whose other check runs aren't shown to be
+  earlier attempts' jobs of the same name and result (or no jobs at all), or
+  whose latest attempt doesn't show a later job for every earlier job of a
+  name, are unknown, as is any required
+  check it may hold (any name when its list can't be read or trusted, or the
+  workflow runs are unavailable or keep changing; when GitHub refuses to list
+  them, a check GitHub Actions may report that didn't fail is
+  `permission_denied`, needing `actions:read`); a check run from a newer attempt, a
+  workflow run that is running a rerun, or a running or newer run that hasn't
+  reported a check yet, is pending; an app-specific rule counts
+  only that app's runs, but a failing same-name status makes it unknown; an
+  any-source rule needs every check run and status of that name to pass. No
+  required checks, a check that never reported while nothing runs, or
+  incomplete evidence (including a failure a run Celesto didn't read may have
+  replaced) is `indeterminate`. JSON sets `error.code` to
+  `ci_<verdict>` for every non-passing answer; `pending` adds the command to
+  ask again about the same commit and rules. A closed reader never turns a
+  non-passing answer into exit 0. The CLI accepts an answer only when it
+  echoes the request made, for the requested repository, source, commit and
+  `--branch` rules (and, for `--pr`,
+  that pull request's own full head or merge commit, merged for `merged`,
+  with its base branch's rules unless `--branch` was given), and a `passed`
+  answer only when the rules were read for a named branch, chosen for the
+  reason the request implies (`requested` with `--branch`, else the pull
+  request's base or the default branch), and every required check it lists
+  passed in every result, each backed by its own evidence (a completed check
+  run with a passing conclusion, or a commit status in state success; only
+  check runs naming that app's id for a check required from one app), and
+  every required check is
+  named, gives its app id (null for any app), the answer's `incomplete` list
+  is empty and its `permission` null, and each required check run names its
+  app (id or name) and not two (GitHub Actions' id 15368 with another name,
+  or another id with `github-actions`), every app name is a GitHub app slug,
+  a check run's results name its listed check's app, and one check's runs
+  name one app; exactly the checks a required check counts (name, and app when
+  pinned) are marked required in `checks`, listed first, and passed by their
+  own evidence, as must any status or app-less check run carrying a pinned
+  check's name, and no check run naming two apps that may be the pinned one
+  (its id, or GitHub Actions on either side) carries it; each required check gives exactly the
+  results it counts of all the answer shows, once each (every check run of
+  its name, and app when pinned, that any required or listed check shows, and
+  for an any-app rule the same statuses as every rule of its name ignoring
+  case, including every status listed with that name, exactly those when none
+  were left out); each check marked required is one the required checks'
+  results came from (a check run with its newest result's link, status and
+  conclusion, the highest run ID, having run at least as often as they say,
+  and exactly as often with the same earlier results when it has one
+  result), each check lists one earlier result per run before its newest,
+  holding its other results' earlier results and how each ended, each
+  result's run belongs to one check only (listed or not), two required
+  checks counting one check give it the same runs, a result ran once more
+  than its earlier results and a status once, no check run is listed twice,
+  no name is longer than 255 characters, and every result's check is listed
+  unless checks were left out, which only a full list of 100 may do, all
+  marked required when a required check is left out; the counts in all, by
+  outcome and by kind match the checks listed (no lower when some were left
+  out), with at least one passing, a run for each check left out that isn't
+  a status (no more statuses than checks left out), and room among them for
+  the required checks not listed, all passing (each status given and not
+  listed is one, even when several share a link), with the required check runs
+  not listed among the checks left out that aren't statuses, and enough runs
+  left out for every attempt of those plus one for each other check left out
+  that isn't a status; a status link is https with a
+  port of at most 65535, no query but a numeric `buildId`, and no possible
+  credential in its path (also percent-decoded; a parameter name, a word
+  naming one split at marks and capitals, a token-shaped value, a nested
+  link's user info such as `//robot@` or `robot:hunter2@`, or a backslash),
+  as the backend shows it,
+  and a check run always has its link; each check's rule source is one of the rules
+  read; the links are this repository's and commit's own GitHub pages; a
+  `--sha` answer names no pull request; and all its text is Unicode.
+  `indeterminate`, like `pending`,
+  prints the command to ask again, as do `github_timeout`, the backend's
+  own GitHub-outage 502 (`github_unavailable`), its 503s
+  (`github_rate_limited`, `github_quota_reserved`, and
+  `github_requests_uncounted` when it couldn't count its GitHub requests), and
+  a transport failure (`cloud_transport_error`); a terminal prints such an
+  error's command on a line of its own below it, unwrapped, and JSON keeps it
+  in the message. `--branch` takes only names
+  the backend takes (Git's, at most 255 bytes), and any answer naming another
+  (as its rules' branch or its pull request's base) is invalid, since the
+  command to ask again couldn't use it; that command
+  quotes the branch exactly, in JSON as it is and on a terminal in ANSI-C
+  quoting when it has a control character (`$'a\xc2\x85b'`). Pull
+  request numbers must be JSON integers: `true` is not pull request 1. Each
+  result of a check is printed with its own outcome and link.
+- Tests: one CLI test per non-passing verdict; backend rule tests.
+
+### D-23: `--pr` resolves to a named commit and needs a permission Celesto CI lacks
+
+- Why: a PR is a convenient handle, but its head and its merge commit are
+  different commits with different checks.
+- Implementation: `--pr N --target head|merged`; `merged` refuses an unmerged
+  PR with a recovery for `--target head`; GitHub's test merge commit is never
+  used. If the head moves during the read the answer stays about the commit read
+  and warns. Reading a PR needs Pull requests: read (or Contents: read), which
+  the Celesto CI App does not request, so on private repositories `--pr`
+  answers `permission_denied` naming `pull_requests:read`, with the `--sha`
+  command as recovery. Granting it is an operator decision outside this change.
+- Tests: PR target CLI test; backend PR head/merged/moving-head tests.
+
+### D-24: The CLI's API snapshot adds only the commit-status path
+
+- Why: re-exporting the backend's full schema would pull 53 unrelated new
+  paths into the generated client.
+- Implementation: `openapi/cloud.json` keeps the D-13 export and adds the one
+  path, copied from the backend branch's `app.openapi()`;
+  `openapi/SOURCE.md` records it. As in D-13, the CLI PR names the backend PR
+  and merges only after that backend deploys; it opens ready for review so
+  review bots run. A CLI released early answers `ci_status_unavailable` for
+  the missing route rather than a wrong verdict.
+
 ## Open questions
 
 (none)
@@ -399,4 +554,20 @@ backend's 403 body — D-03
   `celesto ci jobs list` and `--json`; then logs back in with the default key.
 - Expect: "This API key can't read CI jobs. Run 'celesto auth login' with your
   dashboard's default API key." in both outputs; non-zero exit.
+- Result: pending
+
+### A-06 (D-20, D-21, D-22): `celesto ci status` against the backend branch
+
+- Steps: run the backend branch's API on a local Postgres with GitHub replaced
+  by a local fake; run the installed `celesto ci status` and an MCP client's
+  `ci_commit_status` for a merge commit that passed and its PR head that failed.
+- Expect: opposite verdicts for the two SHAs, exit 0 only for the passing one,
+  the same answer from REST and MCP, and no request for any other commit.
+- Result: pending
+
+### A-07 (D-20): Released CLI against the deployed backend
+
+- Steps: after the backend deploys, `celesto ci status --repo CelestoAI/celesto --sha <a main commit>` with and without `--json`.
+- Expect: the required checks of `main`'s ruleset with links; exit 0 only when
+  they passed.
 - Result: pending
