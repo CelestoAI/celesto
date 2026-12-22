@@ -1102,8 +1102,19 @@ _HOST = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])
 # A commit status link as the backend shows it: https, a lowercase host and its port, a path and
 # only a numeric build id kept (the backend's `_url`).
 _STATUS_LINK = re.compile(
-    rf"https://{_HOST}(:(?P<port>[1-9][0-9]{{0,4}}))?(?P<path>/[^?#]*)(\?buildId=[0-9]{{1,20}})?"
+    rf"https://(?P<host>{_HOST})(:(?P<port>[1-9][0-9]{{0,4}}))?(?P<path>/[^?#]*)(\?buildId=[0-9]{{1,20}})?"
 )
+# Incoming webhooks, whose link alone lets anyone post, as the backend's `WEBHOOK_HOSTS` and
+# `WEBHOOK_PATHS`: Slack's and GovSlack's, Zapier's, Microsoft Teams' and Discord's.
+_WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com", "hooks.zapier.com"})
+_DISCORD_WEBHOOK = re.compile(r"/api(?:/v[0-9]+)?/webhooks(?:/|$)", re.IGNORECASE)
+_WEBHOOK_PATHS = {
+    "outlook.office.com": re.compile(r"/webhook(?:/|$)", re.IGNORECASE),
+    **dict.fromkeys(
+        ("discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"),
+        _DISCORD_WEBHOOK,
+    ),
+}
 # What the backend never shows in a status link's path, also once or twice percent-decoded: a
 # parameter name that may carry a credential, a token-shaped value, or a nested link's user info.
 _SECRET_PARAMETER = re.compile(
@@ -1183,6 +1194,8 @@ def _checks_agree(data: dict[str, Any], required: list[Any]) -> bool:
             or len(check["earlier"]) != attempts - 1
             or type(check.get("required")) is not bool
             or not isinstance(check.get("name"), str)
+            # The backend lists no check whose name is blank.
+            or not check["name"].strip()
             or len(check["name"]) > _MAX_NAME
             or not _app_id_ok(check.get("app_id"))
             or not _app_ok(check.get("app"))
@@ -1266,7 +1279,13 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
     listed_statuses: list[dict[str, Any]] = []
     # Each listed check run's check, by its run's id.
     run_checks: dict[int, tuple[str, Any]] = {}
+    # Every check listed, required or not: GitHub keeps the latest status of each context, and the
+    # backend lists each context once and each check run's check (name and app) once.
+    seen: set[tuple[str, str, Any]] = set()
     for check in checks:
+        if (check["kind"], check["name"], check["app_id"]) in seen:
+            return None
+        seen.add((check["kind"], check["name"], check["app_id"]))
         if check["kind"] == "check_run":
             run_id = _run_id(check["url"])
             if run_id is None or run_id in run_checks:
@@ -1275,12 +1294,7 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
         if not check["required"]:
             continue
         if check["kind"] == "status":
-            # GitHub keeps the latest status of each context, and the backend lists each once.
-            if any(other["name"] == check["name"] for other in listed_statuses):
-                return None
             listed_statuses.append(check)
-        elif (check["name"], check["app_id"]) in listed_runs:
-            return None
         else:
             listed_runs[(check["name"], check["app_id"])] = check
     run_results: dict[tuple[str, Any], dict[int, dict[str, Any]]] = {}
@@ -1563,9 +1577,9 @@ def _links_agree(data: dict[str, Any], repository: str) -> bool:
 
 def _status_link(url: Any) -> bool:
     """A commit status's link as the backend shows it, or none: https without user info, a port
-    GitHub links can have, a query of only a numeric `buildId`, no fragment, and nothing in its path
-    that may carry a credential (a secret-looking parameter name or word, a token-shaped value, or a
-    nested link's user info)."""
+    GitHub links can have, a query of only a numeric `buildId`, no fragment, not an incoming
+    webhook's, and nothing in its path that may carry a credential (a secret-looking parameter name
+    or word, a token-shaped value, or a nested link's user info)."""
     if url is None:
         return True
     if not isinstance(url, str) or len(url) > 2048:
@@ -1573,10 +1587,15 @@ def _status_link(url: Any) -> bool:
     found = _STATUS_LINK.fullmatch(url)
     if found is None or int(found["port"] or 1) > 65535:
         return False
-    text = found["path"]
+    host, text = found["host"], found["path"]
+    hook = _WEBHOOK_PATHS.get(host)
     for _ in range(3):
         if (
             re.fullmatch(r"[!-~]+", text) is None
+            # A link to an incoming webhook.
+            or host in _WEBHOOK_HOSTS
+            or host.endswith(".webhook.office.com")
+            or (hook is not None and hook.match(text) is not None)
             or any(_SECRET_PARAMETER.search(name) for name in _PARAMETER_NAME.findall(text))
             or _SECRET_VALUE.search(text)
             or _NESTED_USER.search(text)

@@ -259,7 +259,8 @@ reason:
   commit it read and warns, as it does if the pull request's base changes.
   Celesto's GitHub App does not have **Pull requests: read**, so on a private
   repository `--pr` answers `permission_denied` and prints the `--sha` command
-  to use instead.
+  to use instead (`celesto ci status --repo OWNER/REPO --sha <sha>`, with the
+  `--branch` you gave).
 - `--json` returns the backend's answer in `data`: `verdict`, `sha`, `source`,
   `required` with each result's app id and link, `warnings`, `incomplete`
   (why the evidence Celesto read is incomplete), `permission` and `links`. A
@@ -306,7 +307,9 @@ reason:
   check's name must pass too, and no check run naming no app at all (neither
   id nor name), or two apps that may be the pinned app (its id, or GitHub
   Actions on either side), may carry it. A commit status, listed or as a
-  result, names no app, and no two listed statuses share a name. Each required check
+  result, names no app. Required or not, no two listed statuses share a name,
+  no two listed check runs share a name and app, and no listed check's name is
+  blank. Each required check
   gives exactly the results it counts of all the answer shows, once each:
   every check run of its name (from its app, when it names one) that any
   required check or listed check shows, and, for a rule for any app, the same
@@ -345,7 +348,8 @@ reason:
   token or a GitHub, GitLab, Slack, AWS, Google, npm, PyPI, Stripe,
   Atlassian, CircleCI or Buildkite token, a
   nested link's user info such as `//robot@` or `robot:hunter2@`, or a
-  backslash), a `--sha`
+  backslash), nor a link to an incoming webhook (Slack, GovSlack, Zapier,
+  Microsoft Teams or Discord), which lets anyone post with the link alone; a `--sha`
   answer must name no pull request, and all its text
   must be Unicode. Any other answer, or one nested too deep to read, is
   `cloud_invalid_response`.

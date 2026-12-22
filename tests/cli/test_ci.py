@@ -3498,3 +3498,112 @@ def test_status_refuses_a_same_name_check_run_naming_no_app_beside_a_pinned_rule
     )
     data["counts"] = _counts(data["checks"])
     assert _verdict(backend, run, data)[1] == verdict
+
+
+def _optional(kind: str, name: str, app_id: Any, url: str, outcome: str) -> dict[str, Any]:
+    """A listed check no required check counts, as the backend lists it."""
+    status = kind == "status"
+    return {
+        "name": name,
+        "kind": kind,
+        "app_id": None if status else app_id,
+        "app": "github-actions" if not status and app_id == 15368 else None,
+        "status": {"passed": "success", "failed": "failure"}[outcome] if status else "completed",
+        "conclusion": None if status else {"passed": "success", "failed": "failure"}[outcome],
+        "outcome": outcome,
+        "note": None,
+        "url": url,
+        "started_at": "2026-12-21T10:00:00Z",
+        "completed_at": "2026-12-21T10:05:00Z",
+        "attempts": 1,
+        "earlier": [],
+        "required": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "verdict"),
+    [
+        (("status", "docs", None), ("status", "docs", None), "cloud_invalid_response"),
+        (("check_run", "docs", 999), ("check_run", "docs", 999), "cloud_invalid_response"),
+        (("check_run", "docs", None), ("check_run", "docs", None), "cloud_invalid_response"),
+        (("status", "docs", None), ("status", "Docs", None), "passed"),
+        (("check_run", "docs", 999), ("check_run", "docs", 15368), "passed"),
+        (("status", "docs", None), ("check_run", "docs", None), "passed"),
+    ],
+)
+def test_status_refuses_two_checks_listed_as_one_context_also_when_no_rule_counts_them(
+    backend: Backend,
+    run: Runner,
+    first: tuple[str, str, Any],
+    second: tuple[str, str, Any],
+    verdict: str,
+) -> None:
+    """The backend lists each status context once and each check run's check (name and app) once,
+    required or not: two "docs" statuses, or two "docs" check runs of one app, are not its
+    answer. Names that differ in case, two apps, or a status and a check run of one name are two
+    contexts."""
+    data = copy.deepcopy(PASSED)
+    for index, (kind, name, app_id) in enumerate([first, second]):
+        url = (
+            f"{CHECKS_URL}{90 + index}"
+            if kind == "check_run"
+            else f"https://ci.example.com/{index}"
+        )
+        data["checks"].append(_optional(kind, name, app_id, url, "passed"))
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data)[1] == verdict
+
+
+@pytest.mark.parametrize("name", [" ", "\u3000", "\t"])
+@pytest.mark.parametrize("kind", ["status", "check_run"])
+def test_status_refuses_a_listed_check_whose_name_is_blank(
+    backend: Backend, run: Runner, kind: str, name: str
+) -> None:
+    """The backend lists no check or status whose name is blank, required or not, passed or
+    failed."""
+    for outcome in ("passed", "failed"):
+        data = copy.deepcopy(PASSED)
+        url = f"{CHECKS_URL}99" if kind == "check_run" else "https://ci.example.com/blank"
+        data["checks"].append(_optional(kind, "docs", 999, url, outcome))
+        data["counts"] = _counts(data["checks"])
+        assert _verdict(backend, run, data) == (0, "passed")
+        data["checks"][-1]["name"] = name
+        assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
+
+
+# A made-up incoming webhook path, built in parts so secret scanners don't read it as a real one.
+_SLACK_HOOK = "/services/" + "T00000000/" + "B00000000/" + "X" * 24
+
+
+@pytest.mark.parametrize(
+    ("link", "shown"),
+    [
+        (f"https://hooks.slack.com{_SLACK_HOOK}", False),
+        (f"https://hooks.slack-gov.com{_SLACK_HOOK}", False),
+        ("https://hooks.zapier.com/hooks/catch/123456/abcdef/", False),
+        ("https://acme.webhook.office.com/webhookb2/0000-1111/IncomingWebhook/2222/3333", False),
+        ("https://outlook.office.com/webhook/0000-1111/IncomingWebhook/2222/3333", False),
+        ("https://discord.com/api/webhooks/123456789/abcdefghijklmnop", False),
+        ("https://discordapp.com/api/v10/webhooks/123456789/abcdefghijklmnop", False),
+        ("https://discord.com/api/%77ebhooks/123456789/abcdefghijklmnop", False),
+        ("https://discord.com/channels/123/456", True),
+        ("https://outlook.office.com/mail/inbox", True),
+    ],
+)
+def test_status_refuses_a_status_link_to_an_incoming_webhook(
+    backend: Backend, run: Runner, link: str, shown: bool
+) -> None:
+    """The backend never shows a link to an incoming webhook, which lets anyone post with the link
+    alone: an answer showing one, on a required result or a listed status, is not the backend's."""
+    data = _two_status_rules(["0", "1"], ["0", "1"])
+    for item in [data["checks"][0], *(entry["results"][0] for entry in data["required"])]:
+        item["url"] = link
+    assert _verdict(backend, run, data) == (
+        (0, "passed") if shown else (1, "cloud_invalid_response")
+    )
+    if not shown:
+        data = copy.deepcopy(PASSED)
+        data["checks"].append(_optional("status", "docs", None, link, "passed"))
+        data["counts"] = _counts(data["checks"])
+        assert _verdict(backend, run, data) == (1, "cloud_invalid_response")
