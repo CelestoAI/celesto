@@ -276,7 +276,7 @@ reason:
   as it is. Git allows control characters such as U+0085 in a branch name, and
   a terminal never gets one: the printed command writes such a branch in bash
   and zsh ANSI-C quoting, each control character as its UTF-8 bytes
-  (`--branch $'a\xc2\x85b'`).
+  (`--branch $'a\xc2\x85b'`), also where the summary names the command.
 - A non-passing answer exits 1 even when the reader closes early
   (`celesto ci status ... | head -1`).
 - If GitHub takes more than 20 seconds to answer, the command fails with
@@ -331,7 +331,8 @@ reason:
   belongs to one check only, listed or not, two required checks that count
   one check give it the same runs, a result ran once more than its earlier
   results, only a GitHub Actions check run ran more than once (only its runs
-  are ordered by attempt), and a status ran once. No check run is listed twice, no name is longer than 255
+  are ordered by attempt), another app's check ran exactly as often as its
+  results, and a status ran once. No check run is listed twice, no name is longer than 255
   characters, and every result's check is listed unless the answer left
   checks out, which it may do only after listing 100, and only after listing
   every check as required when a required check is among those left out.
@@ -357,7 +358,8 @@ reason:
   nested link's user info such as `//robot@` or `robot:hunter2@`, or a
   backslash), no `.` or `..` segment, which a browser resolves to another
   path, nor a link to an incoming webhook (Slack, GovSlack, Zapier,
-  Microsoft Teams or Discord), which lets anyone post with the link alone; a `--sha`
+  Microsoft Teams or Discord), or naming one in its path, such as a CI
+  server's redirect, which lets anyone post with the link alone; a `--sha`
   answer must name no pull request, and all its text
   must be Unicode. Any other answer, or one nested too deep to read, is
   `cloud_invalid_response`.

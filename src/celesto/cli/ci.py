@@ -1136,6 +1136,10 @@ _STATUS_LINK = re.compile(
 _DOT_SEGMENT = re.compile(r"(?:^|/)\.\.?(?:/|$)")
 _WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com", "hooks.zapier.com"})
 _DISCORD_WEBHOOK = re.compile(r"/api(?:/v[0-9]+)?/webhooks(?:/|$)", re.IGNORECASE)
+# A host name inside a path, from the start of a name (never mid-word), with the path after it.
+_NESTED_HOST = re.compile(
+    r"(?<![A-Za-z0-9-])([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::[0-9]*)?(/[^?#]*)?"
+)
 _WEBHOOK_PATHS = {
     "outlook.office.com": re.compile(r"/webhook(?:/|$)", re.IGNORECASE),
     **dict.fromkeys(
@@ -1299,9 +1303,9 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
     other check, listed or not, and every required check that counts a check gives it the same
     results. A listed check's link, state and conclusion are its newest result's (the highest run
     id), and it ran at least as often as its results say, its earlier results holding every other
-    result and theirs: exactly as often, with the same earlier results, when it has one. A result
-    ran once more than its earlier results, and a status is its own check, run once. Every check
-    marked required is one some result came from.
+    result and theirs: exactly as often, with the same earlier results, when it has one or another
+    app's (only GitHub Actions reruns). A result ran once more than its earlier results, and a
+    status is its own check, run once. Every check marked required is one some result came from.
     """
     listed_runs: dict[tuple[str, Any], dict[str, Any]] = {}
     listed_statuses: list[dict[str, Any]] = []
@@ -1412,6 +1416,13 @@ def _results_listed(checks: list[Any], required: list[Any]) -> tuple[int, int, i
         for result in results.values():
             held.subtract([_ended(result), *result["earlier"]])
         if any(count < 0 for count in held.values()):
+            return None
+        # Another app's check never reruns: its runs are its results, so it ran exactly as often,
+        # and (with the count above) holds no earlier result, a failure say, that none of them is.
+        if (
+            not all(_actions_result(result) for result in results.values())
+            and check["attempts"] != ran
+        ):
             return None
     if listed_runs.keys() - run_results.keys():
         return None
@@ -1616,11 +1627,22 @@ def _links_agree(data: dict[str, Any], repository: str) -> bool:
     )
 
 
+def _webhook(host: str, path: str) -> bool:
+    """Whether a host and its path are an incoming webhook's."""
+    hook = _WEBHOOK_PATHS.get(host)
+    return (
+        host in _WEBHOOK_HOSTS
+        or host.endswith(".webhook.office.com")
+        or (hook is not None and hook.match(path) is not None)
+    )
+
+
 def _status_link(url: Any) -> bool:
     """A commit status's link as the backend shows it, or none: https without user info, a port
     GitHub links can have, a query of only a numeric `buildId`, no fragment, not an incoming
-    webhook's, no `.` or `..` path segment, and nothing in its path that may carry a credential (a
-    secret-looking parameter name or word, a token-shaped value, or a nested link's user info)."""
+    webhook's nor naming one in its path, no `.` or `..` path segment, and nothing in its path
+    that may carry a credential (a secret-looking parameter name or word, a token-shaped value,
+    or a nested link's user info)."""
     if url is None:
         return True
     if not isinstance(url, str) or len(url) > 2048:
@@ -1629,14 +1651,15 @@ def _status_link(url: Any) -> bool:
     if found is None or int(found["port"] or 1) > 65535:
         return False
     host, text = found["host"], found["path"]
-    hook = _WEBHOOK_PATHS.get(host)
     for _ in range(3):
         if (
             re.fullmatch(r"[!-~]+", text) is None
-            # A link to an incoming webhook.
-            or host in _WEBHOOK_HOSTS
-            or host.endswith(".webhook.office.com")
-            or (hook is not None and hook.match(text) is not None)
+            # A link to an incoming webhook, or naming one in its path (a CI server's redirect).
+            or _webhook(host, text)
+            or any(
+                _webhook(nested[1].lower(), nested[2] or "/")
+                for nested in _NESTED_HOST.finditer(text)
+            )
             or any(_SECRET_PARAMETER.search(name) for name in _PARAMETER_NAME.findall(text))
             or _SECRET_VALUE.search(text)
             or _NESTED_USER.search(text)
@@ -1941,6 +1964,7 @@ def _status(
     passed = verdict == "passed"
     exit_code = outcome["exit_code"] = 0 if passed else 1
     recovery = again = None
+    summary = str(data.get("summary") or "")
     permission = data["permission"] if isinstance(data.get("permission"), dict) else {}
     if verdict == "permission_denied" and permission.get("needed") == "pull_requests:read":
         # Without Pull requests: read, the pull request can't be resolved; the commit can.
@@ -1948,6 +1972,9 @@ def _status(
         recovery = f"Run '{again}' with the full SHA of the commit to check" + (
             "." if branch else " and the pull request's base branch."
         )
+        # The backend writes the same command for a shell; a terminal shows it as the CLI does,
+        # never with a control character in --branch dropped.
+        summary = summary.replace(_exact_command(repository, branch, terminal=False), again)
     requested = {"sha": sha, "pull_request": pull_request, "target": target, "branch": branch}
     if verdict == "pending":
         again = _retry_command(repository, data, requested, terminal=terminal)
@@ -1964,7 +1991,7 @@ def _status(
                 error["recovery"] = recovery
         emit_json(command, exit_code, data=data, error=error)
         return
-    _print_status(data)
+    _print_status(data, summary)
     if recovery and again:
         # On a line of its own, like an error's command: a quoted --branch would nest quotes.
         print(recovery.replace(f"'{again}'", "the command below"))
@@ -1985,7 +2012,7 @@ def _result_cells(result: dict[str, Any], outcome: str) -> list[str]:
     ]
 
 
-def _print_status(data: dict[str, Any]) -> None:
+def _print_status(data: dict[str, Any], summary: str) -> None:
     console = console_stdout()
     verdict = data["verdict"]
     pull = data.get("pull_request") or {}
@@ -2030,7 +2057,7 @@ def _print_status(data: dict[str, Any]) -> None:
         console.print(Text.assemble(("CI: ", "bold"), (verdict, VERDICT_STYLES[verdict])))
     else:
         print(f"CI: {verdict}")
-    print(_plain(data.get("summary")))
+    print(_plain(summary))
     print()
     for label, value in rows:
         print(f"{label + ':':<12} {_plain(value)}")

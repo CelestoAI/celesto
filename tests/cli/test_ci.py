@@ -2558,6 +2558,30 @@ def test_status_refuses_a_check_whose_runs_name_two_apps(backend: Backend, run: 
     assert _verdict(backend, run, data) == (0, "passed")
 
 
+@pytest.mark.parametrize(
+    ("attempts", "earlier", "code"),
+    [
+        (2, ["success"], (0, "passed")),
+        (3, ["failure", "success"], (1, "cloud_invalid_response")),
+        (3, ["success", "success"], (1, "cloud_invalid_response")),
+        (2, ["failure"], (1, "cloud_invalid_response")),
+    ],
+)
+def test_status_refuses_another_apps_check_with_a_result_none_of_its_runs_is(
+    backend: Backend, run: Runner, attempts: int, earlier: list[str], code: tuple[int, str]
+) -> None:
+    """Only GitHub Actions reruns a check: another app's "lint", passed in runs 10 and 13, ran
+    exactly twice, so a listed check saying it ran a third time, or failed once, holds a result
+    none of its runs is."""
+    data = _two_results()
+    data["required"][0]["app_id"] = 999
+    for item in [*data["required"][0]["results"], data["checks"][0]]:
+        item.update(app_id=999, app="other-ci")
+    data["checks"][0].update(attempts=attempts, earlier=earlier)
+    data["counts"] = _counts(data["checks"])
+    assert _verdict(backend, run, data) == code
+
+
 def test_status_refuses_one_run_counted_for_two_checks_or_two_runs_for_one(
     backend: Backend, run: Runner
 ) -> None:
@@ -3593,13 +3617,29 @@ _SLACK_HOOK = "/services/" + "T00000000/" + "B00000000/" + "X" * 24
         ("https://discord.com/api/%77ebhooks/123456789/abcdefghijklmnop", False),
         ("https://discord.com/channels/123/456", True),
         ("https://outlook.office.com/mail/inbox", True),
+        # Named inside a CI link's path, raw or percent-encoded once or twice.
+        (
+            "https://ci.example.com/redirect/https%3A%2F%2Fhooks.slack.com%2Fservices%2FT0%2FB0",
+            False,
+        ),
+        ("https://ci.example.com/redirect/https://hooks.zapier.com/hooks/catch/1/a", False),
+        (
+            "https://ci.example.com/redirect/https%253A%252F%252FHOOKS.SLACK-GOV.COM%252Fservices",
+            False,
+        ),
+        ("https://ci.example.com/go/discord.com/api/v10/webhooks/123/abc", False),
+        ("https://ci.example.com/go/acme.webhook.office.com/webhookb2/0000", False),
+        ("https://ci.example.com/go/outlook.office.com:443/webhook/0000", False),
+        ("https://ci.example.com/go/discord.com/channels/123/456", True),
+        ("https://ci.example.com/go/myhooks.slack.com/builds/1", True),
     ],
 )
 def test_status_refuses_a_status_link_to_an_incoming_webhook(
     backend: Backend, run: Runner, link: str, shown: bool
 ) -> None:
     """The backend never shows a link to an incoming webhook, which lets anyone post with the link
-    alone: an answer showing one, on a required result or a listed status, is not the backend's."""
+    alone, also through a CI server's redirect: an answer showing one, on a required result or a
+    listed status, is not the backend's."""
     data = _two_status_rules(["0", "1"], ["0", "1"])
     for item in [data["checks"][0], *(entry["results"][0] for entry in data["required"])]:
         item["url"] = link
@@ -3703,6 +3743,41 @@ def test_status_shows_rules_it_could_not_read_whole(backend: Backend, run: Runne
     ran = run("status", "--repo", "acme/api", "--sha", POST_MERGE)
     rules = next(line for line in ran.output.splitlines() if line.startswith("Rules:"))
     assert rules.endswith(": rulesets 77; branch protection; not read whole")
+
+
+def test_status_shows_one_command_for_a_pull_request_it_cant_read_on_a_branch_with_a_control(
+    backend: Backend, run: Runner
+) -> None:
+    """Git allows a C1 control (U+0085) in a branch. The backend's summary quotes it for a shell;
+    a terminal never shows it raw, nor without it (another branch): the summary and the line
+    below give the same command, the character as its UTF-8 bytes."""
+    branch = "a\u0085b"
+    summary = (
+        "Celesto's GitHub App can't read pull request #7 in acme/api: it does not have the Pull "
+        "requests: read permission. Check the exact commit instead, by its full SHA (sha in place "
+        "of pull_request and target); from the CLI: celesto ci status --repo acme/api --sha <sha> "
+        f"--branch '{branch}'"
+    )
+    answer = _answer(
+        "permission_denied",
+        None,
+        summary,
+        [],
+        source="pull_request_head",
+        rules=None,
+        permission={"needed": "pull_requests:read", "reading": "pull request #7"},
+    )
+    backend.serve(STATUS, _asked(answer, 7, "head", branch))
+    args = ["--pr", "7", "--target", "head", "--branch", branch]
+    text = run("status", "--repo", "acme/api", *args)
+    command = r"celesto ci status --repo acme/api --sha <sha> --branch $'a\xc2\x85b'"
+    assert text.exit_code == 1
+    assert f"from the CLI: {command}" in text.output
+    assert text.output.splitlines()[-1] == command
+    assert "--branch 'ab'" not in text.output and "\u0085" not in text.output
+    # JSON keeps the backend's summary as it is.
+    data = json.loads(run("status", "--repo", "acme/api", *args, "--json").output)
+    assert data["data"]["summary"] == summary
 
 
 @pytest.mark.parametrize("warnings", [[], None])
