@@ -5,6 +5,7 @@
 ### Added
 
 - See billed CI runtime and estimated cost by repository with `celesto ci usage`. The default range is this UTC month so far; `--from` and `--to` pick other UTC days. `--json` adds daily figures and the runners working on a job now.
+- Let a snapshot be restored more than once. Add `--force` to a repeat restore; a running computer is stopped first, so unsaved changes are lost. Earlier, a second restore failed with `Snapshot already restored`.
 
 ## 0.1.18 — 2026-12-21
 
@@ -67,7 +68,6 @@
 - Stop computers created at the same time from sharing a disk. A computer created without a name now gets a unique one with a random ending, such as `sbx-volta-k3x9p2`. Earlier, names came from a short list of scientists, so two computers could get the same name and the same disk.
 - Stop sandbox creates failing with "database is locked" when many start at once on a busy disk. Celesto's saved VM data now uses SQLite write-ahead logging, so reads no longer wait for writes and commits no longer wait on several disk flushes each.
 - Preserve existing files when a download fails or is canceled.
-- Let a snapshot be restored more than once. Add `--force` to a repeat restore; a running computer is stopped first, so unsaved changes are lost. Earlier, a second restore failed with `Snapshot already restored`.
 
 ## 0.1.14 — 2026-11-14
 
