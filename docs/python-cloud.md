@@ -20,19 +20,19 @@ with Computer(size_id="micro") as comp:
 
 The constructor validates configuration without contacting the server. Entering the block creates a computer and waits for it to run. Each command returns `stdout`, `stderr`, and `exit_code`; nonzero command exit codes do not raise an exception. Cloud commands support up to 10,000 characters and a timeout of 1–300 seconds.
 
-The free trial allows two cloud sandboxes at a time, including stopped sandboxes.
-To create another when both slots are occupied, delete a sandbox in the cloud
-dashboard or add prepaid credit. To reuse it, reconnect with `Computer.get(computer_id)` instead
+The free trial allows 10 retained cloud sandboxes per workspace, including stopped
+and failed sandboxes. To create another when all 10 slots are occupied, delete a
+sandbox in the cloud dashboard or add prepaid credit. To reuse it, reconnect with `Computer.get(computer_id)` instead
 of creating a new `Computer()`. Stopping a sandbox does not free the trial slot.
 When this limit is reached, `CloudAPIError` explains the restriction and recovery
-options alongside HTTP 429. A separate running-sandbox limit can apply after
-adding credit; that error reports the allowed count when available.
+options alongside HTTP 429. Paid workspaces can run 50 machines by default, shared
+across CI and sandboxes. The error reports the workspace limit when available.
 
 ## Choose a cloud size
 
 Pass `size_id="micro"` for a small cloud computer, or choose another named size
-allowed by your credits. The free trial covers machines up to Standard
-(`standard`, 2 vCPUs, 4 GB RAM). Larger sizes require eligible workspace
+allowed by your credits. The free trial covers machines up to Memory
+(`memory`, 2 vCPUs, 8 GB RAM). Larger sizes require eligible workspace
 credit. Omit the size to let the backend choose your account's default.
 CPU, RAM, and disk overrides are not supported by the current cloud API.
 For exact CPU, RAM, and disk values, check the current size catalog

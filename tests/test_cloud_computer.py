@@ -859,21 +859,27 @@ def test_other_error_statuses_do_not_retain_detail(cloud, status):
         (403, {"error_code": "organization_access_denied"}, "organization"),
         (403, "Scoped credentials are restricted to MCP", "MCP"),
         (403, "Account suspended. Contact support.", "suspended"),
-        (403, {"error_code": "trial_micro_only"}, "up to Standard (2 vCPUs, 4 GB RAM)"),
+        (
+            403,
+            {"error_code": "trial_micro_only"},
+            "Choose a size your trial covers in the dashboard or add prepaid "
+            "credit for larger sizes.",
+        ),
         (403, {"error_code": "promotional_size_not_allowed"}, "credit"),
         (402, {"error_code": "trial_expired"}, "trial"),
         (402, {"error_code": "prepaid_credit_depleted"}, "credit"),
         (
             429,
-            {"error_code": "trial_retained_sandbox_limit_reached", "limit": 2},
-            "The free trial allows 2 retained sandboxes at a time, including stopped sandboxes. "
+            {"error_code": "trial_retained_sandbox_limit_reached", "limit": 10},
+            "The free trial allows 10 retained sandboxes at a time, "
+            "including stopped and failed sandboxes. "
             "Reuse an existing sandbox, delete one in the cloud dashboard, or add "
             "prepaid credit before creating another.",
         ),
         (
             429,
-            {"error_code": "concurrency_limit_reached", "running_limit": 10},
-            "Your organization can run at most 10 sandboxes at once; stop or delete "
+            {"error_code": "concurrency_limit_reached", "running_limit": 50},
+            "Your organization can run at most 50 sandboxes at once; stop or delete "
             "a running sandbox in the cloud dashboard before starting another.",
         ),
         (

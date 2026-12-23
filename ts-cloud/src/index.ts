@@ -1,3 +1,5 @@
+export { Billing } from "./billing";
+export type { AutoTopup, Balance, Rate } from "./billing";
 export { Computer } from "./computers";
 export type {
   BrowserConnectionInfo,

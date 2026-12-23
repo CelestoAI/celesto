@@ -103,6 +103,8 @@ async def test_runtime_console_provisions_identity_with_shared_umask(
             guest_ip="10.0.2.15", tap_device="usernet", guest_mac="52:54:00:12:34:56"
         ),
     )
+    manager.state.create_vm(config)
+    manager.state.update_vm(config.vm_id, network=info.network)
     key = paramiko.RSAKey.generate(1024)
     public_key = f"{key.get_name()} {key.get_base64()}"
     console = manager.data_dir / f"{info.vm_id}.log"

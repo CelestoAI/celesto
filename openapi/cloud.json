@@ -1685,11 +1685,94 @@
                         }
                     },
                     "422": {
-                        "description": "Validation Error",
+                        "description": "The date range was refused, or a date could not be read",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                    "$ref": "#/components/schemas/UsageRangeErrorResponse"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/v1/billing/usage/ci": {
+            "get": {
+                "tags": [
+                    "Billing"
+                ],
+                "summary": "Get billed CI runtime and estimated cost",
+                "description": "The CI part of `/usage/spend`: the same rollup, prices and range rules, read-only.",
+                "operationId": "get_ci_usage_v1_billing_usage_ci_get",
+                "parameters": [
+                    {
+                        "name": "from",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "anyOf": [
+                                {
+                                    "type": "string",
+                                    "format": "date"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "First UTC day; defaults to the first of the `to` month",
+                            "title": "From"
+                        },
+                        "description": "First UTC day; defaults to the first of the `to` month"
+                    },
+                    {
+                        "name": "to",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "anyOf": [
+                                {
+                                    "type": "string",
+                                    "format": "date"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "Last UTC day, inclusive; defaults to today, capped at the range limit",
+                            "title": "To"
+                        },
+                        "description": "Last UTC day, inclusive; defaults to today, capped at the range limit"
+                    },
+                    {
+                        "name": "x-current-organization",
+                        "in": "header",
+                        "required": false,
+                        "schema": {
+                            "type": "string",
+                            "description": "Current organization ID",
+                            "title": "X-Current-Organization"
+                        },
+                        "description": "Current organization ID"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Successful Response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CIUsageResponse"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "The date range was refused, or a date could not be read",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/UsageRangeErrorResponse"
                                 }
                             }
                         }
@@ -10408,6 +10491,87 @@
                 "title": "CiMinutesSeries",
                 "description": "Platform-wide CI minutes over time, plus the same-length period before it."
             },
+            "CIUsageDayResponse": {
+                "properties": {
+                    "day": {
+                        "type": "string",
+                        "format": "date",
+                        "title": "Day"
+                    },
+                    "seconds": {
+                        "type": "integer",
+                        "title": "Seconds"
+                    },
+                    "estimated_cost_usd": {
+                        "type": "string",
+                        "title": "Estimated Cost Usd"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "day",
+                    "seconds",
+                    "estimated_cost_usd"
+                ],
+                "title": "CIUsageDayResponse"
+            },
+            "CIUsageResponse": {
+                "properties": {
+                    "from_day": {
+                        "type": "string",
+                        "format": "date",
+                        "title": "From Day"
+                    },
+                    "to_day": {
+                        "type": "string",
+                        "format": "date",
+                        "title": "To Day"
+                    },
+                    "billed_seconds": {
+                        "type": "integer",
+                        "title": "Billed Seconds"
+                    },
+                    "estimated_cost_usd": {
+                        "type": "string",
+                        "title": "Estimated Cost Usd"
+                    },
+                    "daily": {
+                        "items": {
+                            "$ref": "#/components/schemas/CIUsageDayResponse"
+                        },
+                        "type": "array",
+                        "title": "Daily",
+                        "description": "Days with billed CI runtime, oldest first"
+                    },
+                    "by_repository": {
+                        "items": {
+                            "$ref": "#/components/schemas/SpendByRepositoryResponse"
+                        },
+                        "type": "array",
+                        "title": "By Repository"
+                    },
+                    "running_now": {
+                        "items": {
+                            "$ref": "#/components/schemas/RunningCIRunnerResponse"
+                        },
+                        "type": "array",
+                        "title": "Running Now",
+                        "description": "Read live. The totals may already include part of their time; never add the two"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "from_day",
+                    "to_day",
+                    "billed_seconds",
+                    "estimated_cost_usd",
+                    "daily",
+                    "by_repository",
+                    "running_now"
+                ],
+                "title": "CIUsageResponse",
+                "description": "Billed CI runtime and its estimated cost over a UTC day range: the CI part of ``UsageSpendResponse``.\n\nA runner is billed only while its assigned job runs; queueing, boot,\nwaiting for a job, teardown and spare runners are free. Totals come from\nthe same rollup as the spend page (recomputed every 15 minutes, cached for\nup to 5 more). Costs are estimates at list rates, before trial, reward or\nprepaid credit applies; they are not an invoice or a balance."
+            },
             "CommandStart": {
                 "properties": {
                     "command": {
@@ -15050,6 +15214,38 @@
                 ],
                 "title": "ResultRequest"
             },
+            "RunningCIRunnerResponse": {
+                "properties": {
+                    "size_id": {
+                        "type": "string",
+                        "title": "Size Id"
+                    },
+                    "started_at": {
+                        "type": "string",
+                        "format": "date-time",
+                        "title": "Started At",
+                        "description": "When the runner's assigned job started"
+                    },
+                    "hourly_cost_usd": {
+                        "type": "string",
+                        "title": "Hourly Cost Usd"
+                    },
+                    "accrued_cost_usd": {
+                        "type": "string",
+                        "title": "Accrued Cost Usd",
+                        "description": "Charged from the job's start through the runner's last confirmation"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "size_id",
+                    "started_at",
+                    "hourly_cost_usd",
+                    "accrued_cost_usd"
+                ],
+                "title": "RunningCIRunnerResponse",
+                "description": "A CI runner charging for its assigned job right now.\n\nInformational only: never add it to the period totals. They may already\ninclude its checkpointed seconds, and the totals (cached) and this (live)\nare read at different moments, so no sum of the two is exact."
+            },
             "RunningSandboxSpendResponse": {
                 "properties": {
                     "computer_id": {
@@ -17046,6 +17242,37 @@
                 ],
                 "title": "SpendByProjectResponse"
             },
+            "SpendByRepositoryResponse": {
+                "properties": {
+                    "repository": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Repository",
+                        "description": "GitHub repository full name, or null for unattributed CI runtime"
+                    },
+                    "seconds": {
+                        "type": "integer",
+                        "title": "Seconds"
+                    },
+                    "estimated_cost_usd": {
+                        "type": "string",
+                        "title": "Estimated Cost Usd"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "repository",
+                    "seconds",
+                    "estimated_cost_usd"
+                ],
+                "title": "SpendByRepositoryResponse"
+            },
             "SpendBySandboxResponse": {
                 "properties": {
                     "computer_id": {
@@ -17818,6 +18045,41 @@
                 ],
                 "title": "UsagePortalResponse",
                 "description": "Autumn-hosted customer portal for payment methods and invoices."
+            },
+            "UsageRangeErrorResponse": {
+                "properties": {
+                    "detail": {
+                        "type": "string",
+                        "title": "Detail"
+                    },
+                    "errors": {
+                        "anyOf": [
+                            {
+                                "items": {
+                                    "additionalProperties": true,
+                                    "type": "object"
+                                },
+                                "type": "array"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Errors"
+                    },
+                    "status_code": {
+                        "type": "integer",
+                        "const": 422,
+                        "title": "Status Code"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "detail",
+                    "status_code"
+                ],
+                "title": "UsageRangeErrorResponse",
+                "description": "A refused ``/usage/spend`` or ``/usage/ci`` request, as the app's exception handlers send it.\n\nA range the service refuses (``to`` before ``from``, or more than 92 days)\nhas a sentence in ``detail`` and no ``errors``. A ``from`` or ``to`` that\nis not a date has ``detail`` \"Validation error\" and per-field ``errors``.\nFastAPI's default 422 schema (a list in ``detail``) matches neither."
             },
             "UsageRewardRequest": {
                 "properties": {

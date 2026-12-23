@@ -22,6 +22,7 @@ from importlib.metadata import version as _pkg_version
 
 from celesto._compat import apply_legacy_environment_aliases
 from celesto._terminal import TerminalConnection
+from celesto.billing import Billing
 from celesto.callbacks import Callback, CommandBlockedError, RunContext
 from celesto.exceptions import (
     CelestoError,
@@ -99,6 +100,7 @@ __all__ = [
     "BrowserConnection",
     "DisplayConnection",
     # Core classes
+    "Billing",
     "Computer",
     "LocalComputer",
     "CloudComputer",

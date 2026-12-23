@@ -4,7 +4,48 @@
 
 ### Added
 
+- See billed CI runtime and estimated cost by repository with `celesto ci usage`. The default range is this UTC month so far; `--from` and `--to` pick other UTC days. `--json` adds daily figures and the runners working on a job now.
+
+## 0.1.18 — 2026-12-21
+
+### Added
+
+- Check prepaid credit, hourly rates and automatic top-up settings with Python `Billing` or `celesto billing balance`, `rates` and `auto-topup`. Each command supports `--json`.
+
+## 0.1.17 — 2026-12-18
+
+### Changed
+
+- Update new AMD64 and ARM64 sandboxes and AMD64 GitHub CI guests to Linux 7.3.9. Existing saved VMs keep their original kernels.
+- Update the dashboard build to Vite 8.3.7.
+
+### Fixed
+
+- Keep saved VM disks intact when building Alpine, Debian and browser images with a new published kernel. The first local recipe build after upgrading requires Docker and space for a separate disk. Later builds of the same recipe and kernel use that disk. Custom kernel URLs still use a shared disk path.
+- Honor the selected image cache when fetching kernels and retain checksum verification for explicit 0.1.16 kernel URLs.
+
+## 0.1.16 — 2026-12-15
+
+### Added
+
+- Add `celesto bazel setup` to read your organization's Celesto Bazel cache from a laptop. It saves the `.bazelrc` lines for the repository's cache and a credential helper, `celesto-bazel-credential-helper`, that trades the API key from `celesto auth login` for a short-lived, read-only cache token. Bazel never sees the API key.
 - Prepare a bounded native execution transport for Firecracker computers. Python remains the default while compatibility and hardware validation continue.
+- Add opt-in `VMConfig.qemu_identity` for Linux x86_64 QEMU guests: a CPU brand string (`-cpu host,model-id=...`, keeping every host CPU feature and the CPUID vendor) and an SMBIOS vendor and product the guest reads in `lscpu` and `/sys/class/dmi/id`. The microvm machine builds no SMBIOS tables, so Celesto writes them under `<data_dir>/smbios/` and hands them to SeaBIOS through fw_cfg; q35 uses QEMU's `-smbios`. Saved configs omit the field while it is unset.
+
+### Changed
+
+- Allow `httpx` 0.29 while retaining support for versions 0.27 and 0.28.
+- Local computer lifecycle commands now report conflicting operations as busy. Network repair waits for access within the SSH timeout and can run during live-only backups.
+- Update the free-trial messages in the Cloud SDK and CLI: a trial that rejects a size now asks for a size the trial covers, and the retained-sandbox limit counts failed sandboxes as well as stopped ones.
+
+### Fixed
+
+- Show RAM and disk sizes in decimal GB in `celesto ci runners list` and the Cloud computer list and detail commands. JSON output keeps the exact allocations.
+
+### Security
+
+- Firecracker and QEMU computers on managed Linux NAT TAP networks now block guest-initiated connections to host services by default, even with open internet access. Start, resume and pausing snapshots now require non-interactive nftables access and kernel support for inet rejection in open and legacy domain modes. If you rely on a host DNS resolver, proxy, or other host service, [configure an alternative before upgrading](docs/guides/networking.md#after-upgrading). QEMU slirp and bridged networks are unchanged.
+- Add opt-in QEMU launch and console controls for prepared Linux pools: per-computer AppArmor policies, an inherited TAP descriptor, cgroup placement before launch, launch deadlines, and bounded console output. Defaults are unchanged; local SDK users see no difference.
 
 ## 0.1.15 — 2026-11-25
 

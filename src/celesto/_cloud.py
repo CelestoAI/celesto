@@ -102,6 +102,37 @@ _CONNECTION_TIMEOUT = 30.0
 _DEFAULT_CLOUD_BASE_URL = "https://api.celesto.ai"
 
 
+def _resolve_cloud_connection(
+    api_key: str | None = None, base_url: str = _DEFAULT_CLOUD_BASE_URL
+) -> tuple[str | None, str]:
+    """Resolve the active API origin even for public requests that need no key."""
+    key = api_key if api_key is not None else os.environ.get("CELESTO_API_KEY")
+    if not isinstance(key, str) or not key.strip():
+        from celesto.cli._credentials import read_credentials
+
+        stored = read_credentials()
+        if stored and isinstance(stored["api_key"], str) and isinstance(stored["base_url"], str):
+            key = stored["api_key"]
+            if base_url == _DEFAULT_CLOUD_BASE_URL and stored["base_url"]:
+                base_url = stored["base_url"]
+        else:
+            key = None
+
+    url = urlsplit(base_url)
+    local_http = url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        not url.hostname
+        or (url.scheme != "https" and not local_http)
+        or url.username
+        or url.password
+        or url.query
+        or url.fragment
+        or url.path not in ("", "/")
+    ):
+        raise ValueError("base_url must be an HTTPS origin without /v1; HTTP is allowed locally.")
+    return key, base_url.rstrip("/")
+
+
 class _CloudComputer:
     def __init__(
         self,
@@ -121,36 +152,11 @@ class _CloudComputer:
         template_version: str | None = None,
         external_volume_enabled: bool = False,
     ) -> None:
-        key = api_key if api_key is not None else os.environ.get("CELESTO_API_KEY")
-        if not isinstance(key, str) or not key.strip():
-            from celesto.cli._credentials import read_credentials
-
-            stored = read_credentials()
-            if stored:
-                key = stored["api_key"]
-                # Only substitute the stored base_url when the caller left
-                # base_url at its default; an explicit base_url (including an
-                # explicit production URL) always wins.
-                if base_url == _DEFAULT_CLOUD_BASE_URL and stored.get("base_url"):
-                    base_url = stored["base_url"]
-        if not isinstance(key, str) or not key.strip():
+        key, base_url = _resolve_cloud_connection(api_key, base_url)
+        if not key or not key.strip():
             raise ValueError(
                 "Set CELESTO_API_KEY, pass api_key=, or run "
                 "'celesto auth login' to use a cloud computer."
-            )
-        url = urlsplit(base_url)
-        local_http = url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
-        if (
-            not url.hostname
-            or (url.scheme != "https" and not local_http)
-            or url.username
-            or url.password
-            or url.query
-            or url.fragment
-            or url.path not in ("", "/")
-        ):
-            raise ValueError(
-                "base_url must be an HTTPS origin without /v1; HTTP is allowed locally."
             )
         for name, value in (
             ("startup_timeout", startup_timeout),
@@ -164,7 +170,7 @@ class _CloudComputer:
             ):
                 raise ValueError(f"{name} must be a positive, finite number of seconds.")
         self._client = AuthenticatedClient(
-            base_url=base_url.rstrip("/"),
+            base_url=base_url,
             token=key,
             timeout=httpx.Timeout(30),
             raise_on_unexpected_status=True,
@@ -437,8 +443,8 @@ class _CloudComputer:
                     )
                 elif code == "trial_micro_only":
                     recovery = (
-                        "The free trial covers machines up to Standard (2 vCPUs, 4 GB RAM). "
-                        "Choose an eligible size in the dashboard or add prepaid credit."
+                        "Choose a size your trial covers in the dashboard or add prepaid "
+                        "credit for larger sizes."
                     )
                 elif code == "promotional_size_not_allowed":
                     recovery = (
@@ -481,12 +487,12 @@ class _CloudComputer:
                 reason = (
                     (
                         f"The free trial allows {trial_limit} retained sandboxes at a time, "
-                        "including stopped sandboxes."
+                        "including stopped and failed sandboxes."
                     )
                     if type(trial_limit) is int and 1 <= trial_limit <= 1000
                     else (
                         "The free trial's retained sandbox limit has been reached; "
-                        "stopped sandboxes also count."
+                        "stopped and failed sandboxes also count."
                     )
                 )
                 recovery = (

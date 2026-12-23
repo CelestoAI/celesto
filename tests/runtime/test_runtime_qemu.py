@@ -104,6 +104,43 @@ def test_stop_raises_when_qemu_survives_hard_kill(tmp_path: Path) -> None:
     cast(MagicMock, context.unlink_socket).assert_not_called()
 
 
+@pytest.mark.parametrize("exit_phase", ["exited", "graceful", "forced"])
+def test_stop_uses_original_owned_process(tmp_path: Path, exit_phase: str) -> None:
+    """Owned stops must never fall back to a potentially reused numeric PID."""
+    context = _make_context()
+    vm_info = _make_vm_info(tmp_path)
+    process = MagicMock(spec=subprocess.Popen)
+    process.returncode = 0 if exit_phase == "exited" else None
+    process.poll.side_effect = lambda: process.returncode
+    waits = 0
+
+    def wait(timeout):
+        nonlocal waits
+        waits += 1
+        if exit_phase == "forced" and waits == 1:
+            raise subprocess.TimeoutExpired("owned child", timeout)
+        process.returncode = 0
+        return 0
+
+    process.wait.side_effect = wait
+    context.process_handles[vm_info.pid] = process
+    cast(MagicMock, context.is_process_running).side_effect = [True, True, False]
+    with patch("os.kill") as numeric_signal:
+        QemuRuntimeAdapter(context).stop(vm_info, timeout=10)
+    numeric_signal.assert_not_called()
+    cast(MagicMock, context.is_process_running).assert_not_called()
+    cast(MagicMock, context.kill_process).assert_not_called()
+    cast(MagicMock, context.wait_for_process).assert_not_called()
+    assert vm_info.pid not in context.process_handles
+    assert process.terminate.call_count == (exit_phase != "exited")
+    assert process.kill.call_count == (exit_phase == "forced")
+    assert process.wait.call_args_list == (
+        []
+        if exit_phase == "exited"
+        else [call(timeout=10)] + ([call(timeout=5.0)] if exit_phase == "forced" else [])
+    )
+
+
 def test_qcow2_backing_inspection_force_shares_running_qemu_disk(tmp_path: Path) -> None:
     """Inspecting a paused-but-open QEMU disk must bypass qemu-img's image lock."""
     disk = tmp_path / "vm.qcow2"
@@ -307,7 +344,10 @@ def test_start_stops_swtpm_when_qemu_fails_to_boot(
     ):
         adapter.start(vm_info, log_path=tmp_path / "qemu.log", boot_timeout=1.0)
 
-    cast(MagicMock, context.kill_process).assert_called_once_with(4242)
+    process = cast(MagicMock, context.start_qemu).return_value
+    process.kill.assert_called_once_with()
+    process.wait.assert_called_once_with(timeout=0.1)
+    cast(MagicMock, context.kill_process).assert_not_called()
     mock_kill.assert_called_once()
     assert mock_kill.call_args.args[0] == swtpm_pid
 

@@ -99,6 +99,82 @@ Cloud `list` requests at most 50 computers by default; add `--limit NUMBER` to r
 The existing `open`, `logs`, and `templates` commands remain local-only.
 See [Run locally or in the cloud](../local-first.md) for setup, examples, and current cloud limits.
 
+## Check Cloud billing
+
+```bash
+celesto billing rates
+celesto billing balance --json
+celesto billing auto-topup --json
+```
+
+All three commands support `--json`. Rates are public. For workspace reads, use
+`celesto auth login` or set `CELESTO_API_KEY` with the workspace's default API key.
+This key has broader permissions. Keep it in a trusted service outside PR jobs.
+Scoped computer and cache keys cannot read billing.
+
+- **rates** returns `data.rates`, with `id` and `hourly_rate_usd` for each size.
+  [CI runners](https://celesto.ai/docs/ci#sizes-and-prices) are billed by the second.
+- **balance** returns `data.available`, `data.state`, and `data.prepaid_credit_remaining_usd`.
+  Check availability and treat a null amount as unknown. The balance accounts
+  for recorded usage on running jobs. Concurrent workflows can see the same
+  balance. Allow for remaining runtime and retries, since a check reserves no credit.
+- **auto-topup** shows the threshold, purchase amount, pause reason, monthly
+  limit and automatic purchases this month. The threshold includes unrestricted
+  rewards. The limit counts pending automatic purchases, excludes manual purchases,
+  and resets on the first of the month at 00:00 UTC. Existing credit stays usable.
+
+JSON amounts are decimal strings in USD. A successful read can report zero
+credit. If credit runs out, new jobs can queue and active jobs can stop at their
+next funding check. For manual purchases, use **Add credit** in
+[Settings → Billing](https://celesto.ai/settings/billing).
+
+## See what CI used
+
+```bash
+celesto ci usage
+celesto ci usage --from 2026-11-01 --to 2026-11-30 --json
+```
+
+Shows billed CI runtime and its estimated cost by repository. The figures
+match the CI rows on the dashboard's Usage page. The default range is this UTC
+month so far. `--from` and `--to` are UTC days, both included, and a range
+covers at most 92 days. With only `--from`, the range ends today or after 92
+days, whichever comes first. Use the same login as the billing commands; scoped keys cannot read it.
+The first read of a range can be slow, so the command waits up to 60 seconds for Celesto to respond.
+
+A runner is billed only while it runs a job. Queueing, boot, waiting for a
+job, teardown and spare runners are free. Totals update about every 15 minutes.
+Costs are estimates before credit, not an invoice or a balance. For the
+balance, run `celesto billing balance`.
+
+`--json` returns `data.billed_seconds`, `data.estimated_cost_usd`, and
+`data.daily` and `data.by_repository` rows with `seconds` and
+`estimated_cost_usd`. A `null` repository is CI runtime that could not be
+matched to one repository. A day missing from `daily` had no billed runtime.
+`data.running_now` lists runners working on a job right now, read live. Each
+`accrued_cost_usd` covers its job through the host's last confirmation, and the
+totals may already include part of that time, so don't add the two. Zero means no billed runtime
+was recorded.
+If usage history is unavailable, the command fails with `ci_usage_unavailable`
+rather than reporting zero.
+
+The hosted MCP server's `ci_usage` tool returns the same `data` to agents
+connected with your dashboard's default API key. OAuth connections and scoped
+keys can't read it, because CI usage includes spend.
+
+## Read the Celesto Bazel cache from your laptop
+
+Builds on your laptop can reuse what Celesto CI already built. Bazel only reads the cache; it never gets your API key:
+
+```bash
+celesto auth login
+celesto bazel setup --write
+```
+
+`setup --write` saves four lines to `user.bazelrc` in your Bazel workspace: the cache URL for the repository named by your git remote, the credential helper and a longer timeout for it, and `--noremote_upload_local_results`. Run `celesto bazel setup` without `--write` to print the lines instead. If your `.bazelrc` does not already read `user.bazelrc`, add `try-import %workspace%/user.bazelrc` to it.
+
+Bazel then runs `celesto-bazel-credential-helper`, which is installed with `celesto`. It uses the API key from `celesto auth login` (or `CELESTO_API_KEY`) to get a read-only cache token for each repository, and gives Bazel only that token. The key needs the dashboard's default permissions or `ci:read`; a key limited to computers is refused. Each token lasts an hour at most, and Bazel asks for a new one when the cache stops accepting it.
+
 ## Shell completion
 
 Turn on tab completion so your shell can finish `celesto` commands, options, and the names of your existing computers as you type. One command sets it up:

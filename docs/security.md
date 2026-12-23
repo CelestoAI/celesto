@@ -22,6 +22,8 @@ Existing running sessions do not acquire these protections automatically. Stop a
 
 SSH rejects unknown or changed server keys before sending credentials. Updated managed Linux images publish their public host key through their local boot console; Celesto uses that trusted channel to identify the guest. Custom, Windows, or older images need a trusted `known_hosts` entry. Set `CELESTO_SSH_KNOWN_HOSTS` to a file provisioned through a trusted console or image-building process. Do not populate it from an unverified network scan.
 
+Managed Linux images built with this init script generate a fresh Ed25519 host key in memory on each cold boot. Restoring a running snapshot retains its key. If you customize these images, remove explicit `HostKey` entries from `sshd_config` and its included files. SSH stays disabled when the configuration specifies additional keys. Ed25519 signatures are not quantum-resistant. Migrating host authentication requires support in both the guest OpenSSH server and the clients that verify the console key, including Paramiko.
+
 Collected SSH command output is limited to 8 MiB. Use streaming output or write a large result to a file when needed. Streaming commands retain their execution deadline even while output arrives continuously.
 
 ## Limit browsing to public websites
@@ -44,4 +46,4 @@ The setup script removes the previous unrestricted passwordless grants for netwo
 
 ## Release requirements
 
-Source fixes do not update existing images or installed native extensions. Before releasing these changes, build and smoke-test both guest architectures and the supported images, publish the guest-agent and image assets, then update the image tag, rootfs checksums and the separate guest-agent checksums in the SDK. Verify source-checkout and installed-wheel paths before tagging the package. The repository's [release checklist](../AGENTS.md#release-checklist) governs that sequence.
+Source fixes do not update existing images or installed native extensions. Before releasing these changes, build and smoke-test both guest architectures and the supported images, publish the guest-agent and image assets, then update the image tag, rootfs checksums and the separate guest-agent checksums in the SDK. Verify source-checkout and installed-wheel paths before tagging the package. The repository's [release checklist](../CONTRIBUTING.md#guest-agent-and-published-images) governs that sequence.

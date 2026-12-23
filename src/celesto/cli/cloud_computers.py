@@ -8,7 +8,7 @@ from celesto import CloudComputer
 
 def run_cloud_computer(args: SimpleNamespace) -> int:
     from celesto.cli.main import _emit_cli_error, _emit_command_result
-    from celesto.cli.output import emit_json
+    from celesto.cli.output import emit_json, format_size_gb
 
     action = args.computer_action
     command = f"computer.{action}"
@@ -51,7 +51,7 @@ def run_cloud_computer(args: SimpleNamespace) -> int:
                 for row in rows:
                     print(
                         f"{row['computer_id']}\t{row['status']}\t{row['vcpus']} vCPUs"
-                        f"\t{row['ram_mb']} MiB RAM"
+                        f"\t{format_size_gb(int(row['ram_mb']))} RAM"
                     )
                 if not rows:
                     print("No cloud computers found.")
@@ -64,12 +64,17 @@ def run_cloud_computer(args: SimpleNamespace) -> int:
         elif action == "get":
             from celesto._providers.cloud import get_cloud_computer
 
-            data = get_cloud_computer(args.computer_id)
+            computer = get_cloud_computer(args.computer_id)
             if json_output:
-                emit_json(command, 0, data=data)
+                emit_json(command, 0, data=computer)
             else:
-                for key, value in data.items():
-                    print(f"{key}: {value}")
+                for key, value in computer.items():
+                    if key == "ram_mb":
+                        print(f"RAM: {format_size_gb(int(value))}")
+                    elif key == "disk_size_mb":
+                        print(f"Disk: {format_size_gb(int(value))}")
+                    else:
+                        print(f"{key}: {value}")
         elif action == "run":
             handle = CloudComputer.get(args.computer_id)
             result = handle.run(args.run_command, timeout=args.timeout)
@@ -97,11 +102,11 @@ def run_cloud_computer(args: SimpleNamespace) -> int:
                 print(f"Started cloud computer '{args.computer_id}'.")
         elif action == "port_publish":
             handle = CloudComputer.get(args.computer_id)
-            result = handle.publish_port(args.port_number)
+            port = handle.publish_port(args.port_number)
             if json_output:
-                emit_json(command, 0, data=result.model_dump())
+                emit_json(command, 0, data=port.model_dump())
             else:
-                print(result.url or f"Published port {args.port_number}.")
+                print(port.url or f"Published port {args.port_number}.")
         elif action == "port_list":
             handle = CloudComputer.get(args.computer_id)
             results = handle.published_ports()
@@ -114,9 +119,9 @@ def run_cloud_computer(args: SimpleNamespace) -> int:
                     print("No published ports.")
         elif action == "port_unpublish":
             handle = CloudComputer.get(args.computer_id)
-            result = handle.unpublish_port(args.port_number)
+            port = handle.unpublish_port(args.port_number)
             if json_output:
-                emit_json(command, 0, data=result.model_dump())
+                emit_json(command, 0, data=port.model_dump())
             else:
                 print(f"Unpublished port {args.port_number}.")
         elif action in {"delete", "terminal", "exec"}:

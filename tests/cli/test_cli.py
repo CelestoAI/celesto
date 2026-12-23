@@ -196,6 +196,28 @@ def test_all_commands_have_short_descriptions() -> None:
     assert missing == []
 
 
+def test_new_root_commands_are_resource_groups() -> None:
+    root = build_cli().commands
+    existing_flat_commands = {"completion", "doctor", "images", "prune", "setup", "ui", "update"}
+    unexpected_flat_commands = {
+        name
+        for name, command in root.items()
+        if not isinstance(command, click.Group) and name not in existing_flat_commands
+    }
+
+    assert not unexpected_flat_commands, "Register new commands beneath a resource group"
+
+
+def test_root_resource_groups_have_no_new_aliases() -> None:
+    names_by_group: dict[click.Group, set[str]] = {}
+    for name, command in build_cli().commands.items():
+        if isinstance(command, click.Group):
+            names_by_group.setdefault(command, set()).add(name)
+
+    aliases = {frozenset(names) for names in names_by_group.values() if len(names) > 1}
+    assert aliases == {frozenset({"computer", "sandbox"})}
+
+
 def test_json_error_preserves_empty_details(capsys: pytest.CaptureFixture[str]) -> None:
     """Explicit empty error details should survive JSON normalization."""
     from celesto.cli.output import emit_json

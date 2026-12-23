@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   publish-dashboard-dist:
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
 
     steps:
       - name: Check out repository

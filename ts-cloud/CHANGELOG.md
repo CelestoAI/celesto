@@ -1,5 +1,11 @@
 # Cloud TypeScript SDK changelog
 
+## Unreleased
+
+## 0.1.8
+
+- Read prepaid credit, hourly rates and automatic top-up settings with `Billing.balance()`, `Billing.rates()` and `Billing.autoTopup()`.
+
 ## 0.1.7
 
 - Moved the Cloud TypeScript SDK into the Celesto repository. The npm package

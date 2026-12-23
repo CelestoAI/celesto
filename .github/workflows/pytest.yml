@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [celesto-standard]
         python-version: ["3.13", "3.14"]
         # One macOS leg rather than the full cross-product: macOS runners are
         # slower to schedule, and a single job is enough to catch an assertion
@@ -27,7 +27,7 @@ jobs:
         # classifiers and CONTRIBUTING.md documents it as a dev platform, but
         # the suite had never run on it.
         include:
-          # `label` is undefined on the ubuntu legs, so it renders empty and their
+          # `label` is undefined on the Linux legs, so it renders empty and their
           # existing check names are untouched -- required status checks and the
           # merge queue gate on those names.
           - os: macos-latest
@@ -45,7 +45,8 @@ jobs:
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          # Match the previous runner until the HTTP header tests support 3.14.11.
+          python-version: ${{ matrix.python-version == '3.14' && '3.14.10' || matrix.python-version }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -70,7 +71,7 @@ jobs:
 
       # uv workspace resolves celesto-core from local celesto-core/ directory
       - name: Install dependencies
-        run: uv sync --extra dev --extra dashboard --extra server --python ${{ matrix.python-version }}
+        run: uv sync --extra dev --extra dashboard --extra server --python "$pythonLocation/bin/python"
 
       # Netlink is a Linux interface, so HAS_NETLINK is False on macOS by
       # design. Assert the strong property where it applies; macOS asserts the
@@ -102,7 +103,10 @@ jobs:
 
       - name: Run pytest
         # Generated-client-only contracts have their own path-filtered workflow.
-        run: uv run pytest --ignore=tests/test_generated_cloud_client.py
+        run: |
+          # Console identity fixtures must not be writable by other accounts.
+          umask 022
+          uv run pytest --ignore=tests/test_generated_cloud_client.py
 
       # The guest agent is pure Rust and does not link against Python, so
       # running it once is enough to cover the whole matrix.
@@ -111,7 +115,7 @@ jobs:
         run: cargo test -p celesto-guest-agent
 
   package-smoke:
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     env:
       UV_CACHE_DIR: /tmp/uv-cache
 

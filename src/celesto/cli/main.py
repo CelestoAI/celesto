@@ -3585,6 +3585,8 @@ def _command_name_from_argv(args: Sequence[str]) -> str:
         "server",
         "image",
         "auth",
+        "bazel",
+        "billing",
     }:
         if tokens[0] == "image" and tokens[1] == "ls":
             # "ls" is an alias of "list"; successful runs report

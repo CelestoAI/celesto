@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: celesto-small
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

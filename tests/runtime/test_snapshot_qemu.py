@@ -14,11 +14,14 @@
 
 """QEMU snapshot lifecycle regression tests."""
 
+import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,7 +38,7 @@ from celesto.exceptions import (
     VMNotFoundError,
 )
 from celesto.qmp import QMPDirtyBitmap, QMPJobFailedError, QMPJobTimeoutError
-from celesto.runtime.base import QemuDirtyBitmapBackup
+from celesto.runtime.base import QemuDirtyBitmapBackup, RuntimeLaunch
 from celesto.runtime.qemu import (
     _QEMU_BLOCK_NODE_NAME_MAX,
     QemuRuntimeAdapter,
@@ -53,7 +56,7 @@ from celesto.types import (
     VMState,
     VsockConfig,
 )
-from celesto.vm import CelestoManager
+from celesto.vm import CelestoManager, _start_bounded_console
 
 
 @pytest.fixture
@@ -778,14 +781,570 @@ def test_restore_qemu_snapshot_rolls_back_new_vm_resources_on_failure(
     assert not (qemu_smol_vm.data_dir / "disks" / "vm001.qcow2").exists()
 
 
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(
+    ("failure_phase", "recovery"),
+    [
+        ("publication", "stop"),
+        ("persistence", "stop"),
+        ("readiness", "stop"),
+        ("interrupt", "none"),
+        ("readiness", "async_stop"),
+        ("readiness", "delete"),
+        ("readiness", "async_delete"),
+        ("readiness", "restore"),
+        ("readiness", "stop_persistence"),
+        ("readiness", "async_stop_persistence"),
+        ("handoff", "stop"),
+        ("registration", "stop"),
+        ("rollback_once", "none"),
+        ("rollback_both", "stop"),
+        ("state_interrupt", "stop"),
+        ("start_handoff", "none"),
+        ("async_start_handoff", "none"),
+        ("start_persistence", "none"),
+        ("async_start_persistence", "none"),
+        ("retired_pid", "none"),
+        ("retired_before_stop", "none"),
+        ("retired_cleanup", "none"),
+        ("retired_start", "none"),
+        ("retired_async_start", "none"),
+        ("retired_publication", "none"),
+        ("retired_cleanup_retry", "stop"),
+        ("retired_cleanup_retry", "async_stop"),
+        ("retired_publish_cleanup", "stop"),
+        ("retired_publish_cleanup", "async_stop"),
+    ],
+)
+def test_restore_rollback_preserves_real_process_ownership(
+    qemu_smol_vm: CelestoManager,
+    qemu_config: VMConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing: bool,
+    failure_phase: str,
+    recovery: str,
+) -> None:
+    """Failed stop cannot authorize disk rollback; Ctrl+C must clean an owned child."""
+    _create_qemu_vm(qemu_smol_vm, qemu_config)
+    original = qemu_smol_vm.get("vm001")
+    assert original.network is not None and original.config.rootfs_path is not None
+    managed = original.config.rootfs_path
+    original_bytes = managed.read_bytes()
+    owner = qemu_smol_vm._read_disk_owner_bytes(managed)
+    saved = tmp_path / "process-snapshot.qcow2"
+    saved.write_text("restored data")
+    snapshot = SnapshotInfo(
+        snapshot_id="process-rollback",
+        vm_id=original.vm_id,
+        backend="qemu",
+        vm_config=original.config,
+        network_config=original.network,
+        artifacts=SnapshotArtifacts(disk_path=saved),
+        created_at=datetime.now(UTC),
+    )
+    qemu_smol_vm.state.create_snapshot(snapshot)
+    start_only = failure_phase in {
+        "start_handoff",
+        "async_start_handoff",
+        "start_persistence",
+        "async_start_persistence",
+        "retired_start",
+        "retired_async_start",
+    }
+    retired = failure_phase.startswith("retired_")
+    if existing:
+        qemu_smol_vm.state.update_vm(original.vm_id, status=VMState.STOPPED)
+    elif not start_only:
+        qemu_smol_vm.delete(original.vm_id)
+    adapter = qemu_smol_vm._runtime_adapter_for_backend("qemu")
+    real_stop = adapter.stop
+    allow_stop = failure_phase == "interrupt" or start_only or retired
+    allow_error_publication = (
+        not recovery.endswith("_persistence") and failure_phase != "state_interrupt"
+    )
+    children = []
+    child_writers = []
+    relays = []
+    staged = []
+    ready = tmp_path / "process-ready"
+    if failure_phase == "async_start_handoff":
+        failure = OSError("launch cleanup failed")
+    elif failure_phase in {"interrupt", "handoff", "registration", "start_handoff"}:
+        failure = KeyboardInterrupt("restore interrupted")
+    else:
+        failure = CelestoError("publication failed")
+
+    def copy_disk(source, target):
+        shutil.copy2(source, target)
+        staged.append(target)
+
+    real_popen = subprocess.Popen
+    child_script = (
+        "import os,pathlib,sys; f=open(sys.argv[1],'rb'); "
+        "pathlib.Path(sys.argv[2]).touch(); os.read(int(sys.argv[3]),1)"
+    )
+
+    def launch(command, *args, **options):
+        if "-machine" not in command:
+            return real_popen(command, *args, **options)
+        ready.unlink(missing_ok=True)
+        child_read, child_write = os.pipe()
+        child_writers.append(child_write)
+        options["pass_fds"] = (*options.get("pass_fds", ()), child_read)
+        try:
+            child = real_popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    child_script,
+                    str(managed if start_only else staged[-1]),
+                    str(ready),
+                    str(child_read),
+                ],
+                *args,
+                **options,
+            )
+        finally:
+            os.close(child_read)
+        children.append(child)
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists(), "owned child did not open the staged disk"
+        return child
+
+    stop_calls = 0
+
+    def stop(info, **options):
+        nonlocal stop_calls
+        stop_calls += 1
+        if failure_phase == "rollback_once":
+            if stop_calls == 1:
+                raise KeyboardInterrupt("rollback interrupted")
+            return real_stop(info, **options)
+        if not allow_stop:
+            if failure_phase == "rollback_both":
+                raise KeyboardInterrupt("rollback interrupted")
+            raise CelestoError("owned process could not stop")
+        return real_stop(info, **options)
+
+    def runtime_ready(*_args):
+        if failure_phase in {"retired_cleanup", "retired_cleanup_retry", "retired_publish_cleanup"}:
+            _args[1].parent.mkdir(parents=True, exist_ok=True)
+            _args[1].touch()
+        if failure_phase in {"retired_start", "retired_async_start"}:
+            children[0].terminate()
+            children[0].wait(timeout=5)
+            raise failure
+        if failure_phase == "interrupt" or (
+            failure_phase in {"readiness", "state_interrupt"} and not allow_stop
+        ):
+            raise failure
+
+    update_vm = qemu_smol_vm.state.update_vm
+    failed_persistence = False
+
+    def publish(vm_id, **updates):
+        nonlocal failed_persistence
+        if updates.get("status") == VMState.ERROR and not allow_error_publication:
+            if failure_phase == "state_interrupt":
+                raise KeyboardInterrupt("error publication interrupted")
+            raise CelestoError("error state unavailable")
+        if (
+            failure_phase == "persistence"
+            and updates.get("status") == VMState.PAUSED
+            or failure_phase in {"start_persistence", "async_start_persistence"}
+            and updates.get("status") == VMState.RUNNING
+        ) and not failed_persistence:
+            failed_persistence = True
+            raise failure
+        return update_vm(vm_id, **updates)
+
+    monkeypatch.setattr(qemu_smol_vm, "_find_qemu_binary", lambda: Path(sys.executable))
+    monkeypatch.setattr(qemu_smol_vm, "_runtime_adapter_for_snapshot", lambda _snapshot: adapter)
+    monkeypatch.setattr(qemu_smol_vm, "_runtime_adapter_for_backend", lambda _backend: adapter)
+    monkeypatch.setattr(adapter, "_copy_disk_standalone", copy_disk)
+    monkeypatch.setattr(adapter, "_wait_for_runtime", runtime_ready)
+    monkeypatch.setattr(adapter, "stop", stop)
+    monkeypatch.setattr(qemu_smol_vm.state, "update_vm", publish)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    client = _mock_qmp_client()
+    if failure_phase in {"rollback_once", "rollback_both"} or (
+        retired and failure_phase != "retired_publish_cleanup"
+    ):
+        client.snapshot_load.side_effect = failure
+    monkeypatch.setattr("celesto.runtime.qemu.QMPClient", MagicMock(return_value=client))
+    interrupted = False
+    retired_probes = []
+    retired_signals = []
+    if retired:
+        real_running = adapter._context.is_process_running
+        real_kill = os.kill
+
+        def running(pid):
+            if children and pid == children[0].pid and children[0].returncode is not None:
+                retired_probes.append(pid)
+                return True  # Simulate the old numeric PID now naming another process.
+            return real_running(pid)
+
+        def signal_process(pid, sig):
+            if children and pid == children[0].pid and children[0].returncode is not None:
+                retired_signals.append((pid, sig))
+                raise AssertionError("attempted to signal a retired child PID")
+            return real_kill(pid, sig)
+
+        monkeypatch.setattr(adapter._context, "is_process_running", running)
+        monkeypatch.setattr(os, "kill", signal_process)
+        if failure_phase == "retired_publication":
+            real_copy = VMInfo.model_copy
+
+            def retire_copy(info, **options):
+                nonlocal interrupted
+                if options.get("update") == {"pid": None} and not interrupted:
+                    interrupted = True
+                    raise KeyboardInterrupt("PID retirement interrupted")
+                return real_copy(info, **options)
+
+            monkeypatch.setattr(VMInfo, "model_copy", retire_copy)
+        if failure_phase == "retired_before_stop":
+
+            def load_failure(*_args):
+                children[0].terminate()
+                children[0].wait(timeout=5)
+                raise failure
+
+            client.snapshot_load.side_effect = load_failure
+        if failure_phase in {"retired_cleanup", "retired_cleanup_retry", "retired_publish_cleanup"}:
+            real_unlink = adapter._context.unlink_socket
+            unlink_failures = 0
+
+            def unlink(path):
+                nonlocal interrupted, unlink_failures
+                limit = 2 if failure_phase == "retired_cleanup_retry" else 1
+                if children and children[0].returncode is not None and unlink_failures < limit:
+                    unlink_failures += 1
+                    interrupted = True
+                    raise KeyboardInterrupt("socket cleanup interrupted")
+                return real_unlink(path)
+
+            monkeypatch.setattr(adapter._context, "unlink_socket", unlink)
+
+    if failure_phase in {"handoff", "start_handoff", "async_start_handoff"}:
+        qemu_smol_vm._qemu_log_limit_bytes = 8 * 1024**2
+
+        def console(*args, **options):
+            relay = _start_bounded_console(*args, **options)
+            relays.append(relay)
+            assert relay.stdin is not None
+            close = relay.stdin.close
+
+            def close_with_interrupt():
+                nonlocal interrupted
+                close()
+                if children and not interrupted:
+                    interrupted = True
+                    raise failure
+
+            monkeypatch.setattr(relay.stdin, "close", close_with_interrupt)
+            return relay
+
+        monkeypatch.setattr("celesto.vm._start_bounded_console", console)
+    elif failure_phase == "registration":
+
+        class LogFiles(dict):
+            def __setitem__(self, key, value):
+                nonlocal interrupted
+                if children and not interrupted:
+                    interrupted = True
+                    raise failure
+                super().__setitem__(key, value)
+
+        monkeypatch.setattr(qemu_smol_vm, "_log_files", LogFiles(qemu_smol_vm._log_files))
+    try:
+        if failure_phase in {"start_persistence", "async_start_persistence"}:
+            qemu_smol_vm._qemu_log_limit_bytes = 8 * 1024**2
+        if failure_phase in {"publication", "retired_publish_cleanup"}:
+            monkeypatch.setattr(
+                qemu_smol_vm.state, "mark_snapshot_restored", MagicMock(side_effect=failure)
+            )
+        with pytest.raises(BaseException) as caught:
+            if failure_phase in {
+                "async_start_handoff",
+                "async_start_persistence",
+                "retired_async_start",
+            }:
+                asyncio.run(qemu_smol_vm.async_start(original.vm_id))
+            elif start_only:
+                qemu_smol_vm.start(original.vm_id)
+            else:
+                qemu_smol_vm.restore_snapshot(snapshot.snapshot_id)
+        assert caught.value is failure
+        assert len(children) == 1
+        if start_only:
+            assert children[0].poll() is not None
+            if retired:
+                assert not retired_probes and not retired_signals
+            failed = qemu_smol_vm.get(original.vm_id)
+            assert failed.status == VMState.ERROR and failed.pid is None
+            assert original.vm_id not in qemu_smol_vm._unrecorded_public_launches
+            assert original.vm_id not in qemu_smol_vm._qemu_console_relays
+            assert managed.read_bytes() == original_bytes
+            qemu_smol_vm.delete(original.vm_id)
+        elif retired and recovery in {"stop", "async_stop"}:
+            assert children[0].poll() is not None
+            assert not retired_probes and not retired_signals
+            pending = qemu_smol_vm._unrecorded_public_launches[original.vm_id]
+            assert pending.pid is None
+            assert pending.control_socket_path is not None and pending.control_socket_path.exists()
+            failed = qemu_smol_vm.state.get_vm(original.vm_id)
+            assert failed.status == VMState.ERROR and failed.pid is None
+            if recovery == "async_stop":
+                asyncio.run(qemu_smol_vm.async_stop(original.vm_id))
+            else:
+                qemu_smol_vm.stop(original.vm_id)
+            assert not pending.control_socket_path.exists()
+            assert original.vm_id not in qemu_smol_vm._unrecorded_public_launches
+            assert not retired_probes and not retired_signals
+            qemu_smol_vm.delete(original.vm_id)
+        elif failure_phase in {"interrupt", "rollback_once"} or retired:
+            assert children[0].poll() is not None
+            if retired:
+                assert not retired_probes and not retired_signals
+                assert original.vm_id not in qemu_smol_vm._unrecorded_public_launches
+                assert children[0].pid not in qemu_smol_vm._process_handles
+                if failure_phase == "retired_cleanup":
+                    assert interrupted
+                    assert "socket cleanup interrupted" in " ".join(failure.__notes__)
+                if failure_phase == "retired_publication":
+                    assert interrupted
+                    assert "PID retirement interrupted" in " ".join(failure.__notes__)
+            if existing:
+                assert managed.read_bytes() == original_bytes
+                assert qemu_smol_vm._read_disk_owner_bytes(managed) == owner
+            else:
+                with pytest.raises(VMNotFoundError):
+                    qemu_smol_vm.get(original.vm_id)
+        else:
+            assert children[0].poll() is None
+            retained = qemu_smol_vm.get(original.vm_id)
+            if allow_error_publication:
+                assert retained.pid == children[0].pid and retained.status == VMState.ERROR
+            else:
+                assert retained.pid is None
+                with pytest.raises(CelestoError, match="is still stopping"):
+                    qemu_smol_vm.start(original.vm_id)
+            if failure_phase in {"publication", "persistence"}:
+                assert managed.read_text() == "restored data"
+            else:
+                assert staged[0].exists()
+            stop_error = (
+                "rollback interrupted"
+                if failure_phase == "rollback_both"
+                else "owned process could not stop"
+            )
+            assert stop_error in " ".join(failure.__notes__)
+            if existing:
+                assert any(
+                    path.read_bytes() == original_bytes
+                    for path in managed.parent.glob(f"{managed.name}.backup-*")
+                )
+            allow_stop = True
+            if failure_phase == "state_interrupt":
+                allow_error_publication = True
+            if recovery.endswith("_persistence"):
+                with pytest.raises(CelestoError, match="error state unavailable"):
+                    if recovery == "async_stop_persistence":
+                        asyncio.run(qemu_smol_vm.async_stop(original.vm_id))
+                    else:
+                        qemu_smol_vm.stop(original.vm_id)
+                assert children[0].poll() is not None
+                with pytest.raises(CelestoError, match="is still stopping"):
+                    qemu_smol_vm.start(original.vm_id)
+                with pytest.raises(CelestoError, match="is still stopping"):
+                    asyncio.run(qemu_smol_vm.async_start(original.vm_id))
+                allow_error_publication = True
+                # Persistence retry must not signal the exited process again.
+                monkeypatch.setattr(adapter, "stop", MagicMock(side_effect=AssertionError))
+            if recovery == "restore":
+                assert qemu_smol_vm.restore_snapshot(snapshot.snapshot_id).status == VMState.PAUSED
+                assert len(children) == 2
+                assert managed.read_text() == "restored data"
+                assert original.vm_id not in qemu_smol_vm._unrecorded_public_launches
+                qemu_smol_vm.stop(original.vm_id)
+                qemu_smol_vm.delete(original.vm_id)
+            elif recovery == "async_delete":
+                asyncio.run(qemu_smol_vm.async_delete(original.vm_id))
+            elif recovery == "delete":
+                qemu_smol_vm.delete(original.vm_id)
+            else:
+                stopped = (
+                    asyncio.run(qemu_smol_vm.async_stop(original.vm_id))
+                    if recovery in {"async_stop", "async_stop_persistence"}
+                    else qemu_smol_vm.stop(original.vm_id)
+                )
+                assert stopped.status == VMState.ERROR and stopped.pid is None
+                with pytest.raises(CelestoError, match="Cannot start computer in state 'error'"):
+                    qemu_smol_vm.start(original.vm_id)
+                with pytest.raises(CelestoError, match="Cannot start computer in state 'error'"):
+                    asyncio.run(qemu_smol_vm.async_start(original.vm_id))
+                qemu_smol_vm.delete(original.vm_id)
+            assert all(child.poll() is not None for child in children)
+            assert not managed.exists() and not any(path.exists() for path in staged)
+        assert saved.read_text() == "restored data"
+    finally:
+        for writer in child_writers:
+            os.close(writer)
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+        for relay in relays:
+            try:
+                relay.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                relay.kill()
+                relay.wait(timeout=5)
+        qemu_smol_vm._process_handles.clear()
+        qemu_smol_vm.close()
+
+
+@pytest.mark.parametrize("console_timeout", [False, True])
+@pytest.mark.parametrize("failure_stage", ["launch", "publish"])
+def test_failed_restore_retains_new_row_until_console_cleanup_finishes(
+    qemu_smol_vm: CelestoManager,
+    qemu_config: VMConfig,
+    tmp_path: Path,
+    console_timeout: bool,
+    failure_stage: str,
+) -> None:
+    """A pending writer must leave a reachable row and retryable artifacts."""
+    _create_qemu_vm(qemu_smol_vm, qemu_config)
+    original = qemu_smol_vm.get("vm001")
+    assert original.network is not None
+    snapshot_disk = tmp_path / "saved.qcow2"
+    snapshot_disk.write_text("snapshot")
+    snapshot = SnapshotInfo(
+        snapshot_id="pending-restore",
+        vm_id=original.vm_id,
+        backend="qemu",
+        vm_config=original.config,
+        network_config=original.network,
+        artifacts=SnapshotArtifacts(disk_path=snapshot_disk),
+        created_at=datetime.now(UTC),
+    )
+    qemu_smol_vm.state.create_snapshot(snapshot)
+    qemu_smol_vm.delete(original.vm_id)
+    failure = CelestoError("restore fixture failed")
+    relay = MagicMock()
+    if console_timeout:
+        relay.wait.side_effect = subprocess.TimeoutExpired("console", 5)
+    adapter = MagicMock()
+    artifacts: list[Path] = []
+
+    def restore(request):
+        disk = request.managed_disk_path
+        backing = disk.with_name(f"{disk.name}.backing-0.qcow2")
+        disk.write_text("restored disk")
+        backing.write_text("backing disk")
+        artifacts.extend([disk, backing])
+        qemu_smol_vm._qemu_console_relays[original.vm_id] = relay
+        if failure_stage == "launch":
+            raise failure
+        return RuntimeLaunch(pid=98765, control_socket_path=None, status=VMState.RUNNING)
+
+    adapter.restore_snapshot.side_effect = restore
+    managed = qemu_smol_vm.data_dir / "disks" / "vm001.qcow2"
+    try:
+        with (
+            patch.object(qemu_smol_vm, "_runtime_adapter_for_snapshot", return_value=adapter),
+            patch.object(qemu_smol_vm.state, "mark_snapshot_restored", side_effect=failure),
+            pytest.raises(CelestoError, match="restore fixture failed") as caught,
+        ):
+            qemu_smol_vm.restore_snapshot(snapshot.snapshot_id)
+        assert caught.value is failure
+        if console_timeout:
+            failed = qemu_smol_vm.get(original.vm_id)
+            assert failed.status == VMState.ERROR and failed.pid is None
+            assert managed.exists() and artifacts[1].exists()
+            assert "Console cleanup is still pending" in " ".join(failure.__notes__)
+            relay.wait.side_effect = None
+            relay.wait.return_value = 0
+            qemu_smol_vm.stop(original.vm_id)
+            assert original.vm_id not in qemu_smol_vm._qemu_console_relays
+            qemu_smol_vm.delete(original.vm_id)
+        with pytest.raises(VMNotFoundError):
+            qemu_smol_vm.get(original.vm_id)
+        assert not managed.exists()
+        assert not any(path.exists() for path in artifacts)
+        assert snapshot_disk.read_text() == "snapshot"
+    finally:
+        qemu_smol_vm._qemu_console_relays.clear()
+        qemu_smol_vm.close()
+
+
+def test_restore_finishes_pending_console_before_staging_disks(
+    qemu_smol_vm: CelestoManager, qemu_config: VMConfig, tmp_path: Path
+) -> None:
+    _create_qemu_vm(qemu_smol_vm, qemu_config)
+    original = qemu_smol_vm.state.update_vm("vm001", status=VMState.STOPPED)
+    managed = original.config.rootfs_path
+    assert managed is not None and original.network is not None
+    original_bytes = managed.read_bytes()
+    owner = qemu_smol_vm._read_disk_owner_bytes(managed)
+    disk = tmp_path / "saved.qcow2"
+    disk.write_text("snapshot")
+    snapshot = SnapshotInfo(
+        snapshot_id="pending-preflight",
+        vm_id=original.vm_id,
+        backend="qemu",
+        vm_config=original.config,
+        network_config=original.network,
+        artifacts=SnapshotArtifacts(disk_path=disk),
+        created_at=datetime.now(UTC),
+    )
+    qemu_smol_vm.state.create_snapshot(snapshot)
+    relay = MagicMock()
+    relay.wait.side_effect = subprocess.TimeoutExpired("console", 5)
+    qemu_smol_vm._qemu_console_relays[original.vm_id] = relay
+    adapter = MagicMock()
+
+    def restore(request):
+        qemu_smol_vm._close_runtime_log(original.vm_id, "qemu")
+        request.managed_disk_path.write_text("restored disk")
+        return RuntimeLaunch(pid=98765, control_socket_path=None, status=VMState.PAUSED)
+
+    adapter.restore_snapshot.side_effect = restore
+    try:
+        with patch.object(qemu_smol_vm, "_runtime_adapter_for_snapshot", return_value=adapter):
+            with pytest.raises(CelestoError, match="Console cleanup is still pending"):
+                qemu_smol_vm.restore_snapshot(snapshot.snapshot_id)
+            assert qemu_smol_vm.get(original.vm_id).status == VMState.STOPPED
+            assert managed.read_bytes() == original_bytes
+            assert qemu_smol_vm._read_disk_owner_bytes(managed) == owner
+            adapter.restore_snapshot.assert_not_called()
+            relay.wait.side_effect = None
+            relay.wait.return_value = 0
+            assert qemu_smol_vm.restore_snapshot(snapshot.snapshot_id).status == VMState.PAUSED
+            adapter.restore_snapshot.assert_called_once()
+    finally:
+        qemu_smol_vm._qemu_console_relays.clear()
+        qemu_smol_vm.close()
+
+
+@pytest.mark.parametrize("console_timeout", [False, True])
 def test_restore_qemu_snapshot_restores_backup_when_status_update_fails(
     qemu_smol_vm: CelestoManager,
     qemu_config: VMConfig,
+    console_timeout: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Rollback should restore the original disk even if state status update fails."""
+    """Disk/owner rollback must survive both persistence and console failures."""
     _create_qemu_vm(qemu_smol_vm, qemu_config)
     managed_disk = qemu_smol_vm.data_dir / "disks" / "vm001.qcow2"
     managed_disk.write_text("original-managed-qcow2")
+    previous_owner = qemu_smol_vm._read_disk_owner_bytes(managed_disk)
     vm_info = qemu_smol_vm.get("vm001")
     assert vm_info.network is not None
 
@@ -803,13 +1362,28 @@ def test_restore_qemu_snapshot_restores_backup_when_status_update_fails(
     snapshot.artifacts.disk_path.write_text("snapshotted-qcow2")
     qemu_smol_vm.state.create_snapshot(snapshot)
 
+    relay = MagicMock()
+    if console_timeout:
+        relay.wait.side_effect = subprocess.TimeoutExpired("console", 5)
+
+    def fail_state_update(*_args, **_kwargs):
+        # This attempt's writer appears after the pending-writer preflight.
+        if console_timeout:
+            qemu_smol_vm._qemu_console_relays["vm001"] = relay
+        raise CelestoError("state failed")
+
     with (
-        patch.object(qemu_smol_vm.state, "update_vm", side_effect=CelestoError("state failed")),
+        patch.object(qemu_smol_vm.state, "update_vm", side_effect=fail_state_update),
         pytest.raises(CelestoError, match="state failed"),
     ):
         qemu_smol_vm.restore_snapshot("snap-001")
 
     assert managed_disk.read_text() == "original-managed-qcow2"
+    assert qemu_smol_vm._read_disk_owner_bytes(managed_disk) == previous_owner
+    if console_timeout:
+        assert qemu_smol_vm._qemu_console_relays["vm001"] is relay
+        assert "Console cleanup is still pending" in caplog.text
+        qemu_smol_vm._qemu_console_relays.clear()
 
 
 def test_restore_qemu_snapshot_preserves_existing_managed_disk_on_failure(

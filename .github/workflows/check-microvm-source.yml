@@ -1,0 +1,46 @@
+name: Check microVM kernel source
+
+on:
+  pull_request:
+    paths:
+      - "kernel/microvm/**"
+      - ".github/workflows/check-microvm-source.yml"
+  schedule:
+    - cron: "23 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash kernel/microvm/check-source.sh
+
+  # Exercise both native targets without providing any publishing credentials.
+  compile:
+    if: github.event_name == 'pull_request'
+    needs: stable
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        profile: [sandbox, github-ci]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison flex libelf-dev libssl-dev xz-utils
+      - run: bash kernel/microvm/build.sh
+        env:
+          CELESTO_KERNEL_PROFILE: ${{ matrix.profile }}
+          CELESTO_ARCH_OVERRIDE: ${{ matrix.arch }}

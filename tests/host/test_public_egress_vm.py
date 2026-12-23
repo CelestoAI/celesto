@@ -490,12 +490,13 @@ def test_failed_interrupted_start_cleanup_retains_public_process_ownership(
     """
     manager, vm_id, children = public_runtime
     ports: list[int] = []
+    original = KeyboardInterrupt("test startup interrupted")
 
     def interrupt(_self: object, *_args: object) -> None:
         info = manager.get(vm_id)
         assert info.network is not None and info.network.egress_proxy_host_port is not None
         ports.append(info.network.egress_proxy_host_port)
-        raise KeyboardInterrupt
+        raise original
 
     def deny_kill(*_args: object) -> None:
         raise PermissionError("test termination denied")
@@ -504,8 +505,10 @@ def test_failed_interrupted_start_cleanup_retains_public_process_ownership(
     with monkeypatch.context() as blocked:
         blocked.setattr("os.kill", deny_kill)
         blocked.setattr(manager, "_kill_process", deny_kill)
-        with pytest.raises(PermissionError):
+        with pytest.raises(KeyboardInterrupt) as caught:
             manager.start(vm_id)
+        assert caught.value is original
+        assert "test termination denied" in " ".join(getattr(original, "__notes__", []))
         assert children[0].poll() is None
         with socket.create_connection(("127.0.0.1", ports[0]), timeout=1):
             pass

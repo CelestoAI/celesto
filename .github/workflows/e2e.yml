@@ -68,7 +68,7 @@ jobs:
     name: qemu
     needs: qemu-e2e
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    runs-on: ubuntu-latest
+    runs-on: celesto-small
     steps:
       - name: Check QEMU results
         env:
@@ -81,7 +81,7 @@ jobs:
     name: firecracker
     needs: firecracker-e2e
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
-    runs-on: ubuntu-latest
+    runs-on: celesto-small
     steps:
       - name: Check Firecracker results
         env:

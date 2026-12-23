@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
+import hashlib
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ import os
 import platform
 import pwd
 import re
+import selectors
 import shlex
 import shutil
 import signal
@@ -36,10 +38,11 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager, suppress
+from collections.abc import AsyncIterator, Coroutine, Iterator
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TextIO, cast
@@ -52,6 +55,7 @@ from celesto.exceptions import (
     BridgeTapOwnershipError,
     CelestoError,
     NetworkError,
+    OperationTimeoutError,
     SnapshotAlreadyExistsError,
     SnapshotNotFoundError,
     VMAlreadyExistsError,
@@ -60,6 +64,8 @@ from celesto.exceptions import (
 from celesto.host._public_egress_session import PublicEgressSession
 from celesto.host.manager import HostCapability, HostManager
 from celesto.host.network import NetworkManager, check_network_prerequisites, resolve_domains_to_ips
+from celesto.runtime._qemu_console import MIN_CONSOLE_LIMIT_BYTES
+from celesto.runtime._qemu_tap import open_qemu_tap
 from celesto.runtime.backends import (
     BACKEND_FIRECRACKER,
     BACKEND_LIBKRUN,
@@ -80,6 +86,7 @@ from celesto.runtime.guest_platforms import get_guest_platform
 from celesto.runtime.libkrun import LibkrunRuntimeAdapter
 from celesto.runtime.qemu import QEMU_ROOT_NODE_NAME, QemuRuntimeAdapter
 from celesto.runtime.qemu_args import build_qemu_argv
+from celesto.runtime.smbios import build_smbios_tables
 from celesto.runtime.vz import VzRuntimeAdapter
 from celesto.ssh_trust import save_snapshot_host_key, snapshot_host_key
 from celesto.storage import (
@@ -103,6 +110,10 @@ from celesto.types import (
     VsockConfig,
 )
 from celesto.utils import RUNTIME_PRIVILEGE_SETUP_HINT, which
+
+
+class _VMOperationBusyError(CelestoError):
+    """A conflicting operation still owns the computer."""
 
 
 def _validate_cleanup_id(vm_id: str) -> None:
@@ -150,6 +161,34 @@ def _reject_external_qcow2_files(path: Path) -> None:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _note_cleanup_failure(original: BaseException, cleanup: BaseException) -> None:
+    detail = str(cleanup) or type(cleanup).__name__
+    original.add_note(detail)
+    logger.warning("%s", detail)
+
+
+async def _await_claimed_worker(work: Coroutine[Any, Any, None]) -> None:
+    """Defer caller cancellation until the worker finishes under the VM operation guard."""
+    worker = asyncio.create_task(work)
+    cancelled = False
+    while True:
+        try:
+            await asyncio.shield(worker)
+            break
+        except asyncio.CancelledError:
+            if worker.cancelled():
+                raise
+            cancelled = True
+        except Exception as worker_error:
+            if cancelled:
+                logger.warning("%s", worker_error)
+                raise asyncio.CancelledError from worker_error
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
+
 
 # Default paths
 DEFAULT_DATA_DIR_ENV = "CELESTO_DATA_DIR"
@@ -408,10 +447,18 @@ def _is_usable_dir(path: Path) -> bool:
     return os.access(path, os.W_OK | os.X_OK)
 
 
-def _open_runtime_log(path: Path, *, ssh_host_key: str | None = None) -> TextIO:
+def _open_runtime_log(
+    path: Path, *, ssh_host_key: str | None = None, read_write: bool = False
+) -> TextIO:
     """Start a private console without following or truncating an unsafe file."""
     descriptor = os.open(
-        path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600
+        path,
+        (os.O_RDWR if read_write else os.O_WRONLY)
+        | os.O_CREAT
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+        | os.O_NONBLOCK,
+        0o600,
     )
     try:
         info = os.fstat(descriptor)
@@ -424,14 +471,35 @@ def _open_runtime_log(path: Path, *, ssh_host_key: str | None = None) -> TextIO:
                 f"Console file '{path}' cannot be used safely; run "
                 f"'celesto computer delete {path.stem}' before recreating the computer."
             )
-        # A previous boot may have created a group-writable log. Validate the
-        # retained descriptor before changing its mode or discarding its data.
-        os.fchmod(descriptor, 0o600)
-        os.ftruncate(descriptor, 0)
+        if read_write:
+            # A reattached manager cannot wait on another process's detached
+            # relay. Give each bounded-console boot a fresh inode so late old
+            # pipe bytes cannot overwrite the next boot's diagnostics. Validate
+            # the retained file above before replacing its pathname.
+            fresh, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            try:
+                # Root preserves the validated sudo user's owner/group. An
+                # ordinary owner keeps the fresh inode's normal group: their
+                # old group may no longer be one they can assign.
+                if os.geteuid() == 0:
+                    os.fchown(fresh, info.st_uid, info.st_gid)
+                os.fchmod(fresh, 0o600)
+                os.replace(temporary, path)
+            except BaseException:
+                os.close(fresh)
+                Path(temporary).unlink(missing_ok=True)
+                raise
+            os.close(descriptor)
+            descriptor = fresh
+        else:
+            # A previous boot may have created a group-writable log. Validate
+            # its descriptor before changing its mode or discarding its data.
+            os.fchmod(descriptor, 0o600)
+            os.ftruncate(descriptor, 0)
     except BaseException:
         os.close(descriptor)
         raise
-    handle = os.fdopen(descriptor, "w")
+    handle = os.fdopen(descriptor, "w+" if read_write else "w")
     try:
         if ssh_host_key is not None:
             # A memory restore resumes past init. Provision its saved, verified
@@ -442,6 +510,156 @@ def _open_runtime_log(path: Path, *, ssh_host_key: str | None = None) -> TextIO:
     except BaseException:
         handle.close()
         raise
+
+
+def _watch_console_errors(
+    relay: subprocess.Popen[bytes], log_name: str, error_tail: bytearray
+) -> None:
+    """Drain bounded diagnostics without retaining a manager or its log handle."""
+    assert relay.stderr is not None
+    with relay.stderr:
+        while chunk := relay.stderr.read(4096):
+            error_tail.extend(chunk)
+            del error_tail[:-4096]
+    status = relay.wait()
+    if status:
+        detail = " ".join(error_tail.decode("utf-8", errors="replace").split())
+        logger.warning(
+            "Console writer for '%s' stopped unexpectedly (exit %s). %s",
+            log_name,
+            status,
+            detail,
+        )
+
+
+def _start_bounded_console(
+    log_file: TextIO,
+    limit: int,
+    *,
+    group: Path | None = None,
+    deadline_epoch: float | None = None,
+    log_path: Path | None = None,
+) -> subprocess.Popen[bytes]:
+    """Join the VM budget, then await the detached writer on a high-FD-safe pipe."""
+    if type(limit) is not int or limit < MIN_CONSOLE_LIMIT_BYTES:
+        raise CelestoError("QEMU console retention must be at least 8 MiB.")
+    import fcntl
+
+    log_fd = log_file.fileno()
+    ready_read, ready_write = os.pipe()
+    relay = None
+    duplicate_log_fd = None
+    diagnostics_started = False
+    error_tail = bytearray()
+
+    def drain_errors() -> bool:
+        if relay is None or relay.stderr is None:
+            return True
+        # Bound each drain as well as retention: a failed child must never
+        # extend cleanup by leaving another writer on its diagnostic pipe.
+        for _ in range(16):
+            try:
+                chunk = os.read(relay.stderr.fileno(), 4096)
+            except BlockingIOError:
+                return False
+            if not chunk:
+                return True
+            error_tail.extend(chunk)
+            del error_tail[:-4096]
+        return False
+
+    try:
+        # Popen redirects standard I/O in the child; inherited private handles
+        # must not occupy those numbers, even if the caller closed stdio.
+        if log_fd < 3:
+            duplicate_log_fd = fcntl.fcntl(log_fd, fcntl.F_DUPFD_CLOEXEC, 3)
+            log_fd = duplicate_log_fd
+        if ready_write < 3:
+            duplicate = fcntl.fcntl(ready_write, fcntl.F_DUPFD_CLOEXEC, 3)
+            os.close(ready_write)
+            ready_write = duplicate
+        runtime = Path(__file__).resolve().parent / "runtime"
+        command = [
+            sys.executable,
+            "-I",
+            str(runtime / "_qemu_console.py"),
+            str(log_fd),
+            str(limit),
+            str(ready_write),
+        ]
+        if group is not None:
+            command = [
+                sys.executable,
+                "-I",
+                str(runtime / "_qemu_launch.py"),
+                str(group),
+                str(deadline_epoch) if deadline_epoch is not None else "none",
+                "--",
+                *command,
+            ]
+        relay = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            close_fds=True,
+            pass_fds=(log_fd, ready_write),
+            env={"PATH": os.defpath, "LANG": "C.UTF-8"},
+        )
+        os.close(ready_write)
+        ready_write = -1
+        assert relay.stderr is not None
+        os.set_blocking(relay.stderr.fileno(), False)
+        deadline = time.monotonic() + 5.0
+        with selectors.DefaultSelector() as readiness:
+            readiness.register(ready_read, selectors.EVENT_READ)
+            readiness.register(relay.stderr, selectors.EVENT_READ)
+            while True:
+                events = readiness.select(max(0.0, deadline - time.monotonic()))
+                if not events or time.monotonic() >= deadline:
+                    raise CelestoError("The bounded QEMU console could not start.")
+                for key, _ in events:
+                    if key.fd == ready_read:
+                        if os.read(ready_read, 1) != b"1":
+                            raise CelestoError("The bounded QEMU console could not start.")
+                        os.set_blocking(relay.stderr.fileno(), True)
+                        threading.Thread(
+                            target=_watch_console_errors,
+                            args=(relay, str(log_path or log_file.name), error_tail),
+                            name=f"celesto-console-errors-{relay.pid}",
+                            daemon=True,
+                        ).start()
+                        diagnostics_started = True
+                        return relay
+                    # EOF remains readable; unregister it rather than spin
+                    # while the child still holds the readiness writer.
+                    if drain_errors():
+                        readiness.unregister(relay.stderr)
+    except BaseException as exc:
+        if relay is not None:
+            if relay.stdin is not None:
+                relay.stdin.close()
+            if relay.poll() is None:
+                relay.terminate()
+            try:
+                relay.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                relay.kill()
+                relay.wait(timeout=1)
+            drain_errors()
+        if isinstance(exc, CelestoError) and error_tail:
+            detail = " ".join(error_tail.decode("utf-8", errors="replace").split())
+            raise CelestoError(f"The bounded QEMU console could not start. {detail}") from exc
+        raise
+    finally:
+        if not diagnostics_started and relay is not None and relay.stderr is not None:
+            relay.stderr.close()
+        os.close(ready_read)
+        if ready_write >= 0:
+            os.close(ready_write)
+        if duplicate_log_fd is not None:
+            os.close(duplicate_log_fd)
 
 
 def _candidate_data_dirs() -> list[Path]:
@@ -548,6 +766,10 @@ class CelestoManager:
         state_manager: StateManagerProtocol | None = None,
         *,
         _qemu_apparmor_profile: str | None = None,
+        _qemu_per_vm_confinement: bool = False,
+        _qemu_cgroup_root: Path | None = None,
+        _qemu_deadline_epoch: float | None = None,
+        _qemu_log_limit_bytes: int | None = None,
     ) -> None:
         """Initialize the Celesto manager.
 
@@ -561,10 +783,26 @@ class CelestoManager:
             state_manager: Optional inventory supplied by CLI integrations. SDK
                 callers default to process-local state with no database.
         """
+        # Reject invalid launch controls before backend discovery can allocate
+        # pipes or spawn capability probes, or data-directory setup writes files.
+        if _qemu_log_limit_bytes is not None and (
+            type(_qemu_log_limit_bytes) is not int
+            or _qemu_log_limit_bytes < MIN_CONSOLE_LIMIT_BYTES
+        ):
+            raise CelestoError("QEMU console retention must be at least 8 MiB.")
+        if _qemu_per_vm_confinement and not _qemu_apparmor_profile:
+            raise CelestoError("Per-computer QEMU confinement requires an AppArmor profile.")
+        if _qemu_deadline_epoch is not None and not _qemu_cgroup_root:
+            raise CelestoError("A QEMU lifetime requires a prepared resource group.")
         self.data_dir = resolve_data_dir(data_dir)
         self.socket_dir = socket_dir or DEFAULT_SOCKET_DIR
         self.backend = resolve_backend(backend)
         self._qemu_apparmor_profile = _qemu_apparmor_profile
+        self._qemu_per_vm_confinement = _qemu_per_vm_confinement
+        self._qemu_cgroup_root = _qemu_cgroup_root
+        self._qemu_deadline_epoch = _qemu_deadline_epoch
+        self._qemu_log_limit_bytes = _qemu_log_limit_bytes
+        self._qemu_console_relays: dict[str, subprocess.Popen[bytes]] = {}
         self.disk_dir = self.data_dir / "disks"
         self.snapshot_dir = self.data_dir / "snapshots"
         self.disk_dir.mkdir(parents=True, exist_ok=True)
@@ -580,6 +818,11 @@ class CelestoManager:
         # Core state is process-local by default. Persistent inventory is an
         # explicit CLI concern and is injected by CLI entry points.
         self.state: StateManagerProtocol = state_manager or MemoryStateManager(self.data_dir)
+        # Older custom inventories may only coordinate within a single data directory.
+        directory = getattr(self.state, "operation_lock_dir", None)
+        self._inventory_lock_dir = (
+            directory if isinstance(directory, Path) else self.data_dir / "locks"
+        )
         self.network = NetworkManager()
         self.host = HostManager()
         self._public_egress: dict[str, PublicEgressSession] = {}
@@ -590,6 +833,8 @@ class CelestoManager:
         # Keep launched runtime identity if persistence or teardown fails. Its
         # proxy port must stay reserved until the process is actually stopped.
         self._unrecorded_public_launches: dict[str, VMInfo] = {}
+        # Keep original pending children independent of reusable numeric PIDs.
+        self._pending_process_handles: dict[str, subprocess.Popen[bytes]] = {}
         self._public_egress_exit_registered = False
 
         # Track open log file handles per VM for proper cleanup
@@ -679,10 +924,11 @@ class CelestoManager:
         # A public-mode guest must stop before its proxy listener is released.
         # Otherwise a later process could inherit that same local port.
         failures: list[tuple[str, Exception]] = []
-        for vm_id in list(self._public_egress):
+        for vm_id in dict.fromkeys((*self._public_egress, *self._unrecorded_public_launches)):
             try:
-                self._stop_claimed(vm_id, 10.0)
-                self._stop_public_egress(vm_id)
+                with self._vm_operation_guard(vm_id, "stop", during_close=True):
+                    self._stop_claimed(vm_id, 10.0)
+                    self._stop_public_egress(vm_id)
             except Exception as exc:
                 failures.append((vm_id, exc))
         if failures:
@@ -697,6 +943,9 @@ class CelestoManager:
                 f"Celesto could not finish closing; run {recovery}.",
                 [error for _vm_id, error in failures],
             )
+        # Diagnostic readers also reap detached writers on EOF; they retain
+        # neither this manager nor its log handles, and never stop the writer.
+        self._qemu_console_relays.clear()
         for fh in self._log_files.values():
             with suppress(Exception):
                 fh.close()
@@ -753,7 +1002,20 @@ class CelestoManager:
             is_process_running=self._is_process_running,
             find_qemu_binary=self._find_qemu_binary,
             async_start_libkrun=self._async_start_libkrun,
+            pending_launches=self._unrecorded_public_launches,
+            pending_process_handles=self._pending_process_handles,
         )
+
+    def _clear_pending_launch(self, vm_id: str) -> None:
+        """Release recovery ownership after publication or completed cleanup."""
+        self._unrecorded_public_launches.pop(vm_id, None)
+        process = self._pending_process_handles.pop(vm_id, None)
+        if (
+            process is not None
+            and process.poll() is not None
+            and self._process_handles.get(process.pid) is process
+        ):
+            self._process_handles.pop(process.pid)
 
     def _runtime_adapter_for_backend(
         self, backend: str
@@ -881,19 +1143,51 @@ class CelestoManager:
             return
         raise VMAlreadyExistsError(vm_id)
 
-    def _acquire_operation_lock(self, lock_name: str) -> tuple[Any | None, TextIO | None]:
+    def _acquire_operation_lock(
+        self,
+        lock_name: str,
+        *,
+        lock_dir: Path | None = None,
+        blocking: bool = True,
+        shared: bool = False,
+    ) -> tuple[Any | None, TextIO | None]:
         """Acquire one named cross-process operation lock."""
         try:
             import fcntl
         except ImportError:
-            # Celesto currently targets POSIX hosts. If fcntl is unavailable,
-            # keep the old single-process behavior rather than failing import.
+            if not blocking:
+                raise CelestoError(
+                    "This host lacks file locking support. Use a Linux or macOS host with fcntl."
+                ) from None
             return None, None
 
-        lock_dir = self.data_dir / "locks"
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_file = (lock_dir / lock_name).open("w")
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if lock_dir is None:
+            lock_dir = self.data_dir / "locks"
+        _mkdir_private(lock_dir)
+        path = lock_dir / lock_name
+        flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW
+        try:
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = os.open(path, flags)
+        else:
+            # Only change the owner of a file this call created.
+            try:
+                owner = _get_sudo_user_info()
+                if owner is not None:
+                    os.fchown(fd, owner.pw_uid, owner.pw_gid)
+            except BaseException:
+                os.close(fd)
+                raise
+        lock_file = os.fdopen(fd, "a+")
+        try:
+            flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            if not blocking:
+                flags |= fcntl.LOCK_NB
+            fcntl.flock(lock_file.fileno(), flags)
+        except BaseException:
+            lock_file.close()
+            raise
         return fcntl, lock_file
 
     def _acquire_vm_create_lock(self, vm_id: str) -> tuple[Any | None, TextIO | None]:
@@ -901,8 +1195,8 @@ class CelestoManager:
         return self._acquire_operation_lock(f"{vm_id}.create.lock")
 
     @staticmethod
-    def _release_vm_create_lock(lock: tuple[Any | None, TextIO | None]) -> None:
-        """Release a lock acquired by :meth:`_acquire_vm_create_lock`."""
+    def _release_operation_lock(lock: tuple[Any | None, TextIO | None]) -> None:
+        """Release a lock acquired by :meth:`_acquire_operation_lock`."""
         fcntl_module, lock_file = lock
         if lock_file is None:
             return
@@ -919,7 +1213,7 @@ class CelestoManager:
         try:
             yield
         finally:
-            self._release_vm_create_lock(lock)
+            self._release_operation_lock(lock)
 
     @asynccontextmanager
     async def _async_vm_create_lock(self, vm_id: str) -> AsyncIterator[None]:
@@ -928,19 +1222,30 @@ class CelestoManager:
         try:
             yield
         finally:
-            await asyncio.to_thread(self._release_vm_create_lock, lock)
+            await asyncio.to_thread(self._release_operation_lock, lock)
+
+    @contextmanager
+    def _snapshot_id_lock(self, snapshot_id: str) -> Iterator[None]:
+        """Protect snapshot metadata and files across create, restore and delete."""
+        lock = self._acquire_operation_lock(
+            f"snapshot-{snapshot_id}.lock", lock_dir=self._inventory_lock_dir
+        )
+        try:
+            yield
+        finally:
+            self._release_operation_lock(lock)
 
     @contextmanager
     def _snapshot_operation_locks(self, vm_id: str, snapshot_id: str) -> Iterator[None]:
         """Serialize snapshots by source VM and globally unique snapshot ID."""
-        locks: list[tuple[Any | None, TextIO | None]] = []
+        lock = self._acquire_operation_lock(
+            f"{vm_id}.snapshot.lock", lock_dir=self._inventory_lock_dir
+        )
         try:
-            locks.append(self._acquire_operation_lock(f"{vm_id}.snapshot.lock"))
-            locks.append(self._acquire_operation_lock(f"snapshot-{snapshot_id}.lock"))
-            yield
+            with self._snapshot_id_lock(snapshot_id):
+                yield
         finally:
-            for lock in reversed(locks):
-                self._release_vm_create_lock(lock)
+            self._release_operation_lock(lock)
 
     @staticmethod
     def _restore_staging_disk_path(managed_disk_path: Path) -> Path:
@@ -1701,21 +2006,11 @@ class CelestoManager:
         )
         self.network.add_route(network.guest_ip, network.tap_device)
         if vm_config is None:
-            self.network.apply_network_policy(network.tap_device, None)
+            self.network.apply_network_policy(network.tap_device, None, guest_ip=network.guest_ip)
             self.network.setup_nat(network.tap_device)
         else:
             self._validate_network_policy(vm_config, self._backend_for_config(vm_config))
             self._setup_policy_network(vm_config, network.tap_device, network.guest_ip)
-
-        # Re-apply domain allowlist if the original config had one
-        if (
-            vm_config is not None
-            and vm_config.internet_settings is not None
-            and vm_config.internet_settings.mode is None
-            and not vm_config.internet_settings.is_allow_all_domains
-        ):
-            allowed_ips = resolve_domains_to_ips(vm_config.internet_settings.allowed_domains)
-            self.network.apply_egress_allowlist(network.tap_device, allowed_ips)
 
         if network.ssh_host_port is not None:
             self.network.setup_ssh_port_forward(
@@ -1931,15 +2226,24 @@ class CelestoManager:
             recovery_command=f"celesto computer create --name {config.vm_id} --help",
         )
 
+    def _check_pending_launch(self, vm_id: str) -> None:
+        if vm_id in self._unrecorded_public_launches:
+            raise CelestoError(
+                f"Computer '{vm_id}' is still stopping; "
+                f"run 'celesto computer stop {vm_id}' before retrying."
+            )
+
+    @staticmethod
+    def _runtime_needs_stop(vm_info: VMInfo) -> bool:
+        return vm_info.status in (VMState.RUNNING, VMState.PAUSED) or (
+            vm_info.status == VMState.ERROR and vm_info.pid is not None and vm_info.pid > 0
+        )
+
     def _prepare_public_egress(self, vm_info: VMInfo) -> VMInfo:
         settings = vm_info.config.internet_settings
         if settings is None or settings.mode != "public":
             return vm_info
-        if vm_info.vm_id in self._unrecorded_public_launches:
-            raise CelestoError(
-                f"Computer '{vm_info.vm_id}' is still stopping; "
-                "close its Celesto session and retry."
-            )
+        self._check_pending_launch(vm_info.vm_id)
         self._stop_public_egress(vm_info.vm_id)
         if vm_info.network is None:
             raise CelestoError(f"Computer '{vm_info.vm_id}' has no network; create it again.")
@@ -1955,30 +2259,79 @@ class CelestoManager:
         return self.state.update_vm(vm_info.vm_id, network=session.prepare())
 
     @contextmanager
-    def _vm_operation_guard(self, vm_id: str, action: str) -> Iterator[None]:
-        """Keep one caller per manager responsible for a VM's lifecycle."""
+    def _vm_operation_guard(
+        self,
+        vm_id: str,
+        action: str | None,
+        *,
+        target: str | None = None,
+        live_snapshot: bool = False,
+        during_close: bool = False,
+        recovery_command: str | None = None,
+    ) -> Iterator[None]:
+        """Claim a computer across inventory users before reading its saved state."""
+        _validate_cleanup_id(vm_id)
+        repair = action is None
+        # A live disk backup and a network repair are independent. Repairs
+        # serialize with each other, and both exclude lifecycle mutations.
+        key = f"{vm_id}.repair" if repair else vm_id
+        command = recovery_command or (
+            f"celesto computer {action} {target or vm_id}" if action else None
+        )
+        retry = f"retry '{command}'" if command else "retry the operation"
+        details = {"vm_id": vm_id}
+        if command:
+            details["recovery_command"] = command
+
+        def busy() -> _VMOperationBusyError:
+            return _VMOperationBusyError(
+                f"Computer '{vm_id}' is busy. Wait for the current operation to finish, "
+                f"then {retry}.",
+                details,
+            )
+
         with self._vm_operation_lock:
-            if self._closed:
+            if self._closed or (self._close_requested and not during_close):
+                status = "closed" if self._closed else "closing"
                 raise CelestoError(
-                    f"This session is closed; create a new session, then run "
-                    f"'celesto computer {action} {vm_id}'."
+                    f"This session is {status}. Create a new session, then {retry}.", details
                 )
-            if self._close_requested:
-                raise CelestoError(
-                    f"This session is closing; retry with 'celesto computer {action} {vm_id}'."
-                )
-            if vm_id in self._active_vm_operations:
-                raise CelestoError(
-                    f"Computer '{vm_id}' is busy; wait for that call to finish "
-                    f"before retrying 'celesto computer {action} {vm_id}'."
-                )
-            self._active_vm_operations.add(vm_id)
+            if key in self._active_vm_operations:
+                raise busy()
+            self._active_vm_operations.add(key)
         try:
-            yield
+            # The inventory can be shared by managers with different runtime paths.
+            # Never wait on an owner that may need this same event loop.
+            with ExitStack() as locks:
+
+                def claim(kind: str, *, shared: bool = False) -> None:
+                    try:
+                        lock = self._acquire_operation_lock(
+                            f"{vm_id}.{kind}.lock",
+                            lock_dir=self._inventory_lock_dir,
+                            blocking=False,
+                            shared=shared,
+                        )
+                    except BlockingIOError:
+                        raise busy() from None
+                    except OSError as exc:
+                        raise CelestoError(
+                            f"Could not lock computer '{vm_id}'. Check access to the Celesto data "
+                            f"directory, then {retry}.",
+                            details,
+                        ) from exc
+                    locks.callback(self._release_operation_lock, lock)
+
+                claim("lifecycle", shared=repair or live_snapshot)
+                if repair:
+                    claim("repair")
+                yield
         finally:
             with self._vm_operation_lock:
-                self._active_vm_operations.remove(vm_id)
-                finish_close = self._close_requested and not self._active_vm_operations
+                self._active_vm_operations.remove(key)
+                finish_close = (
+                    self._close_requested and not self._closing and not self._active_vm_operations
+                )
             if finish_close:
                 self.close()
 
@@ -1995,34 +2348,124 @@ class CelestoManager:
             return list(settings.allowed_cidrs)
         return None
 
+    @staticmethod
+    def _legacy_domain_allowlist(config: VMConfig) -> tuple[str, ...] | None:
+        settings = config.internet_settings
+        if settings is not None and settings.mode is None and not settings.is_allow_all_domains:
+            return settings.allowed_domains
+        return None
+
     def _setup_policy_network(self, config: VMConfig, tap_device: str, guest_ip: str) -> None:
         destinations = self._policy_destinations(config)
-        if destinations is not None and self._backend_for_config(config) == BACKEND_QEMU:
+        domains = self._legacy_domain_allowlist(config)
+        allowed_ips = resolve_domains_to_ips(domains) if domains is not None else None
+        if destinations is None or self._backend_for_config(config) == BACKEND_QEMU:
             self.network.apply_network_policy(tap_device, destinations, guest_ip=guest_ip)
         else:
             self.network.apply_network_policy(tap_device, destinations)
-        if destinations is None:
+        if destinations is None and allowed_ips is None:
             self.network.setup_nat(tap_device)
         else:
             self.network.setup_nat(tap_device, allow_outbound=False)
+        if allowed_ips is not None:
+            self.network.apply_egress_allowlist(tap_device, allowed_ips)
 
     async def _async_setup_policy_network(
         self, config: VMConfig, tap_device: str, guest_ip: str
     ) -> None:
         destinations = self._policy_destinations(config)
-        if destinations is not None and self._backend_for_config(config) == BACKEND_QEMU:
+        domains = self._legacy_domain_allowlist(config)
+        allowed_ips = (
+            await asyncio.to_thread(resolve_domains_to_ips, domains)
+            if domains is not None
+            else None
+        )
+        if destinations is None or self._backend_for_config(config) == BACKEND_QEMU:
             await self.network.async_apply_network_policy(
                 tap_device, destinations, guest_ip=guest_ip
             )
         else:
             await self.network.async_apply_network_policy(tap_device, destinations)
-        if destinations is None:
+        if destinations is None and allowed_ips is None:
             await self.network.async_setup_nat(tap_device)
         else:
             await self.network.async_setup_nat(tap_device, allow_outbound=False)
+        if allowed_ips is not None:
+            await self.network.async_apply_egress_allowlist(tap_device, allowed_ips)
 
-    def ensure_network_connectivity(self, vm_info: VMInfo) -> None:
-        """Ensure host-side TAP connectivity exists for network-backed operations."""
+    def _prepare_execution_policy(self, vm_info: VMInfo, backend: str) -> None:
+        """Refresh saved policies before allowing a stopped or paused guest to run."""
+        config = vm_info.config
+        self._validate_network_policy(config, backend)
+        settings = config.internet_settings
+        if settings is not None and settings.has_explicit_restrictions:
+            self._ensure_network_connectivity_claimed(vm_info)
+        elif self._is_nat_attachment(config) and self._uses_host_tap_networking(config, backend):
+            network = vm_info.network
+            if network is None or network.guest_ip is None:
+                recovery = f"celesto computer create --name {vm_info.vm_id[:60]}-new"
+                raise CelestoError(
+                    f"Computer '{vm_info.vm_id}' has incomplete network settings. "
+                    f"Create a replacement with '{recovery}'.",
+                    {"vm_id": vm_info.vm_id, "recovery_command": recovery},
+                )
+            if self._legacy_domain_allowlist(config) is not None:
+                # A saved machine cannot rely on host forwarding rules surviving a reboot.
+                self._setup_policy_network(config, network.tap_device, network.guest_ip)
+            else:
+                self.network.apply_network_policy(
+                    network.tap_device, None, guest_ip=network.guest_ip
+                )
+
+    def ensure_network_connectivity(
+        self, vm_info: VMInfo, *, timeout: float = 30.0, recovery_command: str | None = None
+    ) -> None:
+        """Wait for repair ownership without blocking unrelated networking modes."""
+        if vm_info.network is None:
+            return
+        if not self._uses_host_tap_networking(vm_info.config, self._backend_for_vm(vm_info)):
+            # Public sessions still require a readiness check, even without a TAP.
+            self._ensure_network_connectivity_claimed(vm_info)
+            return
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("The network repair timeout must be finite and non-negative.")
+        deadline = time.monotonic() + timeout
+        with ExitStack() as claim:
+            while True:
+                try:
+                    claim.enter_context(
+                        self._vm_operation_guard(
+                            vm_info.vm_id, None, recovery_command=recovery_command
+                        )
+                    )
+                    break
+                except _VMOperationBusyError as busy:
+                    # Only retry acquisition, never a partially completed repair.
+                    if not timeout:
+                        raise
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        pass
+                    else:
+                        # A synchronous caller must not stall its own event loop.
+                        raise busy
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(min(0.05, remaining))
+                    if time.monotonic() >= deadline:
+                        error = OperationTimeoutError(
+                            f"Waiting for network repair on '{vm_info.vm_id}'",
+                            timeout,
+                            recovery_command=recovery_command,
+                        )
+                        error.details["vm_id"] = vm_info.vm_id
+                        raise error from None
+            current = self.state.get_vm(vm_info.vm_id)
+            self._ensure_network_connectivity_claimed(current)
+
+    def _ensure_network_connectivity_claimed(self, vm_info: VMInfo) -> None:
+        """Repair the current network while its lifecycle claim is held."""
         if vm_info.network is None:
             return
 
@@ -2071,14 +2514,6 @@ class CelestoManager:
         assert network.guest_ip is not None  # Bridge mode returned above.
         self.network.add_route(network.guest_ip, network.tap_device)
         self._setup_policy_network(vm_info.config, network.tap_device, network.guest_ip)
-
-        if (
-            vm_info.config.internet_settings is not None
-            and vm_info.config.internet_settings.mode is None
-            and not vm_info.config.internet_settings.is_allow_all_domains
-        ):
-            allowed_ips = resolve_domains_to_ips(vm_info.config.internet_settings.allowed_domains)
-            self.network.apply_egress_allowlist(network.tap_device, allowed_ips)
 
         if network.ssh_host_port is not None:
             self.network.setup_ssh_port_forward(
@@ -2444,6 +2879,11 @@ class CelestoManager:
 
         self._validate_network_policy(effective_config, backend)
 
+        with self._vm_operation_guard(effective_config.vm_id, "create --name"):
+            return self._create_claimed(effective_config, backend)
+
+    def _create_claimed(self, effective_config: VMConfig, backend: str) -> VMInfo:
+        """Keep creation, network setup and rollback under one lifecycle claim."""
         with self._vm_create_lock(effective_config.vm_id):
             self._ensure_vm_id_available(effective_config.vm_id)
             managed_disk_path = self._managed_disk_path_for_create(effective_config, backend)
@@ -2630,17 +3070,6 @@ class CelestoManager:
             self.network.add_route(guest_ip, tap_name)
             self._setup_policy_network(effective_config, tap_name, guest_ip)
 
-            # Apply domain allowlist if configured
-            if (
-                effective_config.internet_settings is not None
-                and effective_config.internet_settings.mode is None
-                and not effective_config.internet_settings.is_allow_all_domains
-            ):
-                allowed_ips = resolve_domains_to_ips(
-                    effective_config.internet_settings.allowed_domains
-                )
-                self.network.apply_egress_allowlist(tap_name, allowed_ips)
-
             if ssh_host_port is not None:
                 self.network.setup_ssh_port_forward(
                     vm_id=effective_config.vm_id,
@@ -2719,6 +3148,7 @@ class CelestoManager:
 
         # Get current state
         vm_info = self.state.get_vm(vm_id)
+        self._check_pending_launch(vm_id)
 
         if vm_info.status not in (VMState.CREATED, VMState.STOPPED):
             raise CelestoError(
@@ -2735,12 +3165,10 @@ class CelestoManager:
         self._check_workspace_mounts(vm_info)
 
         backend = self._backend_for_vm(vm_info)
-        self._validate_network_policy(vm_info.config, backend)
-        if (
-            vm_info.config.internet_settings is not None
-            and vm_info.config.internet_settings.has_explicit_restrictions
-        ):
-            self.ensure_network_connectivity(vm_info)
+        if backend == BACKEND_QEMU and vm_id in self._qemu_console_relays:
+            # This is preflight, not a failed launch: preserve the stopped state.
+            self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+        self._prepare_execution_policy(vm_info, backend)
 
         if backend == BACKEND_VZ:
             self._enforce_macos_concurrency_limit(vm_id)
@@ -2777,7 +3205,7 @@ class CelestoManager:
                 control_socket_path=launch.control_socket_path,
                 display=launch.display,
             )
-            self._unrecorded_public_launches.pop(vm_id, None)
+            self._clear_pending_launch(vm_id)
             logger.info(
                 "VM started: %s (backend=%s, PID: %d)",
                 vm_id,
@@ -2788,18 +3216,24 @@ class CelestoManager:
         except BaseException as e:
             logger.error("Failed to start VM %s: %s", vm_id, e)
             pending = self._unrecorded_public_launches.get(vm_id)
-            if pending is not None:
-                adapter.stop(pending, timeout=10.0)
-                del self._unrecorded_public_launches[vm_id]
-            self._stop_public_egress(vm_id)
-            self.state.update_vm(
-                vm_id,
-                status=VMState.ERROR,
-                clear_pid=True,
-                clear_socket_path=True,
-                clear_display=True,
-            )
-            self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+            try:
+                if pending is not None:
+                    adapter.stop(pending, timeout=10.0)
+                    self._unrecorded_public_launches[vm_id] = pending.model_copy(
+                        update={"status": VMState.ERROR, "pid": None, "control_socket_path": None}
+                    )
+                self._stop_public_egress(vm_id)
+                self.state.update_vm(
+                    vm_id,
+                    status=VMState.ERROR,
+                    clear_pid=True,
+                    clear_socket_path=True,
+                    clear_display=True,
+                )
+                self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+                self._clear_pending_launch(vm_id)
+            except BaseException as cleanup_error:
+                _note_cleanup_failure(e, cleanup_error)
             raise
 
     def stop(self, vm_id: str, timeout: float = 10.0) -> VMInfo:
@@ -2826,24 +3260,52 @@ class CelestoManager:
 
         # A launched process may be newer than its inventory row if persistence
         # and the first rollback both failed. Preserve its proxy until it stops.
-        vm_info = self._unrecorded_public_launches.get(vm_id) or self.state.get_vm(vm_id)
+        pending = self._unrecorded_public_launches.get(vm_id)
+        vm_info = pending or self.state.get_vm(vm_id)
 
-        if vm_info.status not in (VMState.RUNNING, VMState.PAUSED):
+        needs_stop = self._runtime_needs_stop(vm_info)
+        if not needs_stop and pending is None:
+            if vm_info.status == VMState.STOPPED or (
+                vm_info.status == VMState.ERROR and vm_id in self._qemu_console_relays
+            ):
+                self._close_runtime_log(
+                    vm_id, self._backend_for_vm(vm_info), vm_info.control_socket_path
+                )
             logger.warning("VM %s is not running (status: %s)", vm_id, vm_info.status)
             return vm_info
 
         backend = self._backend_for_vm(vm_info)
-        self._runtime_adapter_for_backend(backend).stop(vm_info, timeout=timeout)
-        self._unrecorded_public_launches.pop(vm_id, None)
+        stopped_status = VMState.ERROR if vm_info.status == VMState.ERROR else VMState.STOPPED
+        if needs_stop or (
+            backend == BACKEND_QEMU
+            and pending is not None
+            and pending.control_socket_path is not None
+        ):
+            self._runtime_adapter_for_backend(backend).stop(vm_info, timeout=timeout)
+        if pending is not None:
+            # Keep start blocked until inventory records the recovery state;
+            # a persistence retry must not signal an already exited process.
+            self._unrecorded_public_launches[vm_id] = vm_info.model_copy(
+                update={"status": stopped_status, "pid": None, "control_socket_path": None}
+            )
         self._stop_public_egress(vm_id)
-        self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
-        vm_info = self.state.update_vm(
-            vm_id,
-            status=VMState.STOPPED,
-            clear_pid=True,
-            clear_socket_path=True,
-            clear_display=True,
-        )
+        control_socket_path = vm_info.control_socket_path
+        try:
+            vm_info = self.state.update_vm(
+                vm_id,
+                status=stopped_status,
+                clear_pid=True,
+                clear_socket_path=True,
+                clear_display=True,
+            )
+        except Exception as persistence_error:
+            try:
+                self._close_runtime_log(vm_id, backend, control_socket_path)
+            except Exception as cleanup_error:
+                _note_cleanup_failure(persistence_error, cleanup_error)
+            raise
+        self._close_runtime_log(vm_id, backend, control_socket_path)
+        self._clear_pending_launch(vm_id)
         logger.info("VM stopped: %s (backend=%s)", vm_id, backend)
         return vm_info
 
@@ -2852,6 +3314,10 @@ class CelestoManager:
         if not vm_id:
             raise ValueError("vm_id cannot be empty")
 
+        with self._vm_operation_guard(vm_id, "pause"):
+            return self._pause_claimed(vm_id)
+
+    def _pause_claimed(self, vm_id: str) -> VMInfo:
         vm_info = self.state.get_vm(vm_id)
 
         if vm_info.status != VMState.RUNNING:
@@ -2869,17 +3335,16 @@ class CelestoManager:
         if not vm_id:
             raise ValueError("vm_id cannot be empty")
 
+        with self._vm_operation_guard(vm_id, "resume"):
+            return self._resume_claimed(vm_id)
+
+    def _resume_claimed(self, vm_id: str) -> VMInfo:
         vm_info = self.state.get_vm(vm_id)
 
         if vm_info.status != VMState.PAUSED:
             self._raise_crashed_or_state_error(vm_info, action="resume")
 
-        self._validate_network_policy(vm_info.config, self._backend_for_vm(vm_info))
-        if (
-            vm_info.config.internet_settings is not None
-            and vm_info.config.internet_settings.has_explicit_restrictions
-        ):
-            self.ensure_network_connectivity(vm_info)
+        self._prepare_execution_policy(vm_info, self._backend_for_vm(vm_info))
         try:
             self._runtime_adapter_for_vm(vm_info).resume(vm_info)
         except Exception:
@@ -3009,7 +3474,23 @@ class CelestoManager:
 
         snapshot_id = snapshot_id or f"snap-{vm_id}-{int(time.time())}"
         snapshot_root = self._snapshot_root_for_id(snapshot_id)
-        with self._snapshot_operation_locks(vm_id, snapshot_id):
+        retry = (
+            f"celesto computer snapshot create {vm_id} --snapshot-id {snapshot_id} "
+            f"--snapshot-type {SnapshotType(snapshot_type).value}"
+        )
+        if resume_source:
+            retry += " --resume-source"
+        if capture_policy == SnapshotCapturePolicy.LIVE_ONLY:
+            retry += " --live-only"
+        with (
+            self._vm_operation_guard(
+                vm_id,
+                "snapshot create",
+                live_snapshot=capture_policy == SnapshotCapturePolicy.LIVE_ONLY,
+                recovery_command=retry,
+            ),
+            self._snapshot_operation_locks(vm_id, snapshot_id),
+        ):
             return self._create_snapshot_locked(
                 vm_id=vm_id,
                 snapshot_id=snapshot_id,
@@ -3187,6 +3668,16 @@ class CelestoManager:
                 )
             shutil.rmtree(snapshot_root)
 
+        if (
+            original_status == VMState.RUNNING
+            and capture_policy == SnapshotCapturePolicy.ALLOW_PAUSE
+            and self._policy_destinations(vm_info.config) is None
+            and self._is_nat_attachment(vm_info.config)
+            and self._uses_host_tap_networking(vm_info.config, backend)
+        ):
+            # Both successful capture and rollback can resume the source.
+            self._prepare_execution_policy(vm_info, backend)
+
         snapshot_persisted = False
 
         try:
@@ -3293,10 +3784,24 @@ class CelestoManager:
         force: bool = False,
     ) -> VMInfo:
         """Restore a snapshot back into its original VM identity."""
-        if not snapshot_id:
-            raise ValueError("snapshot_id cannot be empty")
-
+        self._snapshot_root_for_id(snapshot_id)
         snapshot = self.get_snapshot(snapshot_id)
+        with (
+            self._vm_operation_guard(snapshot.vm_id, "snapshot restore", target=snapshot_id),
+            self._snapshot_operation_locks(snapshot.vm_id, snapshot_id),
+        ):
+            current = self.get_snapshot(snapshot_id)
+            if current.vm_id != snapshot.vm_id:
+                raise CelestoError(
+                    f"Snapshot '{snapshot_id}' changed; retry "
+                    f"'celesto computer snapshot restore {snapshot_id}'."
+                )
+            return self._restore_snapshot_claimed(current, resume_vm=resume_vm, force=force)
+
+    def _restore_snapshot_claimed(
+        self, snapshot: SnapshotInfo, *, resume_vm: bool, force: bool
+    ) -> VMInfo:
+        snapshot_id = snapshot.snapshot_id
         if (
             snapshot.vm_config.internet_settings is not None
             and snapshot.vm_config.internet_settings.mode == "public"
@@ -3366,9 +3871,14 @@ class CelestoManager:
                     {"snapshot_id": snapshot_id, label: str(required_path)},
                 )
 
-        if existing_vm is not None and existing_vm.status in (VMState.RUNNING, VMState.PAUSED):
-            self.stop(restore_vm_id)
+        if restore_vm_id in self._unrecorded_public_launches or (
+            existing_vm is not None and self._runtime_needs_stop(existing_vm)
+        ):
+            self._stop_claimed(restore_vm_id, 10.0)
             existing_vm = self.state.get_vm(restore_vm_id)
+
+        if restore_vm_id in self._qemu_console_relays:
+            self._close_runtime_log(restore_vm_id, BACKEND_QEMU)
 
         managed_disk_path = self._instance_disk_path(
             restore_vm_id,
@@ -3515,40 +4025,87 @@ class CelestoManager:
             for sidecar in existing_disk_sidecars:
                 with suppress(Exception):
                     sidecar.unlink()
+            self._clear_pending_launch(restore_vm_id)
             return vm_info
-        except Exception:
-            if launch is not None:
-                with suppress(Exception):
-                    adapter.stop(
-                        VMInfo(
-                            vm_id=restore_vm_id,
-                            status=launch.status,
-                            config=persisted_vm_config,
-                            network=effective_snapshot.network_config,
-                            pid=launch.pid,
-                            control_socket_path=launch.control_socket_path,
-                            vsock_uds_path=launch.vsock_uds_path,
-                        ),
-                        timeout=5.0,
-                    )
+        except BaseException as restore_error:
+            recovery_complete = True
+            if launch is not None and restore_vm_id not in self._unrecorded_public_launches:
+                self._unrecorded_public_launches[restore_vm_id] = VMInfo(
+                    vm_id=restore_vm_id,
+                    status=launch.status,
+                    config=persisted_vm_config,
+                    network=effective_snapshot.network_config,
+                    pid=launch.pid,
+                    control_socket_path=launch.control_socket_path,
+                    vsock_uds_path=launch.vsock_uds_path,
+                )
+            pending = self._unrecorded_public_launches.get(restore_vm_id)
+            if pending is not None:
+                stop_failed = False
+                try:
+                    adapter.stop(pending, timeout=5.0)
+                except BaseException as stop_error:
+                    stop_failed = True
+                    _note_cleanup_failure(restore_error, stop_error)
+                    pending = self._unrecorded_public_launches.get(restore_vm_id, pending)
+                    pending = pending.model_copy(update={"status": VMState.ERROR})
+                    self._unrecorded_public_launches[restore_vm_id] = pending
+                    try:
+                        self.state.update_vm(
+                            restore_vm_id,
+                            status=pending.status,
+                            pid=pending.pid,
+                            clear_pid=pending.pid is None,
+                            control_socket_path=pending.control_socket_path,
+                        )
+                    except BaseException as persistence_error:
+                        _note_cleanup_failure(restore_error, persistence_error)
+                if stop_failed:
+                    raise
+                self._unrecorded_public_launches[restore_vm_id] = pending.model_copy(
+                    update={"status": VMState.ERROR, "pid": None, "control_socket_path": None}
+                )
             if created_vm_record:
-                with suppress(Exception):
+                cleanup_failed = False
+                try:
                     self._cleanup_resources(restore_vm_id)
-                with suppress(Exception):
+                except Exception as cleanup_error:
+                    cleanup_failed = True
+                    _note_cleanup_failure(restore_error, cleanup_error)
+                    with suppress(Exception):
+                        self.state.update_vm(
+                            restore_vm_id,
+                            status=VMState.ERROR,
+                            clear_pid=True,
+                            clear_socket_path=True,
+                        )
+                if cleanup_failed:
+                    raise
+                try:
                     self.state.delete_vm(restore_vm_id)
+                except BaseException as persistence_error:
+                    recovery_complete = False
+                    _note_cleanup_failure(restore_error, persistence_error)
             elif existing_vm is not None:
-                with suppress(Exception):
+                try:
                     self.state.update_vm(
                         restore_vm_id,
                         status=VMState.ERROR,
                         clear_pid=True,
                         clear_socket_path=True,
                     )
-                self._close_runtime_log(
-                    restore_vm_id,
-                    effective_snapshot.backend,
-                    existing_vm.control_socket_path if existing_vm else None,
-                )
+                except BaseException as persistence_error:
+                    recovery_complete = False
+                    _note_cleanup_failure(restore_error, persistence_error)
+                try:
+                    self._close_runtime_log(
+                        restore_vm_id,
+                        effective_snapshot.backend,
+                        existing_vm.control_socket_path,
+                    )
+                except BaseException as cleanup_error:
+                    recovery_complete = False
+                    _note_cleanup_failure(restore_error, cleanup_error)
             if restore_disk_path != managed_disk_path and restore_disk_path.exists():
                 with suppress(Exception):
                     restore_disk_path.unlink()
@@ -3564,12 +4121,17 @@ class CelestoManager:
                         managed_disk_path.unlink()
                     os.replace(existing_disk_backup_path, managed_disk_path)
             self._restore_disk_owner(managed_disk_path, previous_owner)
+            if recovery_complete:
+                self._clear_pending_launch(restore_vm_id)
             raise
 
     def delete_snapshot(self, snapshot_id: str) -> None:
         """Delete snapshot files and metadata, including adopted recovery artifacts."""
         snapshot_root = self._snapshot_root_for_id(snapshot_id)
+        with self._snapshot_id_lock(snapshot_id):
+            self._delete_snapshot_locked(snapshot_id, snapshot_root)
 
+    def _delete_snapshot_locked(self, snapshot_id: str, snapshot_root: Path) -> None:
         try:
             snapshot = self.get_snapshot(snapshot_id)
         except SnapshotNotFoundError as missing_snapshot:
@@ -3636,7 +4198,7 @@ class CelestoManager:
             self._cleanup_resources(vm_id)
             raise
 
-        if vm_info.status in (VMState.RUNNING, VMState.PAUSED):
+        if self._runtime_needs_stop(vm_info):
             self._stop_claimed(vm_id, 10.0)
 
         self._stop_public_egress(vm_id)
@@ -3800,6 +4362,37 @@ class CelestoManager:
 
         return commands
 
+    def _qemu_smbios_files(self, vm_info: VMInfo) -> tuple[Path, Path] | None:
+        """Write the SMBIOS fw_cfg files for this VM's hardware identity, if it sets one.
+
+        The files are named by their content, so every VM with the same
+        identity shares one pair and nothing needs cleaning up on delete. Each
+        is replaced atomically, so a concurrent launch never reads a partial
+        file.
+        """
+        identity = vm_info.config.qemu_identity
+        if identity is None or not identity.has_smbios:
+            return None
+        anchor, tables = build_smbios_tables(identity)
+        digest = hashlib.sha256(anchor + tables).hexdigest()[:32]
+        directory = self.data_dir / "smbios"
+        directory.mkdir(parents=True, exist_ok=True)
+        # Under sudo, keep it the real user's so a later launch without sudo
+        # can still write the tables for another identity.
+        owner = _get_sudo_user_info()
+        if owner is not None:
+            self._ensure_path_owner(directory, owner.pw_uid, owner.pw_gid)
+        paths = (directory / f"{digest}.anchor", directory / f"{digest}.tables")
+        for path, data in zip(paths, (anchor, tables), strict=True):
+            with suppress(FileNotFoundError):
+                if path.read_bytes() == data:
+                    continue
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
+                handle.write(data)
+            Path(handle.name).chmod(0o644)
+            os.replace(handle.name, path)
+        return paths
+
     def _start_qemu(
         self,
         vm_info: VMInfo,
@@ -3811,6 +4404,7 @@ class CelestoManager:
         firmware_vars_path: Path | None = None,
         swtpm_socket: Path | None = None,
         ssh_host_key: str | None = None,
+        _track_pending_restore: bool = False,
     ) -> subprocess.Popen[bytes]:
         """Start a QEMU process for the qemu backend.
 
@@ -3852,66 +4446,152 @@ class CelestoManager:
             arch=platform.machine(),
         )
 
-        cmd = build_qemu_argv(
-            vm_info,
-            qemu_bin=qemu_bin,
-            boot_args=boot_args,
-            platform_spec=platform_spec,
-            control_socket_path=control_socket_path,
-            firmware_vars_path=firmware_vars_path,
-            swtpm_socket=swtpm_socket,
-            start_paused=start_paused,
-            root_node_name=root_node_name,
-            allow_egress_relay=not profile,
-        )
-
-        # The Linux pool sets this in the host service, outside guest configuration.
-        # Keep the QEMU process on the same PID so QMP, stop and the watchdog
-        # continue to use the existing lifecycle. aa-exec replaces itself.
-        environment = None
-        if profile:
-            cmd = [
-                "/usr/bin/aa-exec",
-                "-p",
-                profile,
-                "--",
-                *cmd,
-                "-sandbox",
-                "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-            ]
-            # Do not inherit service secrets or loader overrides from the agent.
-            environment = {"PATH": os.defpath, "LANG": "C.UTF-8"}
-
-        logger.debug("Starting QEMU: %s", " ".join(cmd))
-
-        log_file = _open_runtime_log(log_path, ssh_host_key=ssh_host_key)
+        tap_fd = None
+        if (
+            self._qemu_per_vm_confinement or self._qemu_cgroup_root is not None
+        ) and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", vm_info.vm_id):
+            raise CelestoError("Invalid QEMU computer identity.")
+        if vm_info.vm_id in self._qemu_console_relays:
+            self._close_runtime_log(vm_info.vm_id, BACKEND_QEMU)
+        if self._qemu_per_vm_confinement:
+            if not profile or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", profile):
+                raise CelestoError("Invalid QEMU confinement profile identity.")
+            if vm_info.network is None or not (
+                vm_info.config.qemu_network == "tap" or vm_info.network.mode == "bridge"
+            ):
+                raise CelestoError(
+                    f"Computer '{vm_info.vm_id}' needs a prepared network interface for QEMU "
+                    "confinement; recreate it with qemu_network='tap' in its VMConfig."
+                )
+            profile = f"{profile}-{vm_info.vm_id}"
+            tap_fd = open_qemu_tap(vm_info.network.tap_device)
 
         try:
-            process = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                env=environment,
+            cmd = build_qemu_argv(
+                vm_info,
+                qemu_bin=qemu_bin,
+                boot_args=boot_args,
+                platform_spec=platform_spec,
+                control_socket_path=control_socket_path,
+                firmware_vars_path=firmware_vars_path,
+                swtpm_socket=swtpm_socket,
+                start_paused=start_paused,
+                root_node_name=root_node_name,
+                allow_egress_relay=not profile,
+                tap_fd=tap_fd,
+                smbios_files=self._qemu_smbios_files(vm_info),
             )
-        except Exception:
-            log_file.close()
-            raise
 
-        key = f"qemu:{vm_info.vm_id}"
-        self._log_files[key] = log_file
-        self._process_handles[process.pid] = process
-        if vm_info.vm_id in self._public_egress:
-            # Readiness can be interrupted before the adapter returns. Retain
-            # the child now so failed termination cannot release its listener.
-            self._unrecorded_public_launches[vm_info.vm_id] = vm_info.model_copy(
+            # The Linux pool sets this in the host service, outside guest configuration.
+            # Keep the QEMU process on the same PID so QMP, stop and the watchdog
+            # continue to use the existing lifecycle. aa-exec replaces itself.
+            environment = None
+            if profile:
+                cmd = [
+                    "/usr/bin/aa-exec",
+                    "-p",
+                    profile,
+                    "--",
+                    *cmd,
+                    "-sandbox",
+                    "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+                ]
+                # Do not inherit service secrets or loader overrides from the agent.
+                environment = {"PATH": os.defpath, "LANG": "C.UTF-8"}
+
+            group = (
+                self._qemu_cgroup_root / vm_info.vm_id
+                if self._qemu_cgroup_root is not None
+                else None
+            )
+            if group is not None:
+                shim = Path(__file__).resolve().parent / "runtime" / "_qemu_launch.py"
+                cmd = [
+                    sys.executable,
+                    "-I",
+                    str(shim),
+                    str(group),
+                    str(self._qemu_deadline_epoch)
+                    if self._qemu_deadline_epoch is not None
+                    else "none",
+                    "--",
+                    *cmd,
+                ]
+
+            logger.debug("Starting QEMU: %s", " ".join(cmd))
+
+            key = f"qemu:{vm_info.vm_id}"
+            pending_launch = vm_info.model_copy(
                 update={
-                    "status": VMState.RUNNING,
-                    "pid": process.pid,
+                    "status": VMState.PAUSED if start_paused else VMState.RUNNING,
                     "control_socket_path": control_socket_path,
                 }
             )
+            process = None
+
+            def record_process() -> None:
+                assert process is not None
+                self._unrecorded_public_launches[vm_info.vm_id] = pending_launch.model_copy(
+                    update={"pid": process.pid}
+                )
+                self._pending_process_handles[vm_info.vm_id] = process
+                self._process_handles[process.pid] = process
+                self._log_files[key] = log_file
+                if console_relay is not None:
+                    self._qemu_console_relays[vm_info.vm_id] = console_relay
+
+            log_file = _open_runtime_log(
+                log_path,
+                ssh_host_key=ssh_host_key,
+                read_write=self._qemu_log_limit_bytes is not None,
+            )
+            console_relay = None
+            try:
+                if self._qemu_log_limit_bytes is not None:
+                    console_relay = _start_bounded_console(
+                        log_file,
+                        self._qemu_log_limit_bytes,
+                        group=group,
+                        deadline_epoch=self._qemu_deadline_epoch,
+                        log_path=log_path,
+                    )
+                process = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=console_relay.stdin if console_relay is not None else log_file,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    env=environment,
+                    close_fds=True,
+                    pass_fds=(tap_fd,) if tap_fd is not None else (),
+                )
+                # Record ownership before descriptor cleanup can be interrupted.
+                record_process()
+            except BaseException:
+                if process is not None:
+                    # A failed registration must still give caller rollback the
+                    # live child and its console, without closing either here.
+                    record_process()
+                    raise
+                log_file.close()
+                if console_relay is not None:
+                    if console_relay.stdin is not None:
+                        console_relay.stdin.close()
+                    if console_relay.poll() is None:
+                        console_relay.terminate()
+                    try:
+                        console_relay.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        console_relay.kill()
+                        console_relay.wait(timeout=1)
+                raise
+            finally:
+                if console_relay is not None and console_relay.stdin is not None:
+                    console_relay.stdin.close()
+
+        finally:
+            if tap_fd is not None:
+                os.close(tap_fd)
 
         logger.debug("Started QEMU: PID=%d, vm_id=%s", process.pid, vm_info.vm_id)
         return process
@@ -4184,11 +4864,37 @@ class CelestoManager:
         elif backend == BACKEND_LIBKRUN:
             keys.append(f"libkrun:{vm_id}")
 
+        if backend == BACKEND_QEMU:
+            relay = self._qemu_console_relays.get(vm_id)
+            if relay is not None:
+                try:
+                    relay.wait(timeout=5)
+                except subprocess.TimeoutExpired as exc:
+                    raise CelestoError(
+                        f"Console cleanup is still pending for '{vm_id}'; "
+                        f"retry 'celesto computer stop {vm_id}'."
+                    ) from exc
+                self._qemu_console_relays.pop(vm_id, None)
+
         for key in keys:
             fh = self._log_files.pop(key, None)
             if fh is not None:
                 with suppress(Exception):
                     fh.close()
+
+    async def _async_close_runtime_log(
+        self,
+        vm_id: str,
+        backend: str,
+        control_socket_path: Path | None = None,
+    ) -> None:
+        """Retain the lifecycle claim until the blocking cleanup has finished."""
+        if backend != BACKEND_QEMU or vm_id not in self._qemu_console_relays:
+            self._close_runtime_log(vm_id, backend, control_socket_path)
+            return
+        await _await_claimed_worker(
+            asyncio.to_thread(self._close_runtime_log, vm_id, backend, control_socket_path)
+        )
 
     def _resolve_boot_args(self, vm_info: VMInfo) -> str:
         """Resolve final boot args, injecting static IP config and SSH key when absent."""
@@ -4252,11 +4958,9 @@ class CelestoManager:
     ) -> None:
         """Clean up resources for a VM.
 
-        Host teardown (network, leases, sockets) and artifact removal (disk,
-        firmware, runtime log) run as two independent steps on purpose. The
-        callers delete the VM row whatever cleanup manages to do, and a disk
-        with no row is unreachable, so a failing host step must never cost
-        the caller their disk.
+        Host teardown and artifact removal are separate steps. Required bridge
+        teardown or pending console cleanup retains the row and disk for retry;
+        unrelated host cleanup failures do not prevent independent releases.
 
         Args:
             vm_id: The VM identifier.
@@ -4275,9 +4979,9 @@ class CelestoManager:
             )
         except Exception as e:
             logger.warning("Error during cleanup for %s: %s", vm_id, e)
-            if require_bridge_cleanup:
+            if require_bridge_cleanup or vm_id in self._qemu_console_relays:
                 # The VM row and its disk must survive so a later delete can
-                # retry the ownership-checked bridge teardown.
+                # retry bridge teardown or pending console cleanup.
                 raise
         self._cleanup_vm_artifacts(
             vm_id,
@@ -4321,6 +5025,8 @@ class CelestoManager:
             with suppress(CelestoError):
                 backend = self._backend_for_vm(vm_info)
 
+        if vm_id in self._qemu_console_relays:
+            self._close_runtime_log(vm_id, BACKEND_QEMU)
         lease = self.state.get_ip_lease(vm_id)
 
         # Check for a bridge-mode TAP allocation (no IP lease).
@@ -4893,6 +5599,11 @@ class CelestoManager:
 
         self._validate_network_policy(effective_config, backend)
 
+        with self._vm_operation_guard(effective_config.vm_id, "create --name"):
+            return await self._async_create_claimed(effective_config, backend)
+
+    async def _async_create_claimed(self, effective_config: VMConfig, backend: str) -> VMInfo:
+        """Keep creation, network setup and rollback under one lifecycle claim."""
         async with self._async_vm_create_lock(effective_config.vm_id):
             self._ensure_vm_id_available(effective_config.vm_id)
             managed_disk_path = self._managed_disk_path_for_create(effective_config, backend)
@@ -5069,17 +5780,6 @@ class CelestoManager:
             await self.network.async_add_route(guest_ip, tap_name)
             await self._async_setup_policy_network(effective_config, tap_name, guest_ip)
 
-            # Apply domain allowlist if configured
-            if (
-                effective_config.internet_settings is not None
-                and effective_config.internet_settings.mode is None
-                and not effective_config.internet_settings.is_allow_all_domains
-            ):
-                allowed_ips = resolve_domains_to_ips(
-                    effective_config.internet_settings.allowed_domains
-                )
-                await self.network.async_apply_egress_allowlist(tap_name, allowed_ips)
-
             if ssh_host_port is not None:
                 await self.network.async_setup_ssh_port_forward(
                     vm_id=effective_config.vm_id,
@@ -5131,6 +5831,7 @@ class CelestoManager:
         logger.info("Starting VM (async): %s", vm_id)
 
         vm_info = self.state.get_vm(vm_id)
+        self._check_pending_launch(vm_id)
 
         if vm_info.status not in (VMState.CREATED, VMState.STOPPED):
             raise CelestoError(
@@ -5144,12 +5845,11 @@ class CelestoManager:
         self._check_workspace_mounts(vm_info)
 
         backend = self._backend_for_vm(vm_info)
-        self._validate_network_policy(vm_info.config, backend)
-        if (
-            vm_info.config.internet_settings is not None
-            and vm_info.config.internet_settings.has_explicit_restrictions
-        ):
-            await asyncio.to_thread(self.ensure_network_connectivity, vm_info)
+        if backend == BACKEND_QEMU and vm_id in self._qemu_console_relays:
+            await self._async_close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+        await _await_claimed_worker(
+            asyncio.to_thread(self._prepare_execution_policy, vm_info, backend)
+        )
 
         if backend == BACKEND_VZ:
             self._enforce_macos_concurrency_limit(vm_id)
@@ -5203,18 +5903,24 @@ class CelestoManager:
         except Exception as e:
             logger.error("Failed to start VM %s: %s", vm_id, e)
             pending = self._unrecorded_public_launches.get(vm_id)
-            if pending is not None:
-                await adapter.async_stop(pending, timeout=10.0)
-                del self._unrecorded_public_launches[vm_id]
-            self._stop_public_egress(vm_id)
-            self.state.update_vm(
-                vm_id,
-                status=VMState.ERROR,
-                clear_pid=True,
-                clear_socket_path=True,
-                clear_display=True,
-            )
-            self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+            try:
+                if pending is not None:
+                    await adapter.async_stop(pending, timeout=10.0)
+                    self._unrecorded_public_launches[vm_id] = pending.model_copy(
+                        update={"status": VMState.ERROR, "pid": None, "control_socket_path": None}
+                    )
+                self._stop_public_egress(vm_id)
+                self.state.update_vm(
+                    vm_id,
+                    status=VMState.ERROR,
+                    clear_pid=True,
+                    clear_socket_path=True,
+                    clear_display=True,
+                )
+                await self._async_close_runtime_log(vm_id, backend, vm_info.control_socket_path)
+                self._clear_pending_launch(vm_id)
+            except Exception as cleanup_error:
+                _note_cleanup_failure(e, cleanup_error)
             raise
 
         if cancelled:
@@ -5228,7 +5934,7 @@ class CelestoManager:
                     if stop_task.cancelled():
                         raise
             raise asyncio.CancelledError
-        self._unrecorded_public_launches.pop(vm_id, None)
+        self._clear_pending_launch(vm_id)
         logger.info(
             "VM started (async): %s (backend=%s, PID: %d)",
             vm_id,
@@ -5248,24 +5954,50 @@ class CelestoManager:
     async def _async_stop_claimed(self, vm_id: str, timeout: float) -> VMInfo:
         logger.info("Stopping VM (async): %s", vm_id)
 
-        vm_info = self._unrecorded_public_launches.get(vm_id) or self.state.get_vm(vm_id)
+        pending = self._unrecorded_public_launches.get(vm_id)
+        vm_info = pending or self.state.get_vm(vm_id)
 
-        if vm_info.status not in (VMState.RUNNING, VMState.PAUSED):
+        needs_stop = self._runtime_needs_stop(vm_info)
+        if not needs_stop and pending is None:
+            if vm_info.status == VMState.STOPPED or (
+                vm_info.status == VMState.ERROR and vm_id in self._qemu_console_relays
+            ):
+                await self._async_close_runtime_log(
+                    vm_id, self._backend_for_vm(vm_info), vm_info.control_socket_path
+                )
             logger.warning("VM %s is not running (status: %s)", vm_id, vm_info.status)
             return vm_info
 
         backend = self._backend_for_vm(vm_info)
-        await self._runtime_adapter_for_backend(backend).async_stop(vm_info, timeout=timeout)
-        self._unrecorded_public_launches.pop(vm_id, None)
+        stopped_status = VMState.ERROR if vm_info.status == VMState.ERROR else VMState.STOPPED
+        if needs_stop or (
+            backend == BACKEND_QEMU
+            and pending is not None
+            and pending.control_socket_path is not None
+        ):
+            await self._runtime_adapter_for_backend(backend).async_stop(vm_info, timeout=timeout)
+        if pending is not None:
+            self._unrecorded_public_launches[vm_id] = vm_info.model_copy(
+                update={"status": stopped_status, "pid": None, "control_socket_path": None}
+            )
         self._stop_public_egress(vm_id)
-        self._close_runtime_log(vm_id, backend, vm_info.control_socket_path)
-        vm_info = self.state.update_vm(
-            vm_id,
-            status=VMState.STOPPED,
-            clear_pid=True,
-            clear_socket_path=True,
-            clear_display=True,
-        )
+        control_socket_path = vm_info.control_socket_path
+        try:
+            vm_info = self.state.update_vm(
+                vm_id,
+                status=stopped_status,
+                clear_pid=True,
+                clear_socket_path=True,
+                clear_display=True,
+            )
+        except Exception as persistence_error:
+            try:
+                await self._async_close_runtime_log(vm_id, backend, control_socket_path)
+            except Exception as cleanup_error:
+                _note_cleanup_failure(persistence_error, cleanup_error)
+            raise
+        await self._async_close_runtime_log(vm_id, backend, control_socket_path)
+        self._clear_pending_launch(vm_id)
         logger.info("VM stopped (async): %s (backend=%s)", vm_id, backend)
         return vm_info
 
@@ -5287,7 +6019,7 @@ class CelestoManager:
             await self._async_cleanup_resources(vm_id)
             raise
 
-        if vm_info.status in (VMState.RUNNING, VMState.PAUSED):
+        if self._runtime_needs_stop(vm_info):
             await self._async_stop_claimed(vm_id, 10.0)
 
         self._stop_public_egress(vm_id)
@@ -5465,9 +6197,9 @@ class CelestoManager:
             )
         except Exception as e:
             logger.warning("Error during async cleanup for %s: %s", vm_id, e)
-            if require_bridge_cleanup:
+            if require_bridge_cleanup or vm_id in self._qemu_console_relays:
                 # See :meth:`_cleanup_resources`: the row and disk must
-                # survive so a later delete can retry bridge teardown.
+                # survive so a later delete can retry pending cleanup.
                 raise
         await asyncio.to_thread(
             self._cleanup_vm_artifacts,
@@ -5489,6 +6221,8 @@ class CelestoManager:
             with suppress(CelestoError):
                 backend = self._backend_for_vm(vm_info)
 
+        if vm_id in self._qemu_console_relays:
+            await self._async_close_runtime_log(vm_id, BACKEND_QEMU)
         lease = self.state.get_ip_lease(vm_id)
 
         tap_alloc = self.state.get_tap_allocation(vm_id)
@@ -5580,6 +6314,6 @@ class CelestoManager:
                     await self._async_unlink_socket(socket_path)
 
         self._close_runtime_log(vm_id, BACKEND_FIRECRACKER)
-        self._close_runtime_log(vm_id, BACKEND_QEMU)
+        await self._async_close_runtime_log(vm_id, BACKEND_QEMU)
         self._close_runtime_log(vm_id, BACKEND_LIBKRUN)
         self._close_runtime_log(vm_id, BACKEND_VZ)

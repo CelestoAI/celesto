@@ -154,6 +154,9 @@ class RuntimeContext:
     async_start_libkrun: Callable[[VMInfo, Path], Awaitable[asyncio.subprocess.Process]] | None = (
         field(default=None)
     )
+    # Share manager-owned recovery state; keep old context constructors valid.
+    pending_launches: dict[str, VMInfo] = field(default_factory=dict)
+    pending_process_handles: dict[str, subprocess.Popen[bytes]] = field(default_factory=dict)
 
 
 class RuntimeAdapter(Protocol):
