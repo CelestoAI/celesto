@@ -5,6 +5,7 @@
 ### Added
 
 - See billed CI runtime and estimated cost by repository with `celesto ci usage`. The default range is this UTC month so far; `--from` and `--to` pick other UTC days. `--json` adds daily figures and the runners working on a job now.
+- Let a snapshot be restored more than once. Add `--force` to a repeat restore; a running computer is stopped first, so unsaved changes are lost. Earlier, a second restore failed with `Snapshot already restored`.
 
 ## 0.1.18 — 2026-12-21
 
