@@ -382,6 +382,17 @@ def test_jobs_list_json_returns_jobs_and_total(
     assert "\x1b" not in result.output
 
 
+JOB_USAGE: dict[str, Any] = {
+    "status": "ready",
+    "sample_interval_seconds": 2,
+    "memory_limit_mb": 15259,
+    "points": [],
+    "summary": {
+        "average_cpu_percent": 40.0,
+        "peak_cpu_percent": 90.0,
+        "peak_memory_used_mb": 9420,
+    },
+}
 DETAIL = _job(
     812,
     "failure",
@@ -409,6 +420,7 @@ def test_jobs_show_prints_the_job(
     backend.serve(
         "/v1/integrations/github/actions/jobs/812", {**DETAIL, "job_name": "pytest [linux]"}
     )
+    backend.serve(f"{JOB_812}/usage", JOB_USAGE)
     result = run("jobs", "show", "812")
     (tmp_path / "job-show.ansi").write_text(result.output)
     assert result.exit_code == 0, result.output
@@ -424,6 +436,7 @@ def test_jobs_show_prints_the_job(
         "Created:     2026-11-03T10:00:00Z",
         "Started:     2026-11-03T10:00:05Z",
         "Finished:    2026-11-03T10:02:05Z",
+        "Peak memory: 9.88 GB of 16 GB",
         "GitHub:      https://github.com/acme/api/actions/runs/9/job/812",
     ]
     if terminal:
@@ -434,8 +447,48 @@ def test_jobs_show_prints_the_job(
 
 def test_jobs_show_json_returns_the_backend_fields(backend: Backend, run: Runner) -> None:
     backend.serve("/v1/integrations/github/actions/jobs/812", DETAIL)
+    backend.serve(f"{JOB_812}/usage", JOB_USAGE)
     result = run("jobs", "show", "812", "--json")
-    assert json.loads(result.output)["data"] == DETAIL
+    assert json.loads(result.output)["data"] == {
+        **DETAIL,
+        "usage": {"status": "ready", "peak_memory_used_mb": 9420, "memory_limit_mb": 15259},
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "peak", "line"),
+    [
+        ("partial", 9420, "9.88 GB of 16 GB (some samples are missing)"),
+        ("pending", None, None),
+        ("processing", None, "Not ready yet. Run this command again in a minute."),
+        ("expired", None, "No longer available."),
+        ("unavailable", None, "Not recorded."),
+    ],
+)
+def test_jobs_show_explains_peak_memory(
+    backend: Backend, run: Runner, status: str, peak: int | None, line: str | None
+) -> None:
+    summary = None if peak is None else {**JOB_USAGE["summary"], "peak_memory_used_mb": peak}
+    backend.serve(JOB_812, DETAIL)
+    backend.serve(f"{JOB_812}/usage", {**JOB_USAGE, "status": status, "summary": summary})
+    lines = run("jobs", "show", "812").output.splitlines()
+    shown = [text for text in lines if text.startswith("Peak memory:")]
+    assert shown == ([] if line is None else [f"Peak memory: {line}"])
+
+
+@pytest.mark.parametrize(
+    ("status_code", "body"),
+    [(500, {}), (200, {"status": "ready", "summary": {"peak_memory_used_mb": "9"}})],
+)
+def test_jobs_show_keeps_the_job_when_usage_cannot_be_read(
+    backend: Backend, run: Runner, status_code: int, body: dict[str, Any]
+) -> None:
+    backend.serve(JOB_812, DETAIL)
+    backend.serve(f"{JOB_812}/usage", body, status=status_code)
+    result = run("jobs", "show", "812", "--json")
+    assert result.exit_code == 0
+    assert json.loads(result.output)["data"] == {**DETAIL, "usage": None}
+    assert "Peak memory: Could not be read." in run("jobs", "show", "812").output
 
 
 def test_jobs_show_unknown_job_names_the_recovery_command(backend: Backend, run: Runner) -> None:

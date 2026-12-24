@@ -5,6 +5,7 @@
 ### Added
 
 - See billed CI runtime and estimated cost by repository with `celesto ci usage`. The default range is this UTC month so far; `--from` and `--to` pick other UTC days. `--json` adds daily figures and the runners working on a job now.
+- See a finished CI job's peak memory with `celesto ci jobs show`. `--json` adds it under `usage`, in MiB.
 
 ## 0.1.18 — 2026-12-21
 

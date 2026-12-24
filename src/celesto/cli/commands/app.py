@@ -455,7 +455,7 @@ def ci_jobs_list(
 @click.argument("job_id", type=int)
 @json_option
 def ci_jobs_show(job_id: int, json_output: bool) -> Any:
-    """Show one CI job's status, repository, machine and GitHub link."""
+    """Show one CI job's status, repository, machine, peak memory and GitHub link."""
     _before_command(json_output=json_output)
     from celesto.cli import ci as handlers
 
