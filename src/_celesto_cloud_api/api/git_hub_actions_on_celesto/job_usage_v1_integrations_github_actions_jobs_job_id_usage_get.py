@@ -11,6 +11,7 @@ from ... import errors
 from ...models.ci_job_usage_response import CIJobUsageResponse
 from ...models.http_validation_error import HTTPValidationError
 from ...types import UNSET, Unset
+from typing import cast
 
 
 def _get_kwargs(
