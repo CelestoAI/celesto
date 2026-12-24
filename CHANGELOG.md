@@ -2,10 +2,20 @@
 
 ## Unreleased
 
+## 0.1.19 — 2026-12-24
+
 ### Added
 
 - See billed CI runtime and estimated cost by repository with `celesto ci usage`. The default range is this UTC month so far; `--from` and `--to` pick other UTC days. `--json` adds daily figures and the runners working on a job now.
 - See a finished CI job's peak memory with `celesto ci jobs show`. `--json` adds it under `usage`, in MiB.
+
+### Changed
+
+- Generate a new SSH host key on each cold boot of Linux images you build locally. Restoring a running snapshot keeps its key. If you customize these images, remove explicit `HostKey` entries from the SSH server configuration, or SSH stays off. Published images are unchanged in this release.
+
+### Fixed
+
+- Reconnect over SSH after a sandbox is restarted from another process or handle.
 
 ## 0.1.18 — 2026-12-21
 
