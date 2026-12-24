@@ -431,17 +431,56 @@ def run_jobs_list(
     return 0
 
 
+def _memory_usage(body: dict[str, Any]) -> dict[str, Any]:
+    summary = body.get("summary")
+    peak = summary.get("peak_memory_used_mb") if isinstance(summary, dict) else None
+    limit = body.get("memory_limit_mb")
+    status = body.get("status")
+    if not isinstance(status, str) or any(
+        value is not None and type(value) is not int for value in (peak, limit)
+    ):
+        raise _invalid_response()
+    return {"status": status, "peak_memory_used_mb": peak, "memory_limit_mb": limit}
+
+
+def _peak_memory_text(usage: dict[str, Any] | None) -> str | None:
+    if usage is None:
+        return "Could not be read. Run this command again in a minute."
+    peak, limit, status = usage["peak_memory_used_mb"], usage["memory_limit_mb"], usage["status"]
+    if peak is not None:
+        text = format_size_gb(peak)
+        if limit is not None:
+            text += f" of {format_size_gb(limit)}"
+        return f"{text} (some samples are missing)" if status == "partial" else text
+    if status == "pending":
+        return None
+    if status == "processing":
+        return "Not ready yet. Run this command again in a minute."
+    if status == "expired":
+        return "No longer available."
+    return "Not recorded."
+
+
 @_handler("ci.jobs.show")
 def run_jobs_show(*, job_id: int, json_output: bool) -> int:
     """Handle ``celesto ci jobs show``."""
     from _celesto_cloud_api.api.git_hub_actions_on_celesto import (
         job_details_v1_integrations_github_actions_jobs_job_id_get as endpoint,
     )
+    from _celesto_cloud_api.api.git_hub_actions_on_celesto import (
+        job_usage_v1_integrations_github_actions_jobs_job_id_usage_get as usage_endpoint,
+    )
+
+    def read(connection: _Connection) -> dict[str, Any]:
+        job = connection.get(endpoint, job_id=job_id)
+        try:
+            usage = _memory_usage(connection.get(usage_endpoint, job_id=job_id, wait=10))
+        except CIError:
+            usage = None  # The job's details are still worth showing.
+        return {**job, "usage": usage}
 
     command = "ci.jobs.show"
-    code, job = _run(
-        command, json_output, lambda connection: connection.get(endpoint, job_id=job_id)
-    )
+    code, job = _run(command, json_output, read)
     if job is None:
         return code
     if json_output:
@@ -465,6 +504,7 @@ def run_jobs_show(*, job_id: int, json_output: bool) -> int:
         ("Created", job.get("created_at")),
         ("Started", job.get("execution_started_at")),
         ("Finished", job.get("execution_completed_at")),
+        ("Peak memory", _peak_memory_text(job["usage"])),
         ("GitHub", job.get("github_job_url")),
     ):
         if value not in (None, ""):

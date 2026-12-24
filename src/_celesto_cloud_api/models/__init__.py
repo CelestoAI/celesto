@@ -47,6 +47,10 @@ from .check_gmail_integration_v1_user_emails_integration_status_get_response_che
 )
 from .ci_job_durations import CiJobDurations
 from .ci_job_stats import CiJobStats
+from .ci_job_usage_point import CIJobUsagePoint
+from .ci_job_usage_response import CIJobUsageResponse
+from .ci_job_usage_response_status import CIJobUsageResponseStatus
+from .ci_job_usage_summary import CIJobUsageSummary
 from .ci_machine_job_stats import CiMachineJobStats
 from .ci_minutes_bucket import CiMinutesBucket
 from .ci_minutes_series import CiMinutesSeries
@@ -452,6 +456,10 @@ __all__ = (
     "CheckGmailIntegrationV1UserEmailsIntegrationStatusGetResponseCheckGmailIntegrationV1UserEmailsIntegrationStatusGet",
     "CiJobDurations",
     "CiJobStats",
+    "CIJobUsagePoint",
+    "CIJobUsageResponse",
+    "CIJobUsageResponseStatus",
+    "CIJobUsageSummary",
     "CiMachineJobStats",
     "CiMinutesBucket",
     "CiMinutesSeries",

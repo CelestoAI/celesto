@@ -4418,6 +4418,61 @@
                 }
             }
         },
+        "/v1/integrations/github/actions/jobs/{job_id}/usage": {
+            "get": {
+                "tags": [
+                    "GitHub Actions on Celesto"
+                ],
+                "summary": "Job Usage",
+                "operationId": "job_usage_v1_integrations_github_actions_jobs__job_id__usage_get",
+                "parameters": [
+                    {
+                        "name": "job_id",
+                        "in": "path",
+                        "required": true,
+                        "schema": {
+                            "type": "integer",
+                            "maximum": 9223372036854775807,
+                            "minimum": -9223372036854775808,
+                            "title": "Job Id"
+                        }
+                    },
+                    {
+                        "name": "x-current-organization",
+                        "in": "header",
+                        "required": false,
+                        "schema": {
+                            "type": "string",
+                            "description": "Current organization ID",
+                            "title": "X-Current-Organization"
+                        },
+                        "description": "Current organization ID"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Successful Response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/CIJobUsageResponse"
+                                }
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "Validation Error",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/v1/integrations/github/actions/jobs/{job_id}/steps": {
             "get": {
                 "tags": [
@@ -18545,6 +18600,175 @@
                     "email"
                 ],
                 "title": "InvitationRead"
+            },
+            "CIJobUsagePoint": {
+                "properties": {
+                    "observed_at": {
+                        "type": "string",
+                        "title": "Observed At"
+                    },
+                    "cpu_percent": {
+                        "anyOf": [
+                            {
+                                "type": "number"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Cpu Percent"
+                    },
+                    "memory_used_mb": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Memory Used Mb"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "observed_at",
+                    "cpu_percent",
+                    "memory_used_mb"
+                ],
+                "title": "CIJobUsagePoint"
+            },
+            "CIJobUsageResponse": {
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": [
+                            "pending",
+                            "processing",
+                            "ready",
+                            "partial",
+                            "unavailable",
+                            "expired"
+                        ],
+                        "title": "Status"
+                    },
+                    "started_at": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Started At"
+                    },
+                    "completed_at": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Completed At"
+                    },
+                    "sample_interval_seconds": {
+                        "type": "integer",
+                        "const": 2,
+                        "title": "Sample Interval Seconds",
+                        "default": 2
+                    },
+                    "vcpu_count": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Vcpu Count"
+                    },
+                    "memory_limit_mb": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Memory Limit Mb"
+                    },
+                    "points": {
+                        "items": {
+                            "$ref": "#/components/schemas/CIJobUsagePoint"
+                        },
+                        "type": "array",
+                        "title": "Points"
+                    },
+                    "summary": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/CIJobUsageSummary"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ]
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "status"
+                ],
+                "title": "CIJobUsageResponse"
+            },
+            "CIJobUsageSummary": {
+                "properties": {
+                    "average_cpu_percent": {
+                        "anyOf": [
+                            {
+                                "type": "number"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Average Cpu Percent"
+                    },
+                    "peak_cpu_percent": {
+                        "anyOf": [
+                            {
+                                "type": "number"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Peak Cpu Percent"
+                    },
+                    "peak_memory_used_mb": {
+                        "anyOf": [
+                            {
+                                "type": "integer"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Peak Memory Used Mb"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "average_cpu_percent",
+                    "peak_cpu_percent",
+                    "peak_memory_used_mb"
+                ],
+                "title": "CIJobUsageSummary"
             }
         }
     }
