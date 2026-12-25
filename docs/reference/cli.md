@@ -99,6 +99,17 @@ Cloud `list` requests at most 50 computers by default; add `--limit NUMBER` to r
 The existing `open`, `logs`, and `templates` commands remain local-only.
 See [Run locally or in the cloud](../local-first.md) for setup, examples, and current cloud limits.
 
+## Run T3 Code in the cloud
+
+| Command | Use it to |
+| --- | --- |
+| `celesto t3 hub --env NAME` | Set up a hub that gives every T3 Code chat its own cloud computer, and print a pairing link. |
+| `celesto t3 hub COMPUTER` | Update a hub and print a link for another device. Your chats and settings stay. |
+
+`--env NAME` copies a variable, such as `ANTHROPIC_API_KEY`, from your terminal to every chat, and can be repeated. `--size` sets the size of new chat computers. `--idle-minutes` (default 10) and `--max-running` (default 5) limit what you pay for.
+
+See [T3 Code in the cloud](../guides/t3-code.md) for setup, costs, access, and current limits.
+
 ## Check Cloud billing
 
 ```bash

@@ -76,6 +76,7 @@ def _before_command(*, json_output: bool = False, skip_update_notice: bool = Fal
         "completion",
         "config",
         "server",
+        "t3",
         "ui",
     }:
         return
@@ -340,6 +341,73 @@ def bazel_credential_helper(action: str) -> Any:
     from celesto.cli import bazel as handlers
 
     return handlers.run_credential_helper(action)
+
+
+@cli.group(context_settings=CONTEXT_SETTINGS)
+def t3() -> None:
+    """Run T3 Code chats on cloud computers."""
+
+
+@t3.command("hub")
+@click.argument("computer_id", metavar="[COMPUTER]", required=False)
+@click.option(
+    "--env",
+    "env_names",
+    metavar="NAME",
+    multiple=True,
+    help="Copy this variable, such as ANTHROPIC_API_KEY, from your terminal to every chat.",
+)
+@click.option(
+    "--size",
+    "size_id",
+    default=None,
+    help="Size of each chat's computer, such as standard; omitted uses the account default.",
+)
+@click.option(
+    "--idle-minutes",
+    type=click.IntRange(1, 1440),
+    default=None,
+    help="Stop a chat's computer after this long without work (default 10).",
+)
+@click.option(
+    "--max-running",
+    type=click.IntRange(1, 100),
+    default=None,
+    help="Most chat computers to run at once (default 5).",
+)
+@json_option
+def t3_hub(
+    computer_id: str | None,
+    env_names: tuple[str, ...],
+    size_id: str | None,
+    idle_minutes: int | None,
+    max_running: int | None,
+    json_output: bool,
+) -> int:
+    """Run a T3 Code hub that gives every chat its own cloud computer.
+
+    Sets up a small computer for the hub and prints a link to pair with it.
+    Name an existing hub's COMPUTER to update it and pair another device.
+    """
+    _before_command(json_output=json_output)
+    from celesto.cli.t3_hub import run_hub
+
+    return run_hub(
+        computer_id=computer_id,
+        env_names=env_names,
+        size_id=size_id,
+        idle_minutes=idle_minutes,
+        max_running=max_running,
+        json_output=json_output,
+    )
+
+
+@t3.command("hub-serve", hidden=True)
+def t3_hub_serve() -> int:
+    """Serve the hub (the hub's computer runs this)."""
+    from celesto.cli.t3_hub import run_hub_serve
+
+    return run_hub_serve()
 
 
 @cli.group(context_settings=CONTEXT_SETTINGS)
