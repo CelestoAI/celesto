@@ -176,7 +176,7 @@ async def test_a_message_that_arrives_as_a_computer_stops_keeps_it_running(
         t3.may_read.clear()
         t3.update("chat", activeRunId=None)
         # The hub reads the chat, and then it would stop the computer.
-        await until(lambda: t3.requested)
+        await until(lambda: t3.reading)
         await app.dispatch("message.dispatch", "chat", text="one more thing")
         t3.may_read.set()
         await asyncio.sleep(0.5)
@@ -358,7 +358,7 @@ async def test_deleting_a_chat_does_not_delete_one_that_starts_beside_it(
         t3.may_launch.clear()
         folder = {"type": "existing_worktree", "worktreePath": app.threads["first"]["worktreePath"]}
         launch = asyncio.create_task(app.launch(PROJECT, "second", workspaceStrategy=folder))
-        await until(lambda: "second" in t3.requested)
+        await until(lambda: "second" in t3.launching)
         await app.dispatch("thread.delete", "first")
         t3.may_launch.set()
         await launch
@@ -463,6 +463,33 @@ async def test_a_full_hub_does_not_stop_a_chat_that_just_got_a_message(
         with pytest.raises(RefusedError, match="limit"):
             await app.launch(PROJECT, "other")
         assert running.computers.log == ["create cmp_1"]
+
+
+async def test_a_full_hub_does_not_stop_a_chat_that_starts_working_meanwhile(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(max_running=2) as running, running.app() as app:
+        await add_project(app, repo)
+        running.computers.new_chats_keep_working = True
+        for name in ("a", "b"):
+            await app.launch(PROJECT, name)
+        first, second = running.computers.t3["cmp_1"], running.computers.t3["cmp_2"]
+        # One after the other, so that the first chat is the one idle for longest.
+        first.update("a", activeRunId=None)
+        await until(lambda: not app.threads["a"]["activeRunId"])
+        second.update("b", activeRunId=None)
+        await until(lambda: not app.threads["b"]["activeRunId"])
+        first.may_read.clear()
+        launch = asyncio.create_task(app.launch(PROJECT, "c"))
+        await until(lambda: first.reading)
+        await app.dispatch("message.dispatch", "b", text="hi")
+        await until(lambda: app.threads["b"]["activeRunId"])
+        # The hub cannot save the first chat, so it does not stop that computer.
+        del first.events["a"]
+        first.may_read.set()
+        with pytest.raises(RefusedError, match="limit"):
+            await launch
+        assert running.computers.log == ["create cmp_1", "create cmp_2"]
 
 
 async def test_a_restarted_hub_keeps_its_chats(hub: Callable[..., RunningHub], repo: Path) -> None:

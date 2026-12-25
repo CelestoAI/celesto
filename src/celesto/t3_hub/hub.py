@@ -1149,6 +1149,8 @@ class Hub:
             # It must not hold up the rest forever.
             logger.warning("%s refused a queued %s: %s", machine.id, command["type"], exc)
             refused = T3Error(str(exc))
+        if command["type"] == "message.dispatch":
+            machine.last_used = machine.sent_at = time.time()
         if command in machine.deferred:
             machine.deferred.remove(command)
         if reply is None or reply.done():
@@ -1164,10 +1166,11 @@ class Hub:
             self._write(self._transcript_path(thread_id), await link.get(path))
 
     async def sleep(self, machine: Machine) -> None:
+        used = machine.last_used
         async with machine.lock:
             if not machine.awake.is_set():
                 return
-            started, used = time.monotonic(), machine.last_used
+            started = time.monotonic()
             link = machine.link
             broken = link is None
             try:
@@ -1228,17 +1231,20 @@ class Hub:
     def _is_full(self) -> bool:
         return len(self._running()) + self._creating >= self.config.max_running
 
+    def _is_idle(self, machine: Machine) -> bool:
+        """Whether stopping a computer now would cut nothing off."""
+        settled = machine.sent_at <= time.time() - self.config.settle_seconds
+        busy = machine.sending or self._working(machine)
+        return machine.awake.is_set() and settled and not busy
+
     async def _make_room(self) -> None:
         """Stay within the running limit by stopping the computers idle for longest."""
-        settled = time.time() - self.config.settle_seconds
-        idle = [
-            m
-            for m in self._running()
-            if m.awake.is_set() and not self._working(m) and not m.sending and m.sent_at <= settled
-        ]
-        for machine in sorted(idle, key=lambda m: m.last_used):
+        for machine in sorted(self._running(), key=lambda m: m.last_used):
             if not self._is_full():
                 return
+            # Asked here and not before, because stopping the previous one takes a while.
+            if not self._is_idle(machine):
+                continue
             # Losing the app that asked must not leave a computer half stopped.
             await asyncio.shield(self.spawn(self.sleep(machine)))
         # Another chat that started meanwhile may have taken the free place. The caller

@@ -114,7 +114,9 @@ class FakeT3:
         self.events: dict[str, list[Json]] = {}
         self.commands: list[Json] = []
         self.sequence = 0
-        # New chats, chats that were read over HTTP, and other paths that a request asked for.
+        # Chats that the hub asked to launch and to read, and other paths that it asked for.
+        self.launching: list[str] = []
+        self.reading: list[str] = []
         self.requested: list[str] = []
         self.dispatch_errors: list[str] = []
         # How long a change takes to show in the chat list.
@@ -175,9 +177,9 @@ class FakeT3:
     async def _bounded(self, request: Request) -> Response:
         if self._permissions(request) is None:
             return Response(status_code=401)
-        self.requested.append(request.url.path)
-        await self.may_read.wait()
         thread_id = request.path_params["id"]
+        self.reading.append(thread_id)
+        await self.may_read.wait()
         if thread_id not in self.events:
             return Response(status_code=404)
         return JSONResponse(self._thread(thread_id))
@@ -223,7 +225,7 @@ class FakeT3:
                 )
             return
         if frame["tag"] == "orchestration.launchThread":
-            self.requested.append(payload["threadId"])
+            self.launching.append(payload["threadId"])
             await self.may_launch.wait()
         try:
             exit_ = {"_tag": "Success", "value": self._call(frame["tag"], payload)}
