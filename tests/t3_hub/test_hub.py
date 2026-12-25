@@ -366,6 +366,52 @@ async def test_deleting_a_chat_does_not_delete_one_that_starts_beside_it(
         assert running.computers.log == ["create cmp_1"]
 
 
+async def test_a_chat_can_start_while_the_deletion_of_the_last_one_waits(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(idle_seconds=0.3) as running, running.app() as app:
+        await add_project(app, repo)
+        running.computers.new_chats_keep_working = True
+        await app.launch(PROJECT, "first")
+        await until(lambda: "first" in app.threads)
+        folder = {"type": "existing_worktree", "worktreePath": app.threads["first"]["worktreePath"]}
+        t3 = running.computers.t3["cmp_1"]
+        t3.may_read.clear()
+        t3.may_launch.clear()
+        t3.update("first", activeRunId=None)
+        # The hub is about to stop the computer, so the deletion has to wait for that.
+        await until(lambda: t3.reading)
+        await app.dispatch("thread.delete", "first")
+        launch = asyncio.create_task(app.launch(PROJECT, "second", workspaceStrategy=folder))
+        await until(lambda: "second" in t3.launching)
+        t3.may_read.set()
+        await asyncio.sleep(0.3)
+        t3.may_launch.set()
+        await launch
+        await until(lambda: app.threads.keys() == {"second"})
+        assert running.computers.log == ["create cmp_1"]
+
+
+async def test_a_chat_can_start_beside_one_that_was_archived_long_ago(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(archive_seconds=0.3) as running, running.app() as app:
+        await add_project(app, repo)
+        await app.launch(PROJECT, "first")
+        await until(lambda: "first" in app.threads)
+        folder = {"type": "existing_worktree", "worktreePath": app.threads["first"]["worktreePath"]}
+        t3 = running.computers.t3["cmp_1"]
+        t3.may_launch.clear()
+        launch = asyncio.create_task(app.launch(PROJECT, "second", workspaceStrategy=folder))
+        await until(lambda: "second" in t3.launching)
+        await app.dispatch("thread.archive", "first")
+        await asyncio.sleep(0.8)
+        t3.may_launch.set()
+        await launch
+        await until(lambda: app.threads.keys() == {"second"})
+        assert running.computers.log == ["create cmp_1"]
+
+
 async def test_an_archived_chat_keeps_its_computer_for_a_while(
     hub: Callable[..., RunningHub], repo: Path
 ) -> None:

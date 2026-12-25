@@ -24,7 +24,7 @@ import re
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncGenerator, Coroutine, Iterator
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -584,13 +584,10 @@ class Hub:
             result = await link.call(DISPATCH, command)
             # Apps wait for this number in the merged list, not in the computer's own.
             sequence = await self.chats.caught_up(machine.id, result["sequence"])
-            if (
-                kind == "thread.delete"
-                and not self.chats.threads_of(machine.id)
-                # Another chat may be starting in the same folder.
-                and not machine.sending
-            ):
-                self.spawn(self._discard(machine))
+            if kind == "thread.delete" and not self.chats.threads_of(machine.id):
+                self.spawn(
+                    self._discard(machine, only_if=lambda: not self.chats.threads_of(machine.id))
+                )
             return {"sequence": sequence}
         for key, value in command.items():
             if key.endswith("ThreadId") and value and self.machine_for_thread(value) is None:
@@ -1205,9 +1202,15 @@ class Hub:
             self.save()
             logger.info("Stopped %s in %.1fs", machine.id, time.monotonic() - started)
 
-    async def _discard(self, machine: Machine) -> None:
+    async def _discard(
+        self, machine: Machine, *, only_if: Callable[[], bool] | None = None
+    ) -> None:
         """Delete a computer and everything the hub keeps about its chats."""
         async with machine.lock:
+            # Asked here and not before, because a chat may have started in the same folder
+            # meanwhile. Later ones see that the computer is not awake, and wait for the lock.
+            if only_if is not None and (machine.sending or not only_if()):
+                return
             await self._stop_following(machine)
             machine.state = "deleting"
             try:
@@ -1261,6 +1264,10 @@ class Hub:
     def _working(self, machine: Machine) -> bool:
         return any(is_working(row) for row in self._rows(machine))
 
+    def _is_archived(self, machine: Machine) -> bool:
+        """An empty list counts as archived, never as deleted: deleting cannot be undone."""
+        return all(self.chats.location[key] == ARCHIVE for key in self.chats.threads_of(machine.id))
+
     async def _tend(self) -> None:
         """Stop computers that nobody uses and delete those of archived chats."""
         while True:
@@ -1281,16 +1288,13 @@ class Hub:
             if now - machine.last_used >= self.config.idle_seconds + self.config.lost_seconds:
                 self.spawn(self.sleep(machine))
             return
-        # An empty list counts as archived, never as deleted: deleting cannot be undone.
-        archived = all(
-            self.chats.location[key] == ARCHIVE for key in self.chats.threads_of(machine.id)
-        )
+        archived = self._is_archived(machine)
         if not archived:
             machine.archived_at = None
         elif machine.archived_at is None:
             machine.archived_at = now
         elif now - machine.archived_at >= self.config.archive_seconds:
-            self.spawn(self._discard(machine))
+            self.spawn(self._discard(machine, only_if=lambda: self._is_archived(machine)))
             return
         if machine.state != "awake":
             return
