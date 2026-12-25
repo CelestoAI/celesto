@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.1.20 — 2026-12-25
+
 ### Added
 
 - Run [T3 Code](https://t3.codes) chats in the cloud with `celesto t3 hub`. Pair your T3 Code app or a browser once, and every new chat gets its own cloud computer. It stops when idle, wakes on your next message, and is deleted with the chat. Chats run Claude for now.
