@@ -188,7 +188,7 @@ class Booted:
 class Computers(Protocol):
     """Everything the hub asks of Celesto. Tests replace it."""
 
-    async def create(self) -> str: ...
+    async def create(self, created: Callable[[str], None]) -> None: ...
     async def boot(
         self, computer_id: str, checkout: Checkout, progress: Callable[[str], None]
     ) -> Booted: ...
@@ -226,23 +226,34 @@ class CelestoComputers:
 
         return await self._in_thread(work)
 
-    async def create(self) -> str:
-        def work() -> str:
-            computer = CloudComputer(
+    async def create(self, created: Callable[[str], None]) -> None:
+        """Create a computer and wait until it runs.
+
+        `created` gets its ID long before that, because a computer that nobody
+        remembers keeps billing.
+        """
+        computer = await self._in_thread(
+            lambda: CloudComputer(
                 template_id=self._template_id, lifetime="persistent", size_id=self._size_id
             )
+        )
+
+        def work() -> None:
             try:
                 computer.start()
-                assert computer.id is not None
-                return computer.id
-            except BaseException:
-                # A computer that did not start in time would keep billing with no chat.
-                computer.delete()
-                raise
             finally:
                 computer.close()
 
-        return await self._in_thread(work)
+        starting = asyncio.ensure_future(self._in_thread(work))
+        while computer.id is None and not starting.done():
+            await asyncio.wait({starting}, timeout=0.1)
+        if computer.id is not None:
+            created(computer.id)
+        try:
+            await starting
+        except ExceptionGroup as group:
+            # It did not start, and the SDK could not delete it either.
+            raise CelestoError(str(group.exceptions[0])) from group
 
     async def boot(
         self, computer_id: str, checkout: Checkout, progress: Callable[[str], None]

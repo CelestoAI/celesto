@@ -419,14 +419,19 @@ class AppConnection:
                     yield values
 
     async def _terminals(self) -> AsyncGenerator[list[Any], None]:
-        hub, sent = self.hub, None
+        hub = self.hub
+        sent: list[Json] | None = None
+
+        def terminals() -> list[Json]:
+            return [item for known in hub.terminals.values() for item in known.values()]
+
         while True:
-            terminals = [item for known in hub.terminals.values() for item in known.values()]
-            if terminals != sent:
-                sent = terminals
-                yield [{"type": "snapshot", "terminals": terminals}]
             async with hub.terminals_changed:
-                await hub.terminals_changed.wait()
+                # One can change while the app receives the list before it.
+                while (now := terminals()) == sent:
+                    await hub.terminals_changed.wait()
+            sent = now
+            yield [{"type": "snapshot", "terminals": sent}]
 
     async def _attachment_url(self, payload: Json) -> Json:
         machine, result = await self.hub.attachment_url(payload)

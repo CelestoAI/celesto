@@ -24,10 +24,11 @@ import re
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncGenerator, Coroutine
-from contextlib import aclosing, suppress
+from collections.abc import AsyncGenerator, Coroutine, Iterator
+from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from http.cookiejar import DefaultCookiePolicy
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,8 @@ _WAKING_CALLS = {
     "vcs.pull",
     "vcs.switchRef",
 }
+# States that a computer leaves by itself.
+_CHANGING = {"creating", "pending", "restoring", "starting", "stopping"}
 _ASLEEP = "This chat's computer is asleep. Send a message to wake it."
 
 
@@ -113,6 +116,8 @@ class HubConfig:
     retry_seconds: float = 60
     # How long T3 Code on a computer may stay silent before the hub stops the computer.
     lost_seconds: float = 300
+    # How long a chat may take to show in the list that it works on a new message.
+    settle_seconds: float = 5
 
 
 @dataclass
@@ -130,11 +135,24 @@ class Machine:
     last_used: float = field(default_factory=time.time)
     # Not saved.
     unsaved_since: float | None = None
+    # Messages on their way to T3 Code, and when the last one arrived there.
+    sending: int = 0
+    sent_at: float = 0
     link: T3Link | None = None
     linked: asyncio.Event = field(default_factory=asyncio.Event)
     awake: asyncio.Event = field(default_factory=asyncio.Event)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     follower: asyncio.Task[None] | None = None
+
+    @contextmanager
+    def message(self) -> Iterator[None]:
+        """Keep the computer running while a message is on its way to it."""
+        self.sending += 1
+        try:
+            yield
+        finally:
+            self.sending -= 1
+            self.last_used = self.sent_at = time.time()
 
     def saved(self) -> Json:
         return {
@@ -244,6 +262,9 @@ class Hub:
         self.config = config
         self.computers = computers
         self.http = http
+        # Requests of every app go through this client. A cookie it kept from one
+        # browser's sign-in would sign in everyone else, so it must keep none.
+        http.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=[]))
         self.chats = ChatList(self._forget_transcript)
         self.machines: dict[str, Machine] = {}
         self.home: T3Link | None = None
@@ -251,6 +272,7 @@ class Hub:
         # Terminals by computer ID; the hub's own T3 Code uses "".
         self.terminals: dict[str, dict[tuple[str, str], Json]] = {}
         self.terminals_changed = asyncio.Condition()
+        # Computers that were asked for and have no ID yet.
         self._creating = 0
         self._launches: dict[str, asyncio.Task[Json]] = {}
         # Replies that apps wait for, for messages queued while a computer wakes, by command ID.
@@ -331,6 +353,11 @@ class Hub:
 
     async def stop(self) -> None:
         self._stopping = True
+        with suppress(TimeoutError):
+            async with asyncio.timeout(3):
+                # Without its ID, nothing could ever delete such a computer.
+                while self._creating:
+                    await asyncio.sleep(0.05)
         self.save()
         tasks = [*self._tasks, *(m.follower for m in self.machines.values() if m.follower)]
         for task in tasks:
@@ -349,7 +376,7 @@ class Hub:
                     if status == "running" and machine.token:
                         # It may have started without T3 Code.
                         await self.computers.wake(machine.id)
-                    if status not in {"starting", "stopping"}:
+                    if status not in _CHANGING:
                         break
                 except CelestoError as exc:
                     logger.warning("Could not check %s: %s", machine.id, exc)
@@ -565,9 +592,10 @@ class Hub:
                 self._expected_owner[value] = machine.id
         if kind == "message.dispatch" and not machine.awake.is_set():
             return await self._message_asleep(machine, command)
-        link = await self._waking_link(machine)
-        command = await self._move_attachments(link, command)
-        return dict(await link.call(DISPATCH, command, timeout=120))
+        with machine.message():
+            link = await self._waking_link(machine)
+            command = await self._move_attachments(link, command)
+            return dict(await link.call(DISPATCH, command, timeout=120))
 
     async def _message_asleep(self, machine: Machine, command: Json) -> Json:
         """Wake a computer for a message. If that is slow, accept the message and deliver it later.
@@ -757,10 +785,11 @@ class Hub:
                 payload["workspaceStrategy"]
             )
             if machine is not None:
-                link = await self._waking_link(machine)
-                payload = await self._move_attachments(link, payload)
-                result = dict(await link.call(LAUNCH, payload, timeout=120))
-                await self.chats.has_row(thread_id)
+                with machine.message():
+                    link = await self._waking_link(machine)
+                    payload = await self._move_attachments(link, payload)
+                    result = dict(await link.call(LAUNCH, payload, timeout=120))
+                    await self.chats.has_row(thread_id)
                 return result
             task = self.spawn(self._launch(thread_id, payload))
             self._launches[thread_id] = task
@@ -780,18 +809,40 @@ class Hub:
             return {"cancelled": False}
         return dict(await machine.link.call(CANCEL_SETUP, payload))
 
-    async def _create_computer(self) -> str:
-        """Create a computer. If the chat is cancelled meanwhile, delete it again."""
-        creating = self.spawn(self.computers.create())
-        try:
-            return str(await asyncio.shield(creating))
-        except asyncio.CancelledError:
-            self.spawn(self._delete_unwanted(creating))
-            raise
+    async def _create_computer(self, project_id: str, root: str) -> Machine:
+        """Create a computer. If it fails or the chat is cancelled, delete it again."""
+        machine: Machine | None = None
+        self._creating += 1
 
-    async def _delete_unwanted(self, creating: asyncio.Task[str]) -> None:
-        with suppress(CelestoError):
-            await self.computers.delete(await creating)
+        def created(computer_id: str) -> None:
+            nonlocal machine
+            self._creating -= 1
+            machine = self.machines[computer_id] = Machine(computer_id, project_id, root)
+            # If the hub stops now, it deletes this unfinished computer when it starts again.
+            self.save()
+
+        async def create() -> Machine:
+            try:
+                await self.computers.create(created)
+            finally:
+                if machine is None:
+                    self._creating -= 1
+            assert machine is not None
+            return machine
+
+        async def undo() -> None:
+            await asyncio.gather(creating, return_exceptions=True)
+            if machine is not None:
+                await self._discard(machine)
+
+        creating = self.spawn(create())
+        try:
+            ready: Machine = await asyncio.shield(creating)
+            return ready
+        except BaseException:
+            if not self._stopping:
+                self.spawn(undo())
+            raise
 
     async def _launch(self, thread_id: str, payload: Json) -> Json:
         setup = Setup(thread_id)
@@ -804,14 +855,7 @@ class Hub:
             project, checkout_root, checkout = await self._checkout(payload)
             await setup.stage("fetch", "Starting a cloud computer")
             await self._make_room()
-            self._creating += 1
-            try:
-                computer_id = await self._create_computer()
-                machine = Machine(computer_id, project["id"], checkout_root)
-                self.machines[machine.id] = machine
-            finally:
-                self._creating -= 1
-            self.save()
+            machine = await self._create_computer(project["id"], checkout_root)
             logger.info("Created %s after %.1fs", machine.id, time.monotonic() - started)
             await setup.stage("fetch", "Copying the repository" if checkout.remote else None)
 
@@ -856,7 +900,7 @@ class Hub:
             )
             machine.state = "awake"
             # Not idle yet, however long the setup took.
-            machine.last_used = time.time()
+            machine.last_used = machine.sent_at = time.time()
             machine.awake.set()
             await self.chats.has_row(thread_id)
             self.save()
@@ -1064,32 +1108,40 @@ class Hub:
         give_up = time.monotonic() + 60
         while True:
             link = T3Link(self.http, machine.url, machine.token)
+            last_try = time.monotonic() >= give_up
             try:
                 await link.open()
                 while machine.deferred:
-                    await self._send_one_deferred(machine, link, machine.deferred[0])
+                    await self._send_one_deferred(machine, link, machine.deferred[0], last_try)
                 self.save()
                 return
             except (*_CONNECTION_ERRORS, T3Error):
-                if time.monotonic() >= give_up:
+                if last_try:
                     raise
                 await asyncio.sleep(1)
             finally:
                 await link.close()
 
-    async def _send_one_deferred(self, machine: Machine, link: T3Link, command: Json) -> None:
+    async def _send_one_deferred(
+        self, machine: Machine, link: T3Link, command: Json, last_try: bool
+    ) -> None:
+        key = command["commandId"]
+        reply = self._replies.get(key)
         result: Json = {}
         refused: T3Error | None = None
         try:
             moved = await self._move_attachments(link, command)
             result = await link.call(DISPATCH, moved, timeout=120)
         except (T3Error, httpx.HTTPStatusError) as exc:
-            # Sending it again would not help, and it must not hold up the rest.
-            logger.warning("%s refused a queued change: %s", machine.id, exc)
+            nobody_would_know = reply is None or key in self._accepted
+            if command["type"] == "message.dispatch" and nobody_would_know and not last_try:
+                # The app shows this message as sent, so a passing error must not lose it.
+                raise
+            # It must not hold up the rest forever.
+            logger.warning("%s refused a queued %s: %s", machine.id, command["type"], exc)
             refused = T3Error(str(exc))
         if command in machine.deferred:
             machine.deferred.remove(command)
-        reply = self._replies.get(command["commandId"])
         if reply is None or reply.done():
             return
         if refused is None:
@@ -1106,7 +1158,7 @@ class Hub:
         async with machine.lock:
             if not machine.awake.is_set():
                 return
-            started = time.monotonic()
+            started, used = time.monotonic(), machine.last_used
             link = machine.link
             broken = link is None
             try:
@@ -1122,6 +1174,9 @@ class Hub:
                 if time.time() - machine.unsaved_since < self.config.lost_seconds:
                     return
                 broken = True
+            if machine.sending or machine.last_used != used:
+                # Someone came back meanwhile. Later messages see that it is asleep.
+                return
             await self._stop_following(machine)
             machine.state = "sleeping"
             try:
@@ -1166,7 +1221,12 @@ class Hub:
 
     async def _make_room(self) -> None:
         """Stay within the running limit by stopping the computers idle for longest."""
-        idle = [m for m in self._running() if m.awake.is_set() and not self._working(m)]
+        settled = time.time() - self.config.settle_seconds
+        idle = [
+            m
+            for m in self._running()
+            if m.awake.is_set() and not self._working(m) and not m.sending and m.sent_at <= settled
+        ]
         for machine in sorted(idle, key=lambda m: m.last_used):
             if not self._is_full():
                 return

@@ -89,7 +89,8 @@ install_t3 "$version" >"$base/install.log" 2>&1 &
 t3=$!
 command -v claude >/dev/null || install_claude >"$base/claude.log" 2>&1 &
 claude=$!
-if ! celesto --version 2>/dev/null | grep -qF "${{package##*==}}"; then
+if ! celesto --version 2>/dev/null | grep -qF "${{package##*==}}" \\
+  || ! "$(uv tool dir)/celesto/bin/python" -c "import uvicorn" 2>/dev/null; then
   uv tool install --quiet --force "$package"
 fi
 wait "$t3" || {{ tail -n 3 "$base/install.log" >&2; exit 1; }}

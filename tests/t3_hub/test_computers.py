@@ -178,3 +178,22 @@ async def test_a_computer_that_runs_no_commands_can_still_be_stopped(
     await cloud.sleep("cmp_1", force=True)
     computer.stop.assert_called_once_with()
     computer.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_id_of_a_computer_that_fails_to_start_is_not_lost(
+    home: Path, cloud: CelestoComputers, computer: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    computer.id = None
+
+    def start() -> None:
+        computer.id = "cmp_1"
+        # The SDK raises this when it could not delete the computer either.
+        raise ExceptionGroup("failed", [CelestoError("no capacity"), CelestoError("try later")])
+
+    computer.start.side_effect = start
+    monkeypatch.setattr(computers, "CloudComputer", Mock(return_value=computer))
+    created: list[str] = []
+    with pytest.raises(CelestoError, match="no capacity"):
+        await cloud.create(created.append)
+    assert created == ["cmp_1"]

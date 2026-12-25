@@ -165,6 +165,24 @@ async def test_a_new_chat_is_not_stopped_before_it_shows_in_the_list(
         assert running.computers.log == ["create cmp_1"]
 
 
+async def test_a_message_that_arrives_as_a_computer_stops_keeps_it_running(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(idle_seconds=0.3) as running, running.app() as app:
+        await add_project(app, repo)
+        running.computers.new_chats_keep_working = True
+        await app.launch(PROJECT, "chat")
+        t3 = running.computers.t3["cmp_1"]
+        t3.may_read.clear()
+        t3.update("chat", activeRunId=None)
+        # The hub reads the chat, and then it would stop the computer.
+        await until(lambda: t3.requested)
+        await app.dispatch("message.dispatch", "chat", text="one more thing")
+        t3.may_read.set()
+        await asyncio.sleep(0.5)
+        assert running.computers.log == ["create cmp_1"]
+
+
 async def test_a_message_survives_a_wake_slower_than_the_app_waits(
     hub: Callable[..., RunningHub], repo: Path
 ) -> None:
@@ -277,6 +295,19 @@ async def test_the_text_of_a_deleted_chat_does_not_stay_on_the_hub(
         assert not saved()
 
 
+async def test_an_accepted_message_outlives_a_passing_error(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(idle_seconds=0.3, accept_seconds=0) as running, running.app() as app:
+        await add_project(app, repo)
+        await app.launch(PROJECT, "chat")
+        texts = app.open_chat("chat")
+        await until(lambda: "sleep cmp_1" in running.computers.log)
+        running.computers.t3["cmp_1"].dispatch_errors.append("database is locked")
+        await app.dispatch("message.dispatch", "chat", text="hi")
+        await until(lambda: "hi" in texts())
+
+
 async def test_deleting_the_last_chat_deletes_its_computer(
     hub: Callable[..., RunningHub], repo: Path
 ) -> None:
@@ -330,6 +361,29 @@ async def test_cancelling_a_setup_leaves_no_computer_behind(
         assert progress[-1]["phase"] == "cancelled"
 
 
+@pytest.mark.parametrize("hub_restarts", [False, True])
+async def test_a_computer_that_does_not_finish_starting_is_deleted(
+    hub: Callable[..., RunningHub], repo: Path, hub_restarts: bool
+) -> None:
+    async with hub() as running:
+        async with running.app() as app:
+            await add_project(app, repo)
+            running.computers.may_create.clear()
+            launch = asyncio.create_task(app.launch(PROJECT, "chat"))
+            await until(lambda: running.computers.log)
+            if hub_restarts:
+                await running.web.stop()
+                launch.cancel()
+                await running.start_hub()
+            else:
+                running.computers.create_errors.append(CelestoError("no capacity"))
+                running.computers.delete_errors.append(CelestoError("try later"))
+                running.computers.may_create.set()
+                with pytest.raises(RefusedError, match="no capacity"):
+                    await launch
+        await until(lambda: "cmp_1" in running.computers.deleted)
+
+
 async def test_a_full_hub_stops_an_idle_chat_but_never_a_working_one(
     hub: Callable[..., RunningHub], repo: Path
 ) -> None:
@@ -361,6 +415,18 @@ async def test_chats_started_together_stay_within_the_limit(
         results = await asyncio.gather(*launches, return_exceptions=True)
         assert [type(result) for result in results].count(RefusedError) == 1
         assert running.computers.log == ["create cmp_1", "sleep cmp_1", "create cmp_2"]
+
+
+async def test_a_full_hub_does_not_stop_a_chat_that_just_got_a_message(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(max_running=1, settle_seconds=60) as running, running.app() as app:
+        await add_project(app, repo)
+        await app.launch(PROJECT, "chat")
+        # T3 Code did not report yet that this chat is working.
+        with pytest.raises(RefusedError, match="limit"):
+            await app.launch(PROJECT, "other")
+        assert running.computers.log == ["create cmp_1"]
 
 
 async def test_a_restarted_hub_keeps_its_chats(hub: Callable[..., RunningHub], repo: Path) -> None:
@@ -442,6 +508,19 @@ async def test_http_requests_need_a_paired_app(hub: Callable[..., RunningHub], r
         assert [row["id"] for row in threads] == ["chat"]
         # The key that opens a chat's own computer must stay on the hub.
         assert running.computers.t3["cmp_1"].token not in str(threads)
+
+
+async def test_a_browser_that_signs_in_does_not_sign_in_anyone_else(
+    hub: Callable[..., RunningHub],
+) -> None:
+    async with hub() as running, httpx.AsyncClient() as browser, httpx.AsyncClient() as stranger:
+        session = f"{running.web.url}/api/auth/session"
+        sign_in = f"{running.web.url}/api/auth/browser-session"
+        await browser.post(sign_in, json={"credential": running.home.token})
+        assert (await browser.get(session)).json()["authenticated"] is True
+        assert (await stranger.get(session)).json()["authenticated"] is False
+        chats = f"{running.web.url}/api/orchestration/shell"
+        assert (await stranger.get(chats)).status_code == 401
 
 
 @pytest.mark.parametrize(

@@ -114,8 +114,9 @@ class FakeT3:
         self.events: dict[str, list[Json]] = {}
         self.commands: list[Json] = []
         self.sequence = 0
-        # Other paths that a request asked for.
+        # Chats that were read over HTTP, and other paths that a request asked for.
         self.requested: list[str] = []
+        self.dispatch_errors: list[str] = []
         # How long a change takes to show in the chat list.
         self.list_delay = 0.0
         # Clear one of these to make the chat list or a chat's text wait.
@@ -130,6 +131,7 @@ class FakeT3:
                 routes=[
                     WebSocketRoute("/ws", self._socket),
                     Route("/api/auth/session", self._session),
+                    Route("/api/auth/browser-session", self._sign_in, methods=["POST"]),
                     Route("/api/auth/websocket-ticket/rpc", self._ticket, methods=["POST"]),
                     Route("/api/orchestration/shell", self._shell),
                     Route("/api/orchestration/threads/{id}/bounded", self._bounded),
@@ -142,11 +144,18 @@ class FakeT3:
     # -- HTTP ----------------------------------------------------------------
 
     def _permissions(self, request: Request) -> list[str] | None:
-        return self.access.get(request.headers.get("authorization", "").removeprefix("Bearer "))
+        token = request.headers.get("authorization", "").removeprefix("Bearer ")
+        return self.access.get(token or request.cookies.get("session", ""))
 
     async def _session(self, request: Request) -> Response:
         permissions = self._permissions(request)
         return JSONResponse({"authenticated": bool(permissions), "permissions": permissions or []})
+
+    async def _sign_in(self, request: Request) -> Response:
+        token = (await request.json())["credential"]
+        response = JSONResponse({"authenticated": token in self.access})
+        response.set_cookie("session", token)
+        return response
 
     async def _ticket(self, request: Request) -> Response:
         permissions = self._permissions(request)
@@ -164,6 +173,7 @@ class FakeT3:
     async def _bounded(self, request: Request) -> Response:
         if self._permissions(request) is None:
             return Response(status_code=401)
+        self.requested.append(request.url.path)
         await self.may_read.wait()
         thread_id = request.path_params["id"]
         if thread_id not in self.events:
@@ -336,10 +346,14 @@ class FakeT3:
         return {"servedBy": self.name, "tag": tag, "payload": payload}
 
     def _dispatch(self, command: Json) -> Json:
+        if self.dispatch_errors:
+            raise LookupError(self.dispatch_errors.pop(0))
         self.commands.append(command)
         thread_id, kind = command["threadId"], command["type"]
         if kind == "message.dispatch":
             self.say(thread_id, command["text"])
+            if self._busy:
+                self.update(thread_id, activeRunId="run")
         elif kind == "thread.metadata.update":
             self.update(thread_id, title=command["title"])
         elif kind in {"thread.archive", "thread.delete"}:
@@ -362,6 +376,7 @@ class FakeComputers:
         self.log: list[str] = []
         self.deleted: set[str] = set()
         self._broken: set[str] = set()
+        self.create_errors: list[Exception] = []
         self.wake_errors: list[Exception] = []
         self.delete_errors: list[Exception] = []
         self.new_chats_keep_working = False
@@ -372,12 +387,14 @@ class FakeComputers:
         self.may_create.set()
         self.may_wake.set()
 
-    async def create(self) -> str:
+    async def create(self, created: Callable[[str], None]) -> None:
         computer_id = f"cmp_{next(self._numbers)}"
         self.log.append(f"create {computer_id}")
-        await self.may_create.wait()
         self.t3[computer_id] = FakeT3(computer_id, busy=self.new_chats_keep_working)
-        return computer_id
+        created(computer_id)
+        await self.may_create.wait()
+        if self.create_errors:
+            raise self.create_errors.pop(0)
 
     async def boot(
         self, computer_id: str, checkout: Checkout, progress: Callable[[str], None]
@@ -574,6 +591,7 @@ class RunningHub:
             "tend_seconds": 0.05,
             "recover_seconds": 0.05,
             "retry_seconds": 0.05,
+            "settle_seconds": 0,
             **settings,
         }
         self._http = httpx.AsyncClient()
