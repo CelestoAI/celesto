@@ -20,7 +20,6 @@ import asyncio
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
@@ -155,6 +154,17 @@ async def test_a_working_chat_is_not_stopped(hub: Callable[..., RunningHub], rep
         await until(lambda: "sleep cmp_1" in running.computers.log)
 
 
+async def test_a_new_chat_is_not_stopped_before_it_shows_in_the_list(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub() as running, running.app() as app:
+        await add_project(app, repo)
+        running.computers.list_delay = 0.3
+        await app.launch(PROJECT, "chat")
+        await until(lambda: "chat" in app.threads)
+        assert running.computers.log == ["create cmp_1"]
+
+
 async def test_a_message_survives_a_wake_slower_than_the_app_waits(
     hub: Callable[..., RunningHub], repo: Path
 ) -> None:
@@ -188,6 +198,83 @@ async def test_an_accepted_message_is_sent_after_a_failed_wake(
         texts = app.open_chat("chat")
         await until(lambda: "hi" in texts())
         assert texts() == ["hello", "hi"]
+
+
+async def test_messages_sent_while_a_computer_wakes_arrive_in_order(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(idle_seconds=0.5, accept_seconds=0) as running, running.app() as app:
+        await add_project(app, repo)
+        await app.launch(PROJECT, "chat")
+        await until(lambda: "sleep cmp_1" in running.computers.log)
+        texts, t3 = app.open_chat("chat"), running.computers.t3["cmp_1"]
+        t3.may_list.clear()
+        await app.dispatch("message.dispatch", "chat", text="one")
+        await until(lambda: t3.commands)
+        # The hub already sent what was queued, but still waits for the chat list.
+        await app.dispatch("message.dispatch", "chat", text="two")
+        t3.may_list.set()
+        await until(lambda: "two" in texts())
+        assert texts() == ["hello", "one", "two"]
+
+
+async def test_an_accepted_message_survives_a_crash_of_the_hub(
+    hub: Callable[..., RunningHub], repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with hub(idle_seconds=0.3, accept_seconds=0) as running:
+        async with running.app() as app:
+            await add_project(app, repo)
+            await app.launch(PROJECT, "chat")
+            await until(lambda: "sleep cmp_1" in running.computers.log)
+            running.computers.may_wake.clear()
+            await app.dispatch("message.dispatch", "chat", text="hi")
+        monkeypatch.setattr(running.hub, "save", lambda: None)
+        await running.web.stop()
+        running.computers.may_wake.set()
+        await running.start_hub()
+        t3 = running.computers.t3["cmp_1"]
+        await until(lambda: t3.commands)
+        assert [command["text"] for command in t3.commands] == ["hi"]
+
+
+async def test_a_message_that_failed_is_reported_and_not_sent_later(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(idle_seconds=0.3) as running, running.app() as app:
+        await add_project(app, repo)
+        await app.launch(PROJECT, "chat")
+        texts = app.open_chat("chat")
+        await until(lambda: "sleep cmp_1" in running.computers.log)
+        running.computers.wake_errors.append(CelestoError("no capacity"))
+        with pytest.raises(RefusedError, match="no capacity"):
+            await app.dispatch("message.dispatch", "chat", text="hi")
+        # T3 Code on the computer refuses this one, because it has no text.
+        with pytest.raises(RefusedError, match="text"):
+            await app.dispatch("message.dispatch", "chat")
+        await app.dispatch("message.dispatch", "chat", text="hi again")
+        await until(lambda: "hi again" in texts())
+        assert texts() == ["hello", "hi again"]
+
+
+async def test_the_text_of_a_deleted_chat_does_not_stay_on_the_hub(
+    hub: Callable[..., RunningHub], repo: Path, tmp_path: Path
+) -> None:
+    def saved() -> set[str]:
+        return {path.stem for path in (tmp_path / "data" / "transcripts").glob("*")}
+
+    async with hub(idle_seconds=0.3) as running, running.app() as app:
+        await add_project(app, repo)
+        await app.launch(PROJECT, "first")
+        await until(lambda: "first" in app.threads)
+        folder = {"type": "existing_worktree", "worktreePath": app.threads["first"]["worktreePath"]}
+        await app.launch(PROJECT, "second", workspaceStrategy=folder)
+        await until(lambda: saved() == {"first", "second"})
+        await app.dispatch("thread.delete", "first")
+        await until(lambda: saved() == {"second"})
+        await until(lambda: running.computers.log[-1] == "sleep cmp_1")
+        await app.dispatch("thread.delete", "second")
+        await until(lambda: running.computers.deleted)
+        assert not saved()
 
 
 async def test_deleting_the_last_chat_deletes_its_computer(
@@ -258,6 +345,24 @@ async def test_a_full_hub_stops_an_idle_chat_but_never_a_working_one(
         assert running.computers.t3["cmp_2"].web.running
 
 
+async def test_chats_started_together_stay_within_the_limit(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(max_running=1) as running, running.app() as app:
+        await add_project(app, repo)
+        await app.launch(PROJECT, "idle")
+        running.computers.new_chats_keep_working = True
+        # The hub reads a chat's text before it stops the computer.
+        running.computers.t3["cmp_1"].may_read.clear()
+        launches = [asyncio.create_task(app.launch(PROJECT, name)) for name in ("a", "b")]
+        # Give both time to choose the idle chat's computer as the one to stop.
+        await asyncio.sleep(0.5)
+        running.computers.t3["cmp_1"].may_read.set()
+        results = await asyncio.gather(*launches, return_exceptions=True)
+        assert [type(result) for result in results].count(RefusedError) == 1
+        assert running.computers.log == ["create cmp_1", "sleep cmp_1", "create cmp_2"]
+
+
 async def test_a_restarted_hub_keeps_its_chats(hub: Callable[..., RunningHub], repo: Path) -> None:
     async with hub() as running:
         async with running.app() as app:
@@ -276,24 +381,24 @@ async def test_a_restarted_hub_keeps_its_chats(hub: Callable[..., RunningHub], r
         assert running.computers.log == ["create cmp_1"]
 
 
+@pytest.mark.parametrize("hub_restarts", [False, True])
 async def test_a_computer_without_t3_code_is_not_left_running(
-    hub: Callable[..., RunningHub], repo: Path, monkeypatch: pytest.MonkeyPatch
+    hub: Callable[..., RunningHub], repo: Path, hub_restarts: bool
 ) -> None:
-    async with hub(idle_seconds=0.2, lost_seconds=0.3) as running, running.app() as app:
-        await add_project(app, repo)
-        await app.launch(PROJECT, "chat")
-
-        async def running_without_t3(_: str) -> Any:
-            return "running"
-
-        async def broken_wake(_: str) -> None:
-            raise CelestoError("T3 Code did not start.")
-
-        monkeypatch.setattr(running.computers, "status", running_without_t3)
-        monkeypatch.setattr(running.computers, "wake", broken_wake)
-        await running.computers.t3["cmp_1"].web.stop()
+    async with hub(idle_seconds=0.2, lost_seconds=0.3) as running:
+        async with running.app() as app:
+            await add_project(app, repo)
+            await app.launch(PROJECT, "chat")
+        if hub_restarts:
+            await running.web.stop()
+        await running.computers.break_down("cmp_1")
+        if hub_restarts:
+            await running.start_hub()
         await until(lambda: "sleep cmp_1" in running.computers.log)
-        assert "chat" in app.threads
+        async with running.app() as app:
+            await app.dispatch("message.dispatch", "chat", text="hi")
+            texts = app.open_chat("chat")
+            await until(lambda: texts() == ["hello", "hi"])
 
 
 async def test_a_device_with_limited_access_cannot_use_chats(
@@ -331,7 +436,32 @@ async def test_http_requests_need_a_paired_app(hub: Callable[..., RunningHub], r
             assert (await http.get(url)).status_code == 401
         paired = {"authorization": f"Bearer {running.home.token}"}
         assert (await http.get(chat, headers=paired)).json()["thread"]["texts"] == ["hello"]
+        limited = await http.get(chat, headers={"authorization": "Bearer limited"})
+        assert (limited.status_code, "hello" in limited.text) == (403, False)
         threads = (await http.get(chats, headers=paired)).json()["threads"]
         assert [row["id"] for row in threads] == ["chat"]
         # The key that opens a chat's own computer must stay on the hub.
         assert running.computers.t3["cmp_1"].token not in str(threads)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/mcp",
+        "/MCP/",
+        "//mcp",
+        "/%6dcp",
+        "/api/%2e%2e/mcp",
+        "/api/%252e%252e/mcp",
+        "/api%5c..%5cmcp",
+        "/oauth/mcp/callback",
+        "/api/peer-link/offer",
+    ],
+)
+async def test_no_spelling_of_a_closed_path_reaches_t3_code(
+    hub: Callable[..., RunningHub], path: str
+) -> None:
+    async with hub() as running, httpx.AsyncClient() as http:
+        assert (await http.get(f"{running.web.url}/settings")).json() == {"servedBy": "home"}
+        closed = await http.get(f"{running.web.url}{path}")
+        assert (closed.status_code, running.home.requested) == (404, ["/settings"])

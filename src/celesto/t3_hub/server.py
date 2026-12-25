@@ -23,6 +23,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 from starlette.applications import Starlette
@@ -76,7 +77,11 @@ _UNAVAILABLE = {
     "threads.moveWorkspace": "Moving chats",
     "workflows.resume": "Workflows",
 }
-_UNAVAILABLE_PATHS = ("/mcp", "/oauth/mcp/", "/api/peer-link/")
+_UNAVAILABLE_PATHS = ("/mcp/", "/oauth/mcp/", "/api/peer-link/")
+_LIMITED_ACCESS = (
+    "This device was paired with limited access. Pair it again with a new link "
+    "from 'celesto t3 hub'."
+)
 # T3 Code sends this much of a stream before it waits for the app.
 _MAX_UNCONFIRMED = 8
 _MAX_UNCONFIRMED_TERMINAL_TEXT = 64 * 1024
@@ -100,13 +105,29 @@ _WS_HEADERS = {
     "sec-websocket-version",
 }
 _SIGNED_PATH = re.compile(r"^(/api/assets/|/api/attachments/upload/)hub\.([\w-]+)\.(.+)$")
-_THREAD_PATH = re.compile(r"^/api/orchestration/threads/([^/]+)(/bounded)?")
+_THREAD_PATH = re.compile(r"^/api/orchestration/threads/([^/]+)(?:/(bounded|history|transcript))?$")
 _FRAME_PART_BYTES = 48 * 1024
 
 
 def _forward_headers(connection: HTTPConnection) -> list[tuple[str, str]]:
     skip = _HOP_HEADERS | _WS_HEADERS
     return [(name, value) for name, value in connection.headers.items() if name not in skip]
+
+
+def _is_unavailable(path: str) -> bool:
+    """Whether a request path leads to something that must not run on the hub.
+
+    T3 Code resolves encoded, repeated and relative parts of a path, so a plain
+    comparison would miss other spellings. Its own apps never send `..`.
+    """
+    for _ in range(5):
+        if (decoded := unquote(path)) == path:
+            break
+        path = decoded
+    else:
+        return True
+    parts = [part for part in path.replace("\\", "/").lower().split("/") if part]
+    return ".." in parts or "." in parts or f"/{'/'.join(parts)}/".startswith(_UNAVAILABLE_PATHS)
 
 
 def split_frame(text: str) -> list[str]:
@@ -135,9 +156,9 @@ class Sessions:
         ticket = connection.query_params.get("wsTicket")
         if ticket is not None:
             return self._tickets.pop(ticket, (0, False))[1]
-        return await self._check(connection)
+        return await self.check(connection)
 
-    async def _check(self, connection: HTTPConnection) -> bool:
+    async def check(self, connection: HTTPConnection) -> bool:
         headers = [
             (name, value)
             for name, value in connection.headers.items()
@@ -156,7 +177,7 @@ class Sessions:
     async def remember_ticket(self, request: Request, ticket: str) -> None:
         now = time.monotonic()
         self._tickets = {key: item for key, item in self._tickets.items() if item[0] > now}
-        self._tickets[ticket] = (now + 600, await self._check(request))
+        self._tickets[ticket] = (now + 600, await self.check(request))
 
 
 class _Window:
@@ -337,10 +358,7 @@ class AppConnection:
         if tag not in merged and machine is None and not by_id and tag != DISPATCH:
             return None
         if not self.full_access:
-            return self._refuse(
-                "This device was paired with limited access. Pair it again with a new link "
-                "from 'celesto t3 hub'."
-            )
+            return self._refuse(_LIMITED_ACCESS)
         if tag in merged:
             answer: AsyncGenerator[list[Any], None] | Awaitable[Any] = merged[tag]()
             return answer
@@ -518,7 +536,7 @@ class HubServer:
 
     async def _http(self, request: Request) -> Response:
         path = request.url.path
-        if path == "/mcp" or path.startswith(_UNAVAILABLE_PATHS):
+        if _is_unavailable(path):
             return JSONResponse({"message": "This is not available on a Celesto hub yet."}, 404)
         signed = _SIGNED_PATH.match(path)
         if signed:
@@ -539,12 +557,15 @@ class HubServer:
         if path == "/api/orchestration/shell" and home.status_code == 200:
             return await self._shell(home)
         thread = _THREAD_PATH.match(path)
-        if thread and home.status_code == 404:
-            # The hub's own T3 Code accepted this app, and does not know the chat.
+        if thread and request.method == "GET" and home.status_code == 404:
+            # The hub's own T3 Code does not know the chats on other computers.
             machine = self.hub.machine_for_thread(thread[1])
             if machine is not None:
                 await home.aclose()
-                return await self._thread(request, machine, thread[1], bounded=bool(thread[2]))
+                if not await self.sessions.check(request):
+                    return JSONResponse({"message": _LIMITED_ACCESS}, 403)
+                bounded = thread[2] == "bounded"
+                return await self._thread(request, machine, thread[1], bounded=bounded)
         if path.startswith("/api/auth/websocket-ticket") and home.status_code == 200:
             await home.aread()
             await home.aclose()

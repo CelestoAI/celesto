@@ -42,7 +42,12 @@ esac""",
 
 
 @pytest.fixture
-def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def computer() -> Mock:
+    return Mock()
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, computer: Mock) -> Path:
     folder = tmp_path / "home"
     commands = folder / ".local" / "bin"
     commands.mkdir(parents=True)
@@ -61,7 +66,6 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         )
         return CommandResult(stdout=done.stdout, stderr=done.stderr, exit_code=done.returncode)
 
-    computer = Mock()
     computer.run.side_effect = run
     computer.publish_port.return_value = Mock(url=f"{URL}/")
     monkeypatch.setattr(computers, "CloudComputer", Mock(get=Mock(return_value=computer)))
@@ -161,3 +165,16 @@ async def test_boot_explains_a_missing_branch_or_repository(
         await cloud.boot(
             "cmp_1", Checkout(f"{remote}-gone", "", f"{main}2", worktree), lambda _: None
         )
+
+
+@pytest.mark.asyncio
+async def test_a_computer_that_runs_no_commands_can_still_be_stopped(
+    home: Path, cloud: CelestoComputers, computer: Mock
+) -> None:
+    computer.run.side_effect = CelestoError("no answer")
+    with pytest.raises(CelestoError, match="no answer"):
+        await cloud.sleep("cmp_1")
+    computer.stop.assert_not_called()
+    await cloud.sleep("cmp_1", force=True)
+    computer.stop.assert_called_once_with()
+    computer.delete.assert_not_called()

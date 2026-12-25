@@ -193,7 +193,7 @@ class Computers(Protocol):
         self, computer_id: str, checkout: Checkout, progress: Callable[[str], None]
     ) -> Booted: ...
     async def wake(self, computer_id: str) -> None: ...
-    async def sleep(self, computer_id: str) -> None: ...
+    async def sleep(self, computer_id: str, *, force: bool = False) -> None: ...
     async def delete(self, computer_id: str) -> None: ...
     async def status(self, computer_id: str) -> str: ...
 
@@ -309,8 +309,13 @@ class CelestoComputers:
         await self._in_thread(work)
         await self._run(computer_id, as_user(_WAKE, encoded(self._env_file)), timeout=90)
 
-    async def sleep(self, computer_id: str) -> None:
-        await self._run(computer_id, as_user(_STOP_T3))
+    async def sleep(self, computer_id: str, *, force: bool = False) -> None:
+        """Stop a computer. `force` also stops one that no longer runs commands."""
+        try:
+            await self._run(computer_id, as_user(_STOP_T3))
+        except CelestoError:
+            if not force:
+                raise
 
         def work() -> None:
             computer = CloudComputer.get(computer_id)

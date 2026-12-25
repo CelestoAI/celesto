@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from celesto.t3_hub.rpc import Json
@@ -56,7 +56,8 @@ class ChatList:
     They start from the clock, which keeps them rising across hub restarts.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, on_removed: Callable[[str], None] = lambda thread_id: None) -> None:
+        self._on_removed = on_removed
         self.sequence = int(time.time() * 1000)
         self.base: Json = {"schemaVersion": 1}
         self.projects: dict[str, Json] = {}
@@ -138,6 +139,7 @@ class ChatList:
         self.owner.pop(thread_id, None)
         if self.location.pop(thread_id, ACTIVE) == ACTIVE:
             self._publish_removed(thread_id)
+        self._on_removed(thread_id)
 
     def remove_owner(self, owner: str) -> None:
         for thread_id in self.threads_of(owner):

@@ -37,6 +37,7 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import ClientConnection, connect
 
+from celesto.exceptions import CelestoError
 from celesto.t3_hub.computers import Booted, Checkout
 from celesto.t3_hub.hub import Hub, HubConfig
 from celesto.t3_hub.server import create_app
@@ -73,10 +74,13 @@ class WebServer:
 
     @property
     def running(self) -> bool:
-        return self._server is not None
+        return self._server is not None and not self._server.should_exit
 
     async def start(self) -> None:
-        listener = socket.socket()
+        if self._task is not None:
+            await self._task
+        # Without naming TCP, asyncio leaves small messages waiting for each other on Linux.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", self._port))
         self._port = listener.getsockname()[1]
@@ -93,7 +97,6 @@ class WebServer:
         self._server.should_exit = True
         # The hub may be told to stop while it waits here.
         await asyncio.shield(self._task)
-        self._server = None
 
 
 class FakeT3:
@@ -111,6 +114,15 @@ class FakeT3:
         self.events: dict[str, list[Json]] = {}
         self.commands: list[Json] = []
         self.sequence = 0
+        # Other paths that a request asked for.
+        self.requested: list[str] = []
+        # How long a change takes to show in the chat list.
+        self.list_delay = 0.0
+        # Clear one of these to make the chat list or a chat's text wait.
+        self.may_list = asyncio.Event()
+        self.may_read = asyncio.Event()
+        self.may_list.set()
+        self.may_read.set()
         self._tickets: dict[str, list[str]] = {}
         self._watchers: list[tuple[str, asyncio.Queue[list[Json]]]] = []
         self.web = WebServer(
@@ -121,6 +133,7 @@ class FakeT3:
                     Route("/api/auth/websocket-ticket/rpc", self._ticket, methods=["POST"]),
                     Route("/api/orchestration/shell", self._shell),
                     Route("/api/orchestration/threads/{id}/bounded", self._bounded),
+                    Route("/{path:path}", self._other),
                 ],
                 middleware=[Middleware(GZipMiddleware, minimum_size=1)],
             )
@@ -151,10 +164,15 @@ class FakeT3:
     async def _bounded(self, request: Request) -> Response:
         if self._permissions(request) is None:
             return Response(status_code=401)
+        await self.may_read.wait()
         thread_id = request.path_params["id"]
         if thread_id not in self.events:
             return Response(status_code=404)
         return JSONResponse(self._thread(thread_id))
+
+    async def _other(self, request: Request) -> Response:
+        self.requested.append(request.url.path)
+        return JSONResponse({"servedBy": self.name})
 
     # -- WebSocket -----------------------------------------------------------
 
@@ -199,10 +217,13 @@ class FakeT3:
             exit_ = {"_tag": "Failure", "cause": cause}
         await websocket.send_json({"_tag": "Exit", "requestId": request_id, "exit": exit_})
 
-    async def _watch(self, topic: str) -> AsyncGenerator[list[Json], None]:
+    async def _watch(self, topic: str, *first: list[Json]) -> AsyncGenerator[list[Json], None]:
+        """Send what is there now, then each change, including those made while sending."""
         queue: asyncio.Queue[list[Json]] = asyncio.Queue()
         self._watchers.append((topic, queue))
         try:
+            for values in first:
+                yield values
             while True:
                 yield await queue.get()
         finally:
@@ -214,11 +235,16 @@ class FakeT3:
                 queue.put_nowait([item])
 
     async def _watch_shell(self) -> AsyncGenerator[list[Json], None]:
-        yield [{"kind": "snapshot", "snapshot": self._snapshot()}]
+        await self.may_list.wait()
+        chats = {"kind": "snapshot", "snapshot": self._snapshot()}
         # T3 Code then sends repository details in a second snapshot without any chats.
-        details = {**self._snapshot(), "threads": []}
-        yield [{"kind": "snapshot", "snapshot": details, "resolvedRepositoryIdentityRoots": []}]
-        async for values in self._watch("shell"):
+        details = {
+            "kind": "snapshot",
+            "snapshot": {**self._snapshot(), "threads": []},
+            "resolvedRepositoryIdentityRoots": [],
+        }
+        async for values in self._watch("shell", [chats], [details]):
+            await asyncio.sleep(self.list_delay)
             yield values
 
     async def _watch_terminals(self) -> AsyncGenerator[list[Json], None]:
@@ -228,12 +254,10 @@ class FakeT3:
     async def _watch_thread(self, payload: Json) -> AsyncGenerator[list[Json], None]:
         thread_id, after = payload["threadId"], payload.get("afterSequence")
         if after is None:
-            yield [{"kind": "snapshot", **self._thread(thread_id)}]
+            missed = [{"kind": "snapshot", **self._thread(thread_id)}]
         else:
             missed = [event for event in self.events[thread_id] if event["sequence"] > after]
-            if missed:
-                yield missed
-        async for values in self._watch(thread_id):
+        async for values in self._watch(thread_id, *([missed] if missed else [])):
             yield values
 
     # -- what it stores ------------------------------------------------------
@@ -337,9 +361,11 @@ class FakeComputers:
         self.checkouts: dict[str, Checkout] = {}
         self.log: list[str] = []
         self.deleted: set[str] = set()
+        self._broken: set[str] = set()
         self.wake_errors: list[Exception] = []
         self.delete_errors: list[Exception] = []
         self.new_chats_keep_working = False
+        self.list_delay = 0.0
         # Clear one of these to make that step wait.
         self.may_create = asyncio.Event()
         self.may_wake = asyncio.Event()
@@ -360,10 +386,18 @@ class FakeComputers:
         for stage in ("fetch", "checkout", "agent"):
             progress(stage)
         t3 = self.t3[computer_id]
+        t3.list_delay = self.list_delay
         await t3.web.start()
         return Booted(t3.web.url, t3.token, checkout.branch)
 
+    async def break_down(self, computer_id: str) -> None:
+        """Leave a computer running without T3 Code, and unable to run commands."""
+        await self.t3[computer_id].web.stop()
+        self._broken.add(computer_id)
+
     async def wake(self, computer_id: str) -> None:
+        if computer_id in self._broken:
+            raise CelestoError("T3 Code did not start.")
         web = self.t3[computer_id].web
         if web.running:
             return
@@ -373,7 +407,10 @@ class FakeComputers:
         await self.may_wake.wait()
         await web.start()
 
-    async def sleep(self, computer_id: str) -> None:
+    async def sleep(self, computer_id: str, *, force: bool = False) -> None:
+        if computer_id in self._broken and not force:
+            raise CelestoError("The computer does not run commands.")
+        self._broken.discard(computer_id)
         self.log.append(f"sleep {computer_id}")
         await self.t3[computer_id].web.stop()
 
@@ -387,7 +424,8 @@ class FakeComputers:
     async def status(self, computer_id: str) -> str:
         if computer_id in self.deleted:
             return "deleted"
-        return "running" if self.t3[computer_id].web.running else "stopped"
+        running = computer_id in self._broken or self.t3[computer_id].web.running
+        return "running" if running else "stopped"
 
 
 class RefusedError(Exception):
