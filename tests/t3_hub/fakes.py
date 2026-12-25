@@ -114,14 +114,16 @@ class FakeT3:
         self.events: dict[str, list[Json]] = {}
         self.commands: list[Json] = []
         self.sequence = 0
-        # Chats that were read over HTTP, and other paths that a request asked for.
+        # New chats, chats that were read over HTTP, and other paths that a request asked for.
         self.requested: list[str] = []
         self.dispatch_errors: list[str] = []
         # How long a change takes to show in the chat list.
         self.list_delay = 0.0
-        # Clear one of these to make the chat list or a chat's text wait.
+        # Clear one of these to make a new chat, the chat list or a chat's text wait.
+        self.may_launch = asyncio.Event()
         self.may_list = asyncio.Event()
         self.may_read = asyncio.Event()
+        self.may_launch.set()
         self.may_list.set()
         self.may_read.set()
         self._tickets: dict[str, list[str]] = {}
@@ -220,6 +222,9 @@ class FakeT3:
                     {"_tag": "Chunk", "requestId": request_id, "values": values}
                 )
             return
+        if frame["tag"] == "orchestration.launchThread":
+            self.requested.append(payload["threadId"])
+            await self.may_launch.wait()
         try:
             exit_ = {"_tag": "Success", "value": self._call(frame["tag"], payload)}
         except LookupError as error:

@@ -21,6 +21,7 @@ import base64
 import shlex
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
@@ -188,14 +189,25 @@ class Booted:
 class Computers(Protocol):
     """Everything the hub asks of Celesto. Tests replace it."""
 
-    async def create(self, created: Callable[[str], None]) -> None: ...
+    async def create(self, created: Callable[[str], None]) -> None:
+        """Create a computer and wait until it runs. `created` gets its ID before that."""
+
     async def boot(
         self, computer_id: str, checkout: Checkout, progress: Callable[[str], None]
-    ) -> Booted: ...
-    async def wake(self, computer_id: str) -> None: ...
-    async def sleep(self, computer_id: str, *, force: bool = False) -> None: ...
-    async def delete(self, computer_id: str) -> None: ...
-    async def status(self, computer_id: str) -> str: ...
+    ) -> Booted:
+        """Install T3 Code on a new computer, copy the repository and start T3 Code."""
+
+    async def wake(self, computer_id: str) -> None:
+        """Start a stopped computer and T3 Code on it."""
+
+    async def sleep(self, computer_id: str, *, force: bool = False) -> None:
+        """Stop a computer. `force` also stops one that no longer runs commands."""
+
+    async def delete(self, computer_id: str) -> None:
+        """Delete a computer, or do nothing if it is gone."""
+
+    async def status(self, computer_id: str) -> str:
+        """Return Celesto's status of a computer, or "deleted"."""
 
 
 class CelestoComputers:
@@ -214,11 +226,8 @@ class CelestoComputers:
 
     async def _run(self, computer_id: str, command: str, *, timeout: int = 60) -> str:
         def work() -> str:
-            computer = CloudComputer.get(computer_id)
-            try:
+            with closing(CloudComputer.get(computer_id)) as computer:
                 result = computer.run(command, timeout=timeout)
-            finally:
-                computer.close()
             if result.exit_code != 0:
                 reason = result.stderr.strip()[-600:] or f"exit code {result.exit_code}"
                 raise CelestoError(reason)
@@ -227,11 +236,6 @@ class CelestoComputers:
         return await self._in_thread(work)
 
     async def create(self, created: Callable[[str], None]) -> None:
-        """Create a computer and wait until it runs.
-
-        `created` gets its ID long before that, because a computer that nobody
-        remembers keeps billing.
-        """
         computer = await self._in_thread(
             lambda: CloudComputer(
                 template_id=self._template_id, lifetime="persistent", size_id=self._size_id
@@ -239,12 +243,11 @@ class CelestoComputers:
         )
 
         def work() -> None:
-            try:
+            with closing(computer):
                 computer.start()
-            finally:
-                computer.close()
 
         starting = asyncio.ensure_future(self._in_thread(work))
+        # Report the ID as soon as there is one: a computer that nobody remembers keeps billing.
         while computer.id is None and not starting.done():
             await asyncio.wait({starting}, timeout=0.1)
         if computer.id is not None:
@@ -296,11 +299,8 @@ class CelestoComputers:
 
     async def _publish(self, computer_id: str) -> str:
         def work() -> str:
-            computer = CloudComputer.get(computer_id)
-            try:
+            with closing(CloudComputer.get(computer_id)) as computer:
                 url = computer.publish_port(T3_PORT).url
-            finally:
-                computer.close()
             if url is None:
                 raise CelestoError("Celesto did not return a public URL for the chat's computer.")
             return url.rstrip("/")
@@ -311,17 +311,13 @@ class CelestoComputers:
         def work() -> None:
             if get_cloud_computer(computer_id)["status"] == "running":
                 return
-            computer = CloudComputer.get(computer_id)
-            try:
+            with closing(CloudComputer.get(computer_id)) as computer:
                 computer.resume()
-            finally:
-                computer.close()
 
         await self._in_thread(work)
         await self._run(computer_id, as_user(_WAKE, encoded(self._env_file)), timeout=90)
 
     async def sleep(self, computer_id: str, *, force: bool = False) -> None:
-        """Stop a computer. `force` also stops one that no longer runs commands."""
         try:
             await self._run(computer_id, as_user(_STOP_T3))
         except CelestoError:
@@ -329,24 +325,15 @@ class CelestoComputers:
                 raise
 
         def work() -> None:
-            computer = CloudComputer.get(computer_id)
-            try:
+            with closing(CloudComputer.get(computer_id)) as computer:
                 computer.stop()
-            finally:
-                computer.close()
 
         await self._in_thread(work)
 
     async def delete(self, computer_id: str) -> None:
         def work() -> None:
-            try:
-                computer = CloudComputer.get(computer_id)
-            except VMNotFoundError:
-                return
-            try:
+            with suppress(VMNotFoundError), closing(CloudComputer.get(computer_id)) as computer:
                 computer.delete()
-            finally:
-                computer.close()
 
         await self._in_thread(work)
 

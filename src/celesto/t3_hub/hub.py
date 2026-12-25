@@ -584,7 +584,12 @@ class Hub:
             result = await link.call(DISPATCH, command)
             # Apps wait for this number in the merged list, not in the computer's own.
             sequence = await self.chats.caught_up(machine.id, result["sequence"])
-            if kind == "thread.delete" and not self.chats.threads_of(machine.id):
+            if (
+                kind == "thread.delete"
+                and not self.chats.threads_of(machine.id)
+                # Another chat may be starting in the same folder.
+                and not machine.sending
+            ):
                 self.spawn(self._discard(machine))
             return {"sequence": sequence}
         for key, value in command.items():
@@ -709,8 +714,12 @@ class Hub:
             kind == "thread.delete"
             and not command.get("onlyIfUnused")
             and len(self.chats.threads_of(machine.id)) == 1
+            and not machine.sending
         ):
             self.chats.remove_row(thread_id)
+            # Without a token, a hub that stops now deletes the computer when it starts again.
+            machine.token = ""
+            self.save()
             self.spawn(self._discard(machine))
             return True
         else:

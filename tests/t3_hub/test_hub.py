@@ -330,6 +330,42 @@ async def test_deleting_the_last_chat_deletes_its_computer(
         await until(lambda: not app.threads)
 
 
+async def test_a_deleted_chat_stays_deleted_after_a_crash_of_the_hub(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub(idle_seconds=0.3) as running:
+        async with running.app() as app:
+            await add_project(app, repo)
+            await app.launch(PROJECT, "chat")
+            await until(lambda: "sleep cmp_1" in running.computers.log)
+            with pytest.MonkeyPatch.context() as crash:
+                crash.setattr(running.computers, "delete", lambda _: asyncio.Event().wait())
+                await app.dispatch("thread.delete", "chat")
+                crash.setattr(running.hub, "save", lambda: None)
+                await running.web.stop()
+        await running.start_hub()
+        await until(lambda: "cmp_1" in running.computers.deleted)
+
+
+async def test_deleting_a_chat_does_not_delete_one_that_starts_beside_it(
+    hub: Callable[..., RunningHub], repo: Path
+) -> None:
+    async with hub() as running, running.app() as app:
+        await add_project(app, repo)
+        await app.launch(PROJECT, "first")
+        await until(lambda: "first" in app.threads)
+        t3 = running.computers.t3["cmp_1"]
+        t3.may_launch.clear()
+        folder = {"type": "existing_worktree", "worktreePath": app.threads["first"]["worktreePath"]}
+        launch = asyncio.create_task(app.launch(PROJECT, "second", workspaceStrategy=folder))
+        await until(lambda: "second" in t3.requested)
+        await app.dispatch("thread.delete", "first")
+        t3.may_launch.set()
+        await launch
+        await until(lambda: app.threads.keys() == {"second"})
+        assert running.computers.log == ["create cmp_1"]
+
+
 async def test_an_archived_chat_keeps_its_computer_for_a_while(
     hub: Callable[..., RunningHub], repo: Path
 ) -> None:
