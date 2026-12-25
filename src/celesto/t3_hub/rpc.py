@@ -171,6 +171,7 @@ class T3Link:
                     if waiting is not None:
                         waiting.put_nowait(frame)
         except (WebSocketException, OSError, ValueError):
+            # The connection is lost. Every waiting call learns that below.
             pass
         finally:
             self.closed.set()

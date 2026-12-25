@@ -20,6 +20,7 @@ import asyncio
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from typing import Any
 
 from celesto.t3_hub.rpc import Json
@@ -227,13 +228,12 @@ class ChatList:
 
     async def caught_up(self, owner: str, sequence: int, *, timeout: float = 5) -> int:
         """Wait until the list shows a computer's event, and return the hub's number for it."""
-        try:
+        # A late event must not fail a change that the computer already made.
+        with suppress(TimeoutError):
             async with asyncio.timeout(timeout), self._progress:
                 await self._progress.wait_for(
                     lambda: self.source_sequence.get(owner, 0) >= sequence
                 )
-        except TimeoutError:
-            pass
         return self.sequence
 
     async def has_row(self, thread_id: str, *, timeout: float = 5) -> bool:

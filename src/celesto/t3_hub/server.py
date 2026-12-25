@@ -317,6 +317,7 @@ class AppConnection:
                 [{"_tag": "Die", "defect": "Lost the chat's computer. Try again in a moment."}],
             )
         except (WebSocketDisconnect, RuntimeError):
+            # The app is gone. Starlette raises RuntimeError if that happened earlier.
             pass
         except Exception:
             logger.exception("Could not answer %s", tag)
