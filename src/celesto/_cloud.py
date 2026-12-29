@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from email.utils import parsedate_to_datetime
+from threading import Event
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
@@ -102,6 +105,18 @@ _CONNECTION_TIMEOUT = 30.0
 _DEFAULT_CLOUD_BASE_URL = "https://api.celesto.ai"
 
 
+def _retry_after_seconds(value: str | None) -> float:
+    if not value:
+        return 0
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        return 0
+
+
 def _resolve_cloud_connection(
     api_key: str | None = None, base_url: str = _DEFAULT_CLOUD_BASE_URL
 ) -> tuple[str | None, str]:
@@ -141,6 +156,8 @@ class _CloudComputer:
         base_url: str = _DEFAULT_CLOUD_BASE_URL,
         organization_id: str | None = None,
         startup_timeout: float = 120,
+        capacity_retry_timeout: float = 30,
+        create_cancel_event: Event | None = None,
         cleanup_timeout: float = 120,
         size_id: str | None = None,
         network_policy: dict[str, Literal["open", "off"]] | None = None,
@@ -169,6 +186,18 @@ class _CloudComputer:
                 or value <= 0
             ):
                 raise ValueError(f"{name} must be a positive, finite number of seconds.")
+        if (
+            isinstance(capacity_retry_timeout, bool)
+            or not isinstance(capacity_retry_timeout, (int, float))
+            or not math.isfinite(capacity_retry_timeout)
+            or capacity_retry_timeout < 0
+        ):
+            raise ValueError(
+                "Set capacity_retry_timeout to a nonnegative, finite number of seconds. "
+                "Use 0 to disable retries."
+            )
+        self._capacity_retry_timeout = capacity_retry_timeout
+        self._create_cancel_event = create_cancel_event
         self._client = AuthenticatedClient(
             base_url=base_url,
             token=key,
@@ -231,6 +260,8 @@ class _CloudComputer:
             request_id = self._request_id(response.headers)
             if response_context is not None:
                 response_context["request_id"] = request_id
+                if operation == "create":
+                    response_context["retry_after"] = response.headers.get("retry-after")
             if response.status_code >= 400:
                 # Capture HTTP errors before a generated error-body parser can
                 # fail and hide their status. Never retain raw request/response.
@@ -617,7 +648,11 @@ class _CloudComputer:
             "unknown" if status_code >= 500 and mutating else "none"
         )
         action: Literal["fix_and_retry", "inspect", "ask_human"] = "fix_and_retry"
-        if status_code >= 500:
+        if operation == "create" and status_code == 503 and raw_code == "capacity_unavailable":
+            recognized_code = "capacity_unavailable"
+            side_effects = "none"
+            recovery = "No host has room for this size right now. Try again shortly."
+        elif status_code >= 500:
             action = "inspect" if mutating else "ask_human"
             recovery = (
                 "The operation may have succeeded; inspect your computers in the cloud "
@@ -653,19 +688,63 @@ class _CloudComputer:
             retrieve.sync_detailed, ComputerResponse, operation="get", computer_id=self.vm_id
         )
 
-    def start(self) -> None:
-        # Exactly one create request. Never retry a potentially billable allocation.
-        computer = self._call(
-            create.sync_detailed,
-            ComputerResponse,
+    def _create(self, started: float) -> ComputerResponse:
+        key = uuid.uuid4().hex
+        origin = client_origin.get()
+        cancel = self._create_cancel_event
+        deadline = started + min(self._startup_timeout, self._capacity_retry_timeout)
+        remaining = self._startup_timeout
+        backoff = 1.0
+        client = self._client.get_httpx_client()
+        original_timeout = client.timeout
+        try:
+            while cancel is None or not cancel.is_set():
+                context: dict[str, str | None] = {}
+                client.timeout = httpx.Timeout(min(30, remaining))
+                try:
+                    return self._call(
+                        create.sync_detailed,
+                        ComputerResponse,
+                        operation="create",
+                        body=self._body,
+                        idempotency_key=key,
+                        x_celesto_client=origin,
+                        response_context=context,
+                    )
+                except CloudAPIError as error:
+                    # Only this rejection is known to precede allocation.
+                    if error.status_code != 503 or error.code != "capacity_unavailable":
+                        raise
+                    delay = max(
+                        random.uniform(backoff / 2, backoff),
+                        _retry_after_seconds(context.get("retry_after")),
+                    )
+                    if time.monotonic() + delay >= deadline:
+                        raise
+                    if cancel is None:
+                        time.sleep(delay)
+                    elif cancel.wait(delay):
+                        break
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise
+                    remaining = started + self._startup_timeout - now
+                    backoff = min(8, backoff * 2)
+        finally:
+            client.timeout = original_timeout
+        raise CloudOperationError(
+            "Computer creation was cancelled. Create a new CloudComputer to try again.",
+            code="cloud_create_cancelled",
             operation="create",
-            body=self._body,
-            idempotency_key=uuid.uuid4().hex,
-            # Lets the backend record whether the SDK or the CLI made it.
-            x_celesto_client=client_origin.get(),
+            recovery_action="fix_and_retry",
+            side_effects="none",
         )
+
+    def start(self) -> None:
+        started = time.monotonic()
+        computer = self._create(started)
         self.vm_id = computer.id
-        deadline = time.monotonic() + self._startup_timeout
+        deadline = started + self._startup_timeout
         while computer.status != "running":
             if computer.status not in {"creating", "starting", "restoring", "pending"}:
                 raise CelestoError(f"Computer '{self.vm_id}' is {computer.status}; call delete().")

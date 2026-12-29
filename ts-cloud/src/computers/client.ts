@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import timers from "node:timers/promises";
 import { buildRequestContext, ClientConfig, RequestOverrides } from "../core/config";
-import { CelestoError } from "../core/errors";
+import { CelestoApiError, CelestoError, toNetworkError } from "../core/errors";
 import { request } from "../core/http";
 import {
   BrowserConnectionInfo,
@@ -271,7 +272,7 @@ const toSandboxTemplateInfo = (payload: SandboxTemplateInfoWire): SandboxTemplat
 const resourceOverrides = ["cpus", "vcpus", "memory", "ramMb", "disk", "diskSizeMb"] as const;
 const createOptions = new Set<string>([
   "sizeId", "idempotencyKey", "networkPolicy", "image", "templateId", "templateVersion",
-  "persistentHome", ...resourceOverrides,
+  "persistentHome", "capacityRetryTimeoutMs", "signal", ...resourceOverrides,
 ] satisfies (keyof CreateComputerParams)[]);
 
 const buildCreateComputerBody = (params: CreateComputerParams): Record<string, unknown> => {
@@ -321,6 +322,21 @@ const buildCreateComputerBody = (params: CreateComputerParams): Record<string, u
 
 const computersPath = (path: string): string => `/v1/computers${path}`;
 
+function isCapacityRefusal(error: unknown): error is CelestoApiError {
+  if (!(error instanceof CelestoApiError) || error.status !== 503) return false;
+  const data = error.data as { detail?: { error_code?: unknown } } | null;
+  return data?.detail?.error_code === "capacity_unavailable";
+}
+
+function retryAfterMs(value?: string | null): number {
+  if (!value) return 0;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  // Date.parse also accepts some invalid delay values as calendar dates.
+  if (!/^[a-z]{3}/i.test(value)) return 0;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+}
+
 const pickOverrides = (options?: RequestOverrides): RequestOverrides => ({
   headers: options?.headers,
   signal: options?.signal,
@@ -363,14 +379,42 @@ export class ComputersClient {
       throw new TypeError("idempotencyKey must not be empty. Omit it to generate a key.");
     }
     headers["Idempotency-Key"] = key;
-    const data = await request<ComputerInfoWire>({ ...ctx, headers: undefined }, {
-      method: "POST",
-      path: computersPath(""),
-      body: buildCreateComputerBody(params),
-      headers,
-      signal: options?.signal,
-    });
-    return toComputerInfo(data);
+    const body = buildCreateComputerBody(params);
+    const signal = params.signal ?? options?.signal;
+    const budget = params.capacityRetryTimeoutMs ?? 30_000;
+    if (!Number.isFinite(budget) || budget < 0) {
+      throw new TypeError("Set capacityRetryTimeoutMs to a nonnegative number of milliseconds. Use 0 to disable retries.");
+    }
+    const start = performance.now();
+    const callerDeadline = ctx.timeoutMs && ctx.timeoutMs > 0 ? start + ctx.timeoutMs : Infinity;
+    const retryDeadline = Math.min(start + budget, callerDeadline);
+    let timeoutMs = ctx.timeoutMs;
+    let backoff = 1000;
+    for (;;) {
+      try {
+        const data = await request<ComputerInfoWire>({ ...ctx, headers: undefined, timeoutMs }, {
+          method: "POST", path: computersPath(""), body, headers, signal,
+        });
+        return toComputerInfo(data);
+      } catch (error) {
+        if (!isCapacityRefusal(error)) throw error;
+        const delay = Math.max(
+          Math.ceil(backoff * (0.5 + Math.random() / 2)),
+          retryAfterMs(error.headers?.get("retry-after")),
+        );
+        // Node converts waits above its timer limit to a 1 ms timeout.
+        if (delay > 2_147_483_647 || performance.now() + delay >= retryDeadline) throw error;
+        try {
+          await timers.setTimeout(delay, undefined, { signal });
+        } catch (cause) {
+          throw toNetworkError(signal?.reason ?? cause);
+        }
+        const now = performance.now();
+        if (now >= retryDeadline) throw error;
+        if (callerDeadline !== Infinity) timeoutMs = callerDeadline - now;
+        backoff = Math.min(backoff * 2, 8000);
+      }
+    }
   }
 
   async listTemplates(options?: RequestOverrides): Promise<SandboxTemplateInfo[]> {
