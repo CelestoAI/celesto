@@ -83,6 +83,22 @@ for (const [name, budget, timeout, retryAfter, expected] of [
   });
 }
 
+test("asctime Retry-After dates use UTC even outside the UTC timezone", async t => {
+  const original = process.env.TZ;
+  t.after(() => {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  });
+  process.env.TZ = "Asia/Kolkata";
+  const delays = clock(t);
+  const { calls, config } = stub(attempt =>
+    refusal(attempt, attempt === 1 ? "Thu Jan  1 00:00:05 1970" : "60"),
+  );
+  await assert.rejects(Computer.create({}, config), { requestId: "2" });
+  assert.deepEqual(delays, [5000]);
+  assert.equal(calls.length, 2);
+});
+
 test("a late wakeup never starts a request after the deadline", async t => {
   const delays = clock(t, 500);
   const { calls, config } = stub(attempt => refusal(attempt));

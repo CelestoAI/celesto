@@ -1,6 +1,7 @@
 """Exercise cloud create retries through the generated client and stub HTTP transport."""
 
 import json
+import time
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
@@ -8,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 
+from _celesto_cloud_api.client import AuthenticatedClient
 from celesto import CloudAPIError, CloudComputer, CloudOperationError
 
 Reply = httpx.Response | httpx.TransportError
@@ -95,7 +97,54 @@ def test_capacity_retry_preserves_create_and_polls_once(
         assert request.headers["x-current-organization"] == "org-test"
         assert request.headers["idempotency-key"] == first.headers["idempotency-key"]
         assert request.content == first.content
+    replies.append(httpx.Response(200, json=[]))
+    assert comp.published_ports() == []
+    assert requests[-1].extensions["timeout"]["read"] == 30
     comp.close()
+
+
+@pytest.mark.parametrize("setup_seconds", [0.25, 1.0, 1.5])
+def test_client_setup_counts_toward_startup_deadline(
+    cloud: Cloud, capacity_clock: list[float], monkeypatch: pytest.MonkeyPatch, setup_seconds: float
+) -> None:
+    requests, replies = cloud
+    get_client = AuthenticatedClient.get_httpx_client
+
+    def slow_setup(client: AuthenticatedClient) -> httpx.Client:
+        if not capacity_clock:
+            capacity_clock.append(setup_seconds)
+        return get_client(client)
+
+    monkeypatch.setattr(AuthenticatedClient, "get_httpx_client", slow_setup)
+    replies.append(refusal())
+    comp = CloudComputer(startup_timeout=1, capacity_retry_timeout=0)
+    if setup_seconds < 1:
+        with pytest.raises(CloudAPIError):
+            comp.start()
+        assert len(requests) == 1
+        assert requests[0].extensions["timeout"]["read"] == 1 - setup_seconds
+    else:
+        with pytest.raises(CloudOperationError) as caught:
+            comp.start()
+        assert caught.value.code == "cloud_operation_timeout"
+        assert caught.value.side_effects == "none"
+        assert not requests
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="Requires a configurable local timezone")
+def test_asctime_retry_after_uses_utc(cloud: Cloud, capacity_clock: list[float]) -> None:
+    requests, replies = cloud
+    replies.extend([refusal(retry_after="Thu Jan  1 00:00:05 1970"), refusal(retry_after="60")])
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("TZ", "Asia/Kolkata")
+            time.tzset()
+            with pytest.raises(CloudAPIError):
+                CloudComputer().start()
+    finally:
+        time.tzset()
+    assert capacity_clock == [5]
+    assert len(requests) == 2
 
 
 @pytest.mark.parametrize(

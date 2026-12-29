@@ -333,7 +333,9 @@ function retryAfterMs(value?: string | null): number {
   if (/^\d+$/.test(value)) return Number(value) * 1000;
   // Date.parse also accepts some invalid delay values as calendar dates.
   if (!/^[a-z]{3}/i.test(value)) return 0;
-  const date = Date.parse(value);
+  // HTTP asctime dates omit the zone. Date.parse would use local time.
+  const asctime = /^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/;
+  const date = Date.parse(asctime.test(value) ? `${value} GMT` : value);
   return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
 }
 

@@ -10,6 +10,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from datetime import UTC
 from email.utils import parsedate_to_datetime
 from threading import Event
 from typing import Any, Literal, TypeVar
@@ -112,7 +113,11 @@ def _retry_after_seconds(value: str | None) -> float:
     if value.isascii() and value.isdecimal():
         return float(value)
     try:
-        return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+        date = parsedate_to_datetime(value)
+        # HTTP asctime dates omit the zone but still represent UTC.
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        return max(0, date.timestamp() - time.time())
     except (ValueError, OverflowError, OSError):
         return 0
 
@@ -688,50 +693,57 @@ class _CloudComputer:
             retrieve.sync_detailed, ComputerResponse, operation="get", computer_id=self.vm_id
         )
 
-    def _create(self, started: float) -> ComputerResponse:
+    def _create(self, client: httpx.Client, started: float) -> ComputerResponse:
         key = uuid.uuid4().hex
         origin = client_origin.get()
         cancel = self._create_cancel_event
-        deadline = started + min(self._startup_timeout, self._capacity_retry_timeout)
-        remaining = self._startup_timeout
+        startup_deadline = started + self._startup_timeout
+        retry_deadline = min(startup_deadline, started + self._capacity_retry_timeout)
+        last_refusal = None
         backoff = 1.0
-        client = self._client.get_httpx_client()
-        original_timeout = client.timeout
-        try:
-            while cancel is None or not cancel.is_set():
-                context: dict[str, str | None] = {}
-                client.timeout = httpx.Timeout(min(30, remaining))
-                try:
-                    return self._call(
-                        create.sync_detailed,
-                        ComputerResponse,
-                        operation="create",
-                        body=self._body,
-                        idempotency_key=key,
-                        x_celesto_client=origin,
-                        response_context=context,
-                    )
-                except CloudAPIError as error:
-                    # Only this rejection is known to precede allocation.
-                    if error.status_code != 503 or error.code != "capacity_unavailable":
-                        raise
-                    delay = max(
-                        random.uniform(backoff / 2, backoff),
-                        _retry_after_seconds(context.get("retry_after")),
-                    )
-                    if time.monotonic() + delay >= deadline:
-                        raise
-                    if cancel is None:
-                        time.sleep(delay)
-                    elif cancel.wait(delay):
-                        break
-                    now = time.monotonic()
-                    if now >= deadline:
-                        raise
-                    remaining = started + self._startup_timeout - now
-                    backoff = min(8, backoff * 2)
-        finally:
-            client.timeout = original_timeout
+        while cancel is None or not cancel.is_set():
+            # Client setup and late wakeups both consume the startup budget.
+            now = time.monotonic()
+            if last_refusal is not None and now >= retry_deadline:
+                raise last_refusal
+            remaining = startup_deadline - now
+            if remaining <= 0:
+                raise CloudOperationError(
+                    "The startup deadline expired before the create request was sent. "
+                    "Try again with a longer startup_timeout.",
+                    code="cloud_operation_timeout",
+                    operation="create",
+                    recovery_action="fix_and_retry",
+                    side_effects="none",
+                )
+            context: dict[str, str | None] = {}
+            client.timeout = httpx.Timeout(min(30, remaining))
+            try:
+                return self._call(
+                    create.sync_detailed,
+                    ComputerResponse,
+                    operation="create",
+                    body=self._body,
+                    idempotency_key=key,
+                    x_celesto_client=origin,
+                    response_context=context,
+                )
+            except CloudAPIError as error:
+                # Only this rejection is known to precede allocation.
+                if error.status_code != 503 or error.code != "capacity_unavailable":
+                    raise
+                delay = max(
+                    random.uniform(backoff / 2, backoff),
+                    _retry_after_seconds(context.get("retry_after")),
+                )
+                if time.monotonic() + delay >= retry_deadline:
+                    raise
+                last_refusal = error
+            if cancel is None:
+                time.sleep(delay)
+            elif cancel.wait(delay):
+                break
+            backoff = min(8, backoff * 2)
         raise CloudOperationError(
             "Computer creation was cancelled. Create a new CloudComputer to try again.",
             code="cloud_create_cancelled",
@@ -742,14 +754,21 @@ class _CloudComputer:
 
     def start(self) -> None:
         started = time.monotonic()
-        computer = self._create(started)
-        self.vm_id = computer.id
-        deadline = started + self._startup_timeout
-        while computer.status != "running":
-            if computer.status not in {"creating", "starting", "restoring", "pending"}:
-                raise CelestoError(f"Computer '{self.vm_id}' is {computer.status}; call delete().")
-            self._wait(deadline, "start")
-            computer = self._get()
+        client = self._client.get_httpx_client()
+        original_timeout = client.timeout
+        try:
+            computer = self._create(client, started)
+            self.vm_id = computer.id
+            deadline = started + self._startup_timeout
+            while computer.status != "running":
+                if computer.status not in {"creating", "starting", "restoring", "pending"}:
+                    raise CelestoError(
+                        f"Computer '{self.vm_id}' is {computer.status}; call delete()."
+                    )
+                self._wait(deadline, "start")
+                computer = self._get()
+        finally:
+            client.timeout = original_timeout
 
     def stop(self) -> None:
         if self.vm_id is None:
