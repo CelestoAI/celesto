@@ -698,12 +698,14 @@ class _CloudComputer:
         origin = client_origin.get()
         cancel = self._create_cancel_event
         startup_deadline = started + self._startup_timeout
-        retry_deadline = min(startup_deadline, started + self._capacity_retry_timeout)
+        retry_deadline = None
         last_refusal = None
         backoff = 1.0
         while cancel is None or not cancel.is_set():
-            # Client setup and late wakeups both consume the startup budget.
+            # Client setup counts toward startup, but retries start at the first POST.
             now = time.monotonic()
+            if retry_deadline is None:
+                retry_deadline = min(startup_deadline, now + self._capacity_retry_timeout)
             if last_refusal is not None and now >= retry_deadline:
                 raise last_refusal
             remaining = startup_deadline - now

@@ -103,11 +103,9 @@ def test_capacity_retry_preserves_create_and_polls_once(
     comp.close()
 
 
-@pytest.mark.parametrize("setup_seconds", [0.25, 1.0, 1.5])
-def test_client_setup_counts_toward_startup_deadline(
-    cloud: Cloud, capacity_clock: list[float], monkeypatch: pytest.MonkeyPatch, setup_seconds: float
+def _delay_client_setup(
+    monkeypatch: pytest.MonkeyPatch, capacity_clock: list[float], setup_seconds: float
 ) -> None:
-    requests, replies = cloud
     get_client = AuthenticatedClient.get_httpx_client
 
     def slow_setup(client: AuthenticatedClient) -> httpx.Client:
@@ -116,6 +114,14 @@ def test_client_setup_counts_toward_startup_deadline(
         return get_client(client)
 
     monkeypatch.setattr(AuthenticatedClient, "get_httpx_client", slow_setup)
+
+
+@pytest.mark.parametrize("setup_seconds", [0.25, 1.0, 1.5])
+def test_client_setup_counts_toward_startup_deadline(
+    cloud: Cloud, capacity_clock: list[float], monkeypatch: pytest.MonkeyPatch, setup_seconds: float
+) -> None:
+    requests, replies = cloud
+    _delay_client_setup(monkeypatch, capacity_clock, setup_seconds)
     replies.append(refusal())
     comp = CloudComputer(startup_timeout=1, capacity_retry_timeout=0)
     if setup_seconds < 1:
@@ -129,6 +135,24 @@ def test_client_setup_counts_toward_startup_deadline(
         assert caught.value.code == "cloud_operation_timeout"
         assert caught.value.side_effects == "none"
         assert not requests
+
+
+@pytest.mark.parametrize(("startup_timeout", "attempts"), [(2, 2), (1, 1)])
+def test_retry_window_starts_at_first_post_and_respects_startup_deadline(
+    cloud: Cloud,
+    capacity_clock: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    startup_timeout: int,
+    attempts: int,
+) -> None:
+    requests, replies = cloud
+    _delay_client_setup(monkeypatch, capacity_clock, 0.5)
+    replies.extend([refusal("a"), refusal("b")])
+    with pytest.raises(CloudAPIError) as caught:
+        CloudComputer(startup_timeout=startup_timeout, capacity_retry_timeout=1).start()
+    # The 0.75s backoff fits the retry window, but needs 1.25s including setup.
+    assert len(requests) == attempts
+    assert caught.value.request_id == ("b" if attempts == 2 else "a") * 32
 
 
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="Requires a configurable local timezone")
