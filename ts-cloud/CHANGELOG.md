@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.9
+
+- `Computer.create()` now retries for up to 30 seconds when no host has room for the requested size (HTTP 503 `capacity_unavailable`). Retries reuse the same request and idempotency key, respect `Retry-After`, and share the configured `timeoutMs`. Set `capacityRetryTimeoutMs: 0` to disable retries or pass an `AbortSignal` as `signal` to cancel.
+
 ## 0.1.8
 
 - Read prepaid credit, hourly rates and automatic top-up settings with `Billing.balance()`, `Billing.rates()` and `Billing.autoTopup()`.
