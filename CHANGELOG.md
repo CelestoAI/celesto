@@ -6,7 +6,7 @@
 
 ### Changed
 
-- The Python SDK and `celesto computer create --cloud` now retry for up to 30 seconds when no host has room for the requested size (HTTP 503 `capacity_unavailable`). Retries reuse the same request and idempotency key and respect `Retry-After`. The SDK starts no new attempts after the startup deadline. An in-flight request can finish later. In Python, set `capacity_retry_timeout=0` to disable retries or pass a `threading.Event` as `create_cancel_event` to cancel a pending retry.
+- The Python SDK and `celesto computer create --cloud` now retry when no host has room for the requested size (HTTP 503 `capacity_unavailable`). The retry window defaults to 30 seconds. In Python, use `capacity_retry_timeout` to shorten or extend it, or set it to `0` to disable retries. Retries reuse the same request and idempotency key and respect `Retry-After`. No new attempt starts after the startup deadline, though an in-flight request can finish later. Pass a `threading.Event` as `create_cancel_event` to cancel a pending retry.
 
 ## 0.1.20 — 2026-12-25
 

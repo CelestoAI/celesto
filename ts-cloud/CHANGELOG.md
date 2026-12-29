@@ -4,7 +4,7 @@
 
 ## 0.1.9
 
-- `Computer.create()` now retries for up to 30 seconds when no host has room for the requested size (HTTP 503 `capacity_unavailable`). Retries reuse the same request and idempotency key, respect `Retry-After`, and share the configured `timeoutMs`. Set `capacityRetryTimeoutMs: 0` to disable retries or pass an `AbortSignal` as `signal` to cancel.
+- `Computer.create()` now retries when no host has room for the requested size (HTTP 503 `capacity_unavailable`). The retry window defaults to 30 seconds. Use `capacityRetryTimeoutMs` to shorten or extend it, or set it to `0` to disable retries. Retries reuse the same request and idempotency key, respect `Retry-After`, and share the configured `timeoutMs`. Pass an `AbortSignal` as `signal` to cancel.
 
 ## 0.1.8
 
