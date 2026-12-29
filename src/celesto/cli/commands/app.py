@@ -771,6 +771,7 @@ def sandbox_create(
             _ns(
                 computer_action="create",
                 provider="cloud",
+                cloud_recovery=cloud_recovery,
                 size_id=size_id,
                 template_id=template_id,
                 template_version=template_version,

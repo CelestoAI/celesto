@@ -139,10 +139,22 @@ catalog (`GET /v1/billing/sizes`) lists the exact CPU, memory, and disk values.
 Cloud computers do not accept CPU, memory, or disk overrides. The SDK also
 rejects unknown options, including `name`, `labels`, and `size`.
 
-The SDK generates an `Idempotency-Key` for each call. If your app needs to
-retry the same creation request after a lost response, pass an
-`idempotencyKey` you saved before the first attempt, and reuse that key and
-the same options on retry. The SDK does not retry automatically.
+If no host has room for the requested size (HTTP 503 with
+`capacity_unavailable`), `Computer.create()` retries for up to 30 seconds
+from the first request. Each attempt uses the same workspace, body and
+`Idempotency-Key`. The SDK uses exponential backoff with jitter and respects
+`Retry-After`. When another attempt would start too late, the SDK throws
+the last `CelestoApiError` with its `requestId` when available.
+
+Set `capacityRetryTimeoutMs` to change the retry window or use
+`Computer.create({ capacityRetryTimeoutMs: 0 })` to disable retries. The
+window limits when a retry can start. A configured `timeoutMs` covers all
+attempts and waits together. Pass `signal: controller.signal` in the create
+options to cancel a request or wait with `controller.abort()`.
+
+Other errors, including lost responses, stop creation immediately. If your
+app needs to retry after a lost response, pass an `idempotencyKey` you saved
+before the first attempt and reuse that key and the same options on retry.
 
 ### Control Internet Access
 

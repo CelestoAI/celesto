@@ -137,6 +137,10 @@ export interface SandboxTemplateInfo {
 }
 
 export interface CreateComputerParams {
+  /** Time to retry capacity refusals in milliseconds. Defaults to 30,000. Set to 0 to disable. */
+  capacityRetryTimeoutMs?: number;
+  /** Cancel the create request or a pending capacity retry. */
+  signal?: AbortSignal;
   /** Stable key for retrying the same create request. Defaults to a new key. */
   idempotencyKey?: string;
   /** Named Cloud size (for example, "micro"). Omit for your account's default. */

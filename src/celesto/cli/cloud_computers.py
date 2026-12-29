@@ -3,7 +3,7 @@
 import shlex
 from types import SimpleNamespace
 
-from celesto import CloudComputer
+from celesto import CloudAPIError, CloudComputer
 
 
 def run_cloud_computer(args: SimpleNamespace) -> int:
@@ -155,7 +155,14 @@ def run_cloud_computer(args: SimpleNamespace) -> int:
             exc = ValueError(
                 "Cloud API key is missing. Run 'celesto auth login' to connect to Celesto Cloud."
             )
-        return _emit_cli_error(command, 1, exc, json_output=json_output)
+        hint = None
+        if (
+            action == "create"
+            and isinstance(exc, CloudAPIError)
+            and exc.code == "capacity_unavailable"
+        ):
+            hint = f"Run '{args.cloud_recovery}' again shortly."
+        return _emit_cli_error(command, 1, exc, json_output=json_output, hint=hint)
     finally:
         if handle is not None:
             handle.close()

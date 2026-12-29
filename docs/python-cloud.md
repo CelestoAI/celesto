@@ -263,8 +263,27 @@ Use a named size for cloud creation. The Python SDK still accepts `vcpus`,
 `ram_mb`, and `disk_size_mb` as arguments, but the current cloud API can reject
 these overrides. Local options such as `mounts` and `data_dir` are not cloud
 options and are rejected. `startup_timeout` and `cleanup_timeout` default to
-120 seconds and bound polling; individual network timeout limits are not a
-guarantee against every stalled or trickling response.
+120 seconds. The startup deadline limits how long the SDK waits between
+attempts and when it can start a create request or readiness poll. An
+in-flight request can finish after that deadline. For example, if the server
+keeps sending data before each read times out, the synchronous create request
+can take longer than `startup_timeout`.
+
+When no host has room for the requested size (HTTP 503 with
+`capacity_unavailable`), the SDK can start retries for up to 30 seconds from
+the first request or until the startup deadline, whichever comes first.
+Each attempt keeps the same workspace, request body and idempotency key.
+The SDK waits longer between attempts with some randomness and respects
+`Retry-After`. If another attempt would start too late, you get the last
+`CloudAPIError` with its `request_id` when available. Other errors, including
+lost responses, end the create attempt.
+
+Use `CloudComputer(capacity_retry_timeout=0)` to disable retries or pass a
+positive number of seconds to change the retry window. To cancel before a
+request or during backoff, pass a `threading.Event` as `create_cancel_event`
+and call its `set()` method. Cancellation raises `CloudOperationError` with
+code `cloud_create_cancelled`. An in-flight synchronous request can still
+complete, and a successful allocation proceeds to readiness polling.
 
 HTTP failures raise `CloudAPIError` with `status_code` and a stable `code`.
 Missing computers raise `VMNotFoundError`. Transport failures, unreadable

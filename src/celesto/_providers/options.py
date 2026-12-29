@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 from typing import Any, Literal, TypedDict
 
 from celesto.callbacks import Callback
@@ -36,6 +37,8 @@ class CloudOptions(TypedDict, total=False):
     base_url: str
     organization_id: str | None
     startup_timeout: float
+    capacity_retry_timeout: float
+    create_cancel_event: Event | None
     cleanup_timeout: float
     size_id: str | None
     network_policy: dict[str, Literal["open", "off"]] | None
