@@ -419,7 +419,9 @@ class TestSandboxPrune:
         ret = run_prune_sandboxes(force=True)
 
         assert ret == 0
-        sdk.prune_leftover_artifacts.assert_called_once_with(include_retained=False)
+        sdk.prune_leftover_artifacts.assert_called_once_with(
+            include_retained=False, approved_paths={leftover.path}
+        )
         out = capsys.readouterr().out
         assert "sbx-gone.qcow2" in out
         assert "Freed" in out
@@ -471,7 +473,9 @@ class TestSandboxPrune:
         ret = run_prune_sandboxes(force=True, include_retained=True)
 
         assert ret == 0
-        sdk.prune_leftover_artifacts.assert_called_once_with(include_retained=True)
+        sdk.prune_leftover_artifacts.assert_called_once_with(
+            include_retained=True, approved_paths={saved.path}
+        )
 
     def test_prune_json_requires_force(
         self,

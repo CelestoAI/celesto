@@ -5466,16 +5466,19 @@ class CelestoManager:
         *,
         include_retained: bool = False,
         dry_run: bool = False,
+        approved_paths: set[Path] | None = None,
     ) -> list[LeftoverArtifact]:
         """Delete leftover disks and logs, and return what was removed.
 
         Disks kept on purpose (``retain_disk_on_delete``) are skipped unless
-        *include_retained* is set.
+        *include_retained* is set. When supplied, *approved_paths* limits
+        deletion to files from the preview that are still safe to remove.
         """
         removable = [
             leftover
             for leftover in self.find_leftover_artifacts()
-            if include_retained or not leftover.retained
+            if (approved_paths is None or leftover.path in approved_paths)
+            and (include_retained or not leftover.retained)
         ]
         if dry_run:
             return removable

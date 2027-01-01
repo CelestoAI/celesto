@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from celesto.cli.cleanup import run_prune_sandboxes
 from celesto.exceptions import CelestoError, VMNotFoundError
 from celesto.types import NetworkConfig, VMConfig
 from celesto.vm import CelestoManager
@@ -298,6 +299,28 @@ class TestReclaimingDisksWithoutRows:
 
 class TestLeftoverSweep:
     """``celesto sandbox prune`` needs an accurate view of what is reclaimable."""
+
+    def test_prune_skips_logs_created_during_confirmation(self, manager: CelestoManager) -> None:
+        approved = manager.data_dir / "approved.log"
+        approved.write_text("old")
+        new = manager.data_dir / "new.log"
+
+        def confirm(prompt: str) -> str:
+            new.write_text("new")
+            return "yes"
+
+        with (
+            patch("celesto.cli.cleanup.CLIService") as service,
+            patch.object(manager, "reconcile"),
+            patch.object(manager, "_running_process_args", return_value=""),
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", side_effect=confirm),
+        ):
+            service.return_value.manager.return_value.__enter__.return_value = manager
+            assert run_prune_sandboxes() == 0
+
+        assert not approved.exists()
+        assert new.read_text() == "new"
 
     def test_reports_leftovers_and_leaves_live_sandboxes_alone(
         self,
