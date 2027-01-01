@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Copy the disk faster in Firecracker `disk` and `full` snapshots. They now use the same copy as `diff` snapshots: a clone on btrfs and XFS, and a copy that skips empty space on other filesystems. The computer stays paused for a shorter time, and snapshots of mostly empty disks use less space.
+
 ## 0.1.21 — 2026-12-29
 
 ### Changed
