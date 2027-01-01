@@ -819,6 +819,8 @@ def test_browser_command_timeout_retains_session_when_delete_fails(app: FastAPI)
         "X-Celesto-Sandbox-Deleted": "false",
     }
     assert "deletion could not be confirmed" in exc_info.value.detail
+    assert "browser.delete()" in exc_info.value.detail
+    assert "close the Celesto client" not in exc_info.value.detail
     assert "browser-demo" in app.state.browser_sessions
     assert FakeBrowserSession.close_calls == 0
 

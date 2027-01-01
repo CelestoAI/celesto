@@ -918,7 +918,7 @@ def create_app(*, auth_token: str | None = None) -> FastAPI:
                 409,
                 "cleanup_failed",
                 f"Browser session '{session_id}' could not be deleted; call "
-                "browser.delete() again, or close the Celesto client.",
+                "browser.delete() again.",
             ) from exc
         with suppress(Exception):
             browser.close()
@@ -965,8 +965,7 @@ def create_app(*, auth_token: str | None = None) -> FastAPI:
                         "the session was deleted to confirm the command stopped. "
                         "Create a new browser session and retry."
                         if deleted
-                        else "deletion could not be confirmed, so close the Celesto client "
-                        "to stop the complete session."
+                        else "deletion could not be confirmed; call browser.delete() again."
                     )
                 ),
                 headers={"X-Celesto-Sandbox-Deleted": str(deleted).lower()},
