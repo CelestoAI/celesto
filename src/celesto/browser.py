@@ -471,16 +471,16 @@ class _BrowserSandbox:
             )
         return info
 
+    def _stop_command(self) -> str:
+        if self._session_config.mode == "computer":
+            return f"celesto computer delete {self.session_id} --desktop"
+        return f"celesto browser stop {self.session_id}"
+
     def _require_current_endpoints(self) -> None:
         if getattr(self, "_legacy_endpoints", False):
-            command = (
-                f"celesto computer delete {self.session_id} --desktop"
-                if self._session_config.mode == "computer"
-                else f"celesto browser stop {self.session_id}"
-            )
             raise CelestoError(
                 f"Session '{self.session_id}' uses older, unprotected connections; "
-                f"run '{command}', then create another session."
+                f"run '{self._stop_command()}', then create another session."
             )
 
     @property
@@ -693,24 +693,39 @@ class _BrowserSandbox:
 
     def stop(self) -> _BrowserSandbox:
         """Stop the browser sandbox and tear down its VM."""
+        if self._vm is None:
+            if self.status == BrowserSessionState.DELETED:
+                return self
+            raise CelestoError(
+                f"Session '{self.session_id}' cannot stop because its VM is unavailable; "
+                f"run '{self._stop_command()}' to try again."
+            )
+
         with suppress(BrowserSessionNotFoundError):
             self._info = self._state.update_browser_session(
                 self.session_id,
                 status=BrowserSessionState.STOPPING,
             )
 
-        if self._vm is not None:
-            if self._vm.status == VMState.RUNNING:
-                with suppress(Exception):
-                    self._vm.run("/usr/local/bin/celesto-browser-session stop", timeout=30)
-                with suppress(Exception):
-                    self.collect_artifacts()
+        if self._vm.status == VMState.RUNNING:
             with suppress(Exception):
-                self._vm.delete()
+                self._vm.run("/usr/local/bin/celesto-browser-session stop", timeout=30)
+            with suppress(Exception):
+                self.collect_artifacts()
+        try:
+            self._vm.delete()
+        except Exception:
+            with suppress(BrowserSessionNotFoundError):
+                self._info = self._state.update_browser_session(
+                    self.session_id,
+                    status=BrowserSessionState.ERROR,
+                )
+            raise
 
         with suppress(BrowserSessionNotFoundError):
             self._state.delete_browser_session(self.session_id)
 
+        self._info = self._info.model_copy(update={"status": BrowserSessionState.DELETED})
         self.close()
         return self
 
