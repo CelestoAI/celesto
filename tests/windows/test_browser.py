@@ -1210,10 +1210,12 @@ def test_desktop_sandbox_start_exposes_viewer_and_display_only(
     _BrowserSandbox,
     "collect_artifacts",
 )
+@pytest.mark.parametrize("fail_first", [False, True])
 def test_browser_sandbox_stop_deletes_state_record(
     _mock_collect_artifacts: MagicMock,
     mock_build_browser_vm_config: MagicMock,
     mock_vm_cls: MagicMock,
+    fail_first: bool,
     sample_vm_config: VMConfig,
     tmp_path: Path,
 ) -> None:
@@ -1231,10 +1233,46 @@ def test_browser_sandbox_stop_deletes_state_record(
         BrowserSessionConfig(session_id="browser-abc123"),
         data_dir=tmp_path,
     )
+    if fail_first:
+        vm.delete.side_effect = [CelestoError("busy"), None]
+        with pytest.raises(CelestoError, match="busy"):
+            session.stop()
+        assert session.refresh().status == BrowserSessionState.ERROR
+        assert session.vm is vm
+        vm.close.assert_not_called()
+
     session.stop()
+    assert session.status == BrowserSessionState.DELETED
+    session.stop()
+    assert vm.delete.call_count == (2 if fail_first else 1)
+    vm.close.assert_called_once()
 
     with pytest.raises(BrowserSessionNotFoundError):
         session.refresh()
+
+
+def test_browser_stop_without_handle_checks_vm_inventory(
+    tmp_path: Path, sample_vm_config: VMConfig
+) -> None:
+    from celesto.storage import MemoryStateManager
+
+    state = MemoryStateManager(tmp_path)
+    vm = state.create_vm(sample_vm_config)
+    info = BrowserSessionInfo(
+        session_id="browser-demo", vm_id=vm.vm_id, status=BrowserSessionState.CREATED
+    )
+    state.create_browser_session(info, BrowserSessionConfig(session_id=info.session_id))
+    with patch("celesto.browser.Celesto.from_id", side_effect=CelestoError("busy")):
+        session = _BrowserSandbox.from_id(info.session_id, data_dir=tmp_path, state_manager=state)
+
+    with pytest.raises(CelestoError, match="celesto browser stop browser-demo"):
+        session.stop()
+    assert state.get_browser_session(info.session_id) == info
+
+    state.delete_vm(vm.vm_id)
+    session.stop()
+    with pytest.raises(BrowserSessionNotFoundError):
+        state.get_browser_session(info.session_id)
 
 
 @pytest.mark.parametrize("authenticated", [False, True])
