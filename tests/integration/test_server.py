@@ -372,6 +372,22 @@ def test_create_and_delete_live_browser_session(app: FastAPI) -> None:
     assert deleted_again.status_code == 204
 
 
+def test_browser_delete_retries_with_open_session(app: FastAPI) -> None:
+    create = _handler(app, "/browser-sessions", "POST")
+    delete = _handler(app, "/browser-sessions/{session_id}", "DELETE")
+    create(CreateBrowserSessionRequest(session_id="browser-demo"))
+    FakeCelesto.delete_error = CelestoError("disk is busy")
+    with pytest.raises(HTTPException) as exc_info:
+        delete("browser-demo")
+    assert exc_info.value.status_code == 409
+    assert FakeBrowserSession.close_calls == 0
+
+    FakeCelesto.delete_error = None
+    assert delete("browser-demo").status_code == 204
+    assert FakeBrowserSession.delete_calls == 2
+    assert FakeBrowserSession.close_calls == 1
+
+
 def test_create_run_and_delete_linux_computer(app: FastAPI) -> None:
     create = _handler(app, "/computers", "POST")
     execute = _handler(app, "/computers/{computer_id}/exec", "POST")
@@ -804,7 +820,7 @@ def test_browser_command_timeout_retains_session_when_delete_fails(app: FastAPI)
     }
     assert "deletion could not be confirmed" in exc_info.value.detail
     assert "browser-demo" in app.state.browser_sessions
-    assert FakeBrowserSession.close_calls == 1
+    assert FakeBrowserSession.close_calls == 0
 
 
 def test_browser_command_maps_transport_failure_to_409(app: FastAPI) -> None:
