@@ -20,6 +20,7 @@ import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rich.panel import Panel
@@ -552,7 +553,10 @@ def run_prune_sandboxes(
             if not dry_run and candidates:
                 removed = [
                     _to_entry(artifact)
-                    for artifact in sdk.prune_leftover_artifacts(include_retained=include_retained)
+                    for artifact in sdk.prune_leftover_artifacts(
+                        include_retained=include_retained,
+                        approved_paths={Path(entry.path) for entry in candidates},
+                    )
                 ]
                 freed_bytes = sum(entry.size_bytes for entry in removed)
                 gone = {entry.path for entry in removed}
