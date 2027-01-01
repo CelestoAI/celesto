@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Commands that leave a process in the background, such as `npm run dev &`, now return about one second after the shell ends. Before, the command failed with a timeout because the process kept its output open. The process keeps running, and output that it prints after the command returns is thrown away. Send the output to a file to keep it, for example `nohup npm run dev >/tmp/app.log 2>&1 &`. This needs a computer from an image that is newer than this release; existing computers do not change.
+
 ## 0.1.21 — 2026-12-29
 
 ### Changed
