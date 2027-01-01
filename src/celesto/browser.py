@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlsplit
 
-from celesto.exceptions import BrowserSessionNotFoundError, CelestoError
+from celesto.exceptions import BrowserSessionNotFoundError, CelestoError, VMNotFoundError
 from celesto.facade import Celesto
 from celesto.host._public_egress import (
     QEMU_PUBLIC_PROXY_GUEST_IP,
@@ -696,6 +696,10 @@ class _BrowserSandbox:
         if self._vm is None:
             if self.status == BrowserSessionState.DELETED:
                 return self
+            try:
+                self._state.get_vm(self.vm_id)
+            except VMNotFoundError:
+                return self._finish_stop()
             raise CelestoError(
                 f"Session '{self.session_id}' cannot stop because its VM is unavailable; "
                 f"run '{self._stop_command()}' to try again."
@@ -722,9 +726,11 @@ class _BrowserSandbox:
                 )
             raise
 
+        return self._finish_stop()
+
+    def _finish_stop(self) -> _BrowserSandbox:
         with suppress(BrowserSessionNotFoundError):
             self._state.delete_browser_session(self.session_id)
-
         self._info = self._info.model_copy(update={"status": BrowserSessionState.DELETED})
         self.close()
         return self

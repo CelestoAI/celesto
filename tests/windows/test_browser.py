@@ -1251,12 +1251,15 @@ def test_browser_sandbox_stop_deletes_state_record(
         session.refresh()
 
 
-def test_browser_stop_without_vm_preserves_state(tmp_path: Path) -> None:
+def test_browser_stop_without_handle_checks_vm_inventory(
+    tmp_path: Path, sample_vm_config: VMConfig
+) -> None:
     from celesto.storage import MemoryStateManager
 
     state = MemoryStateManager(tmp_path)
+    vm = state.create_vm(sample_vm_config)
     info = BrowserSessionInfo(
-        session_id="browser-demo", vm_id="vm-demo", status=BrowserSessionState.CREATED
+        session_id="browser-demo", vm_id=vm.vm_id, status=BrowserSessionState.CREATED
     )
     state.create_browser_session(info, BrowserSessionConfig(session_id=info.session_id))
     with patch("celesto.browser.Celesto.from_id", side_effect=CelestoError("busy")):
@@ -1265,6 +1268,11 @@ def test_browser_stop_without_vm_preserves_state(tmp_path: Path) -> None:
     with pytest.raises(CelestoError, match="celesto browser stop browser-demo"):
         session.stop()
     assert state.get_browser_session(info.session_id) == info
+
+    state.delete_vm(vm.vm_id)
+    session.stop()
+    with pytest.raises(BrowserSessionNotFoundError):
+        state.get_browser_session(info.session_id)
 
 
 @pytest.mark.parametrize("authenticated", [False, True])
