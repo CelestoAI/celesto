@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -15,8 +16,7 @@ use tokio::time::{Instant, timeout_at};
 const OUTPUT_GRACE: Duration = Duration::from_secs(1);
 /// The most output that the answer takes after the shell ended, for each pipe.
 ///
-/// It must be larger than the 64 KiB that a Linux pipe holds by default, so the
-/// last output of the shell always fits.
+/// Output that is already in the pipe at that time does not count.
 const MAX_LATE_OUTPUT: usize = 256 * 1024;
 const OUTPUT_CHUNK: usize = 8 * 1024;
 
@@ -121,7 +121,7 @@ async fn kill_child_tree(child: &mut Child) {
 /// the output of the command. Later output is from a background process: it is
 /// read and thrown away, because a closed pipe would end that process (SIGPIPE)
 /// and a full pipe would stop it.
-async fn read_output<R: AsyncRead + Unpin>(
+async fn read_output<R: AsyncRead + AsRawFd + Unpin>(
     mut pipe: R,
     mut shell: watch::Receiver<()>,
     answer: oneshot::Sender<Vec<u8>>,
@@ -138,7 +138,7 @@ async fn read_output<R: AsyncRead + Unpin>(
     }
 
     let deadline = Instant::now() + OUTPUT_GRACE;
-    let limit = output.len() + MAX_LATE_OUTPUT;
+    let limit = output.len() + unread_bytes(&pipe) + MAX_LATE_OUTPUT;
     while open && output.len() < limit {
         // The read comes before the deadline check, so it always takes the
         // output that is already in the pipe.
@@ -154,6 +154,18 @@ async fn read_output<R: AsyncRead + Unpin>(
     }
 }
 
+/// The output that is in the pipe now. The size of a pipe is not the same on
+/// every guest, and a command can change it.
+fn unread_bytes(pipe: &impl AsRawFd) -> usize {
+    let mut size: libc::c_int = 0;
+    let result = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD as _, &mut size) };
+    if result == 0 {
+        usize::try_from(size).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// Add what one read returned. False means that the pipe is closed.
 fn keep_output(read: std::io::Result<usize>, chunk: &[u8], output: &mut Vec<u8>) -> bool {
     let size = read.unwrap_or(0);
@@ -163,7 +175,7 @@ fn keep_output(read: std::io::Result<usize>, chunk: &[u8], output: &mut Vec<u8>)
 
 fn start_reader<R>(pipe: Option<R>, shell: &watch::Sender<()>) -> oneshot::Receiver<Vec<u8>>
 where
-    R: AsyncRead + Unpin + Send + 'static,
+    R: AsyncRead + AsRawFd + Unpin + Send + 'static,
 {
     let (answer, output) = oneshot::channel();
     if let Some(pipe) = pipe {
@@ -444,6 +456,26 @@ mod tests {
         assert!(res.ok);
         assert_eq!(res.stdout.len(), 5_060_003);
         assert!(res.stdout.ends_with("yend"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn answer_has_all_output_of_a_large_pipe() {
+        let (writer, reader) = tokio::net::unix::pipe::pipe().unwrap();
+        let size = 1024 * 1024;
+        let set = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, size) };
+        assert_eq!(set, size, "could not make the pipe larger");
+        let queued = 3 * MAX_LATE_OUTPUT;
+        writer.writable().await.unwrap();
+        assert_eq!(writer.try_write(&vec![b'x'; queued]).unwrap(), queued);
+
+        let (shell, _) = watch::channel(());
+        let output = start_reader(Some(reader), &shell);
+        drop(shell);
+
+        // The writer stays open, as with a background process.
+        assert_eq!(output.await.unwrap().len(), queued);
+        drop(writer);
     }
 
     #[cfg(target_os = "linux")]
