@@ -82,6 +82,17 @@ export async function resolveCelestoApiKey(
   return (await resolveCredentials(options))?.token;
 }
 
+/** Use the active API origin without requiring or forwarding credentials. */
+export async function resolvePublicBaseUrl(
+  config: ClientConfig,
+  options: CredentialResolutionOptions = {},
+): Promise<string | undefined> {
+  if (config.baseUrl !== undefined || nonEmpty(config.token) || nonEmpty(config.apiKey)) {
+    return config.baseUrl;
+  }
+  return (await resolveCredentials(options))?.baseUrl;
+}
+
 /** Resolve an API key while preserving explicit SDK configuration. */
 export async function resolveClientConfig(
   config: ClientConfig = {},

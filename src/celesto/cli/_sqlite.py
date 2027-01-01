@@ -81,6 +81,8 @@ class SQLiteStateManager:
         self.db_path = db_path
         self._enable_wal()
         self._init_schema()
+        # Managers can use different runtime directories for the same inventory.
+        self.operation_lock_dir = self.db_path.parent / "locks"
         logger.info("SQLiteStateManager initialized with database: %s", db_path)
 
     def close(self) -> None:

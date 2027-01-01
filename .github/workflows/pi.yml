@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     defaults:
       run:
         working-directory: pi

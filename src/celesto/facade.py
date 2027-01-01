@@ -1837,7 +1837,8 @@ class Celesto:
             return self.resume()
 
         self._info = self._sdk.start(self._vm_id, boot_timeout=boot_timeout)
-        self._reset_runtime_state(close_ssh=False)
+        # A cold boot can rotate the host key even when the endpoint is unchanged.
+        self._reset_runtime_state()
         logger.info("VM %s started", self._vm_id)
 
         # Inject environment variables after boot if configured.
@@ -2679,7 +2680,9 @@ class Celesto:
                 "Cannot build SSH command: the computer has no network configuration",
                 {"vm_id": self._vm_id},
             )
-        self._sdk.ensure_network_connectivity(self._info)
+        self._sdk.ensure_network_connectivity(
+            self._info, recovery_command=f"celesto computer ssh {self._vm_id}"
+        )
 
         # Reuse shared endpoint selection (prefers localhost forward, falls
         # back to guest IP).
@@ -2775,7 +2778,10 @@ class Celesto:
         if host_port is not None and (host_port < 1 or host_port > 65535):
             raise ValueError("host_port must be 1-65535")
 
-        self._sdk.ensure_network_connectivity(self._info)
+        mapping = f"{host_port}:{guest_port}" if host_port else str(guest_port)
+        self._sdk.ensure_network_connectivity(
+            self._info, recovery_command=f"celesto computer port expose {self._vm_id} {mapping}"
+        )
 
         requested_port = host_port
         if host_port is None:
@@ -3144,7 +3150,8 @@ class Celesto:
             return self
 
         self._info = await self._sdk.async_start(self._vm_id, boot_timeout=boot_timeout)
-        self._reset_runtime_state(close_ssh=False)
+        # A cold boot can rotate the host key even when the endpoint is unchanged.
+        self._reset_runtime_state()
 
         env_vars = self._info.config.env_vars
         if env_vars:
@@ -3698,7 +3705,11 @@ modprobe 9pnet_virtio""".strip()
 
     def _refresh_info(self) -> None:
         """Refresh the cached VMInfo from the state store."""
-        self._info = self._sdk.get(self._vm_id)
+        info = self._sdk.get(self._vm_id)
+        # Another handle may have restarted this VM at the same SSH endpoint.
+        if getattr(self, "_ssh", None) is not None and info.pid != self._info.pid:
+            self._reset_runtime_state()
+        self._info = info
 
     def _ssh_endpoint(self) -> tuple[str, int]:
         """Return the preferred host/port endpoint for guest SSH.
@@ -3819,7 +3830,7 @@ modprobe 9pnet_virtio""".strip()
                 return False
 
             attempts_left = len(attempts) - index
-            endpoint_timeout = max(0.5, remaining / attempts_left)
+            endpoint_timeout = min(remaining, max(0.5, remaining / attempts_left))
             client = self._ssh
             if (
                 client is None
@@ -3926,7 +3937,10 @@ modprobe 9pnet_virtio""".strip()
 
     def _wait_for_ssh_over_network(self, timeout: float, *, as_control: bool = False) -> None:
         """Wait for SSH across available network endpoints."""
-        self._sdk.ensure_network_connectivity(self._info)
+        deadline = time.monotonic() + timeout
+        self._sdk.ensure_network_connectivity(
+            self._info, timeout=timeout, recovery_command=f"celesto computer ssh {self._vm_id}"
+        )
         self._ensure_qemu_slirp_ssh_hostfwd()
         endpoints = self._ssh_endpoints()
 
@@ -3968,7 +3982,6 @@ modprobe 9pnet_virtio""".strip()
                 pass  # Key doesn't exist or can't be created — skip silently
 
         errors: list[str] = []
-        deadline = time.monotonic() + timeout
         if self._attempt_ssh_candidates(
             attempts,
             deadline=deadline,

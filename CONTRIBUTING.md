@@ -137,6 +137,20 @@ retains the compressed candidate, SHA-256 manifest, and source provenance for
 three days. These runs do not validate a published image release; the explicit
 `policy_release_validation` workflow mode continues to use published assets.
 
+### Guest agent and published images
+
+1. Build the candidate with [Build Published Images](.github/workflows/build-published-images.yml)
+   and validate it with [Smoke Published Images](.github/workflows/smoke-published-images.yml).
+1. Update `IMAGES_RELEASE_TAG` and the rootfs SHA-256 pins in
+   [the image catalog](src/celesto/images/published.py). Update the separate
+   `_GUEST_AGENT_RELEASE_SHA256` pins in [the image builder](src/celesto/images/builder.py)
+   from the `celesto-guest-agent-linux-<arch>.sha256` release assets.
+1. Verify both installation paths. A source checkout can build the local
+   guest agent via `uv run celesto`. An installed `uv tool` copy downloads
+   the standalone binary. Run the [focused image tests](tests/images/) as well.
+1. After validation, tag the package release with `v<version>` or
+   `celesto-v<version>`. The tag publishes the Python package and dashboard.
+
 ## Pull Request Guidelines
 
 - Keep PRs focused and small enough to review.

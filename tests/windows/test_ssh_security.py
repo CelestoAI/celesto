@@ -11,10 +11,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, cast
+from unittest.mock import AsyncMock, Mock
 
 import paramiko
 import pytest
 from paramiko.common import AUTH_SUCCESSFUL, OPEN_SUCCEEDED
+from paramiko.sftp import SFTP_FAILURE, SFTP_NO_SUCH_FILE
 
 from celesto import Celesto
 from celesto.exceptions import CelestoError, OperationTimeoutError
@@ -129,7 +131,7 @@ class DownloadPeer(paramiko.SFTPServerInterface):
 
     def stat(self, path: str) -> paramiko.SFTPAttributes | int:
         if path == "/missing":
-            return paramiko.SFTP_NO_SUCH_FILE
+            return SFTP_NO_SUCH_FILE
         attrs = paramiko.SFTPAttributes()
         if path != "/unknown-size":
             attrs.st_size = 4 if path == "/growing" else len(self.content(path))
@@ -145,13 +147,13 @@ class DownloadPeer(paramiko.SFTPServerInterface):
         self, path: str, flags: int, attr: paramiko.SFTPAttributes
     ) -> paramiko.SFTPHandle | int:
         if path == "/missing":
-            return paramiko.SFTP_NO_SUCH_FILE
+            return SFTP_NO_SUCH_FILE
         content = self.content(path)
 
         class File(paramiko.SFTPHandle):
             def read(self, offset: int, length: int) -> bytes | int:
                 if path == "/interrupted" and offset >= 32768:
-                    return paramiko.SFTP_FAILURE
+                    return SFTP_FAILURE
                 return content[offset : offset + length]
 
         return File(flags)
@@ -262,6 +264,7 @@ def test_successful_sftp_download_preserves_destination_semantics(
     if kind != "new":
         assert target.stat().st_mode & 0o777 == 0o640
         after = target.stat()
+        assert before is not None
         assert (after.st_ino, after.st_uid, after.st_gid) == (
             before.st_ino,
             before.st_uid,
@@ -619,5 +622,58 @@ def test_managed_vm_waits_for_delayed_boot_identity(
             assert authenticated == ["root"]
         finally:
             timer.join()
+            if vm._ssh is not None:
+                vm._ssh.close()
+
+
+@pytest.mark.parametrize("start_mode", ["sync", "async", "external", "same_boot"])
+@pytest.mark.asyncio
+async def test_refresh_accepts_new_console_key_only_after_restart(
+    tmp_path: Path, start_mode: str
+) -> None:
+    """The endpoint can stay the same across boots. Within a boot, its pin must not change."""
+    vm = _managed_vm(tmp_path)
+    console = tmp_path / f"{vm.vm_id}.log"
+    old = paramiko.RSAKey.generate(1024)
+    console.write_text(f"CELESTO_SSH_HOST_KEY {old.get_name()} {old.get_base64()}\n")
+    config = SimpleNamespace(guest_os=GuestOS.ALPINE, env_vars={}, workspace_mounts=[])
+    previous = SimpleNamespace(status=VMState.RUNNING, config=config, pid=100)
+    running = SimpleNamespace(status=VMState.RUNNING, config=config, pid=200)
+    stopped = SimpleNamespace(status=VMState.STOPPED, config=config, pid=None)
+    # Local starts must discard the pin themselves, without a preceding PID refresh.
+    vm._info = cast(VMInfo, stopped if start_mode in {"sync", "async"} else previous)
+    vm._sdk = cast(
+        CelestoManager,
+        SimpleNamespace(
+            data_dir=tmp_path,
+            get=Mock(return_value=previous if start_mode == "same_boot" else running),
+            start=Mock(return_value=running),
+            async_start=AsyncMock(return_value=running),
+        ),
+    )
+    with ssh_peer(tmp_path) as (port, known, authenticated):
+        vm._ssh_key_path = None
+        vm._ssh = vm._new_ssh_client(host="127.0.0.1", port=port)
+        vm._control_channel = vm._ssh
+        key = " ".join(known.read_text().split()[1:])
+        console.write_text(f"CELESTO_SSH_HOST_KEY {key}\n")
+        if start_mode == "async":
+            await vm.async_start()
+        elif start_mode == "sync":
+            vm.start()
+        else:
+            vm.refresh()
+        try:
+            errors: list[str] = []
+            connected = vm._attempt_ssh_candidates(
+                [("127.0.0.1", port, None)], deadline=time.monotonic() + 2, errors=errors
+            )
+            if start_mode == "same_boot":
+                assert not connected
+                assert not authenticated
+            else:
+                assert connected, errors
+                assert authenticated == ["root"]
+        finally:
             if vm._ssh is not None:
                 vm._ssh.close()

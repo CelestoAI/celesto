@@ -34,7 +34,13 @@ from celesto.runtime.boot_profiles import KernelBootProfile
 def _ok_subprocess_run(
     cmd: list[str], *args: object, **kwargs: object
 ) -> subprocess.CompletedProcess[str]:
+    image_id = "sha256:" + "a" * 64
+    if cmd[:2] == ["docker", "build"]:
+        assert "-t" not in cmd
+        Path(cmd[cmd.index("--iidfile") + 1]).write_text(image_id + "\n")
     if cmd[:2] == ["docker", "create"]:
+        # The shared tag may already point at another same-name build.
+        assert cmd[2] == image_id
         return subprocess.CompletedProcess(cmd, 0, stdout="container-id\n", stderr="")
     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -561,12 +567,13 @@ class TestBrowserImageBuilder:
 
         mock_do_build.side_effect = _fake_do_build
 
-        builder.build_browser_rootfs("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test")
-        builder.build_browser_rootfs("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test")
-        builder.build_browser_rootfs(
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test",
-            kernel_profile=KernelBootProfile.QEMU_DESKTOP_INITRAMFS,
-        )
+        with patch.object(builder, "_download_kernel"):
+            builder.build_browser_rootfs("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test")
+            builder.build_browser_rootfs("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test")
+            builder.build_browser_rootfs(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test",
+                kernel_profile=KernelBootProfile.QEMU_DESKTOP_INITRAMFS,
+            )
 
         assert mock_do_build.call_count == 2
 
@@ -630,8 +637,8 @@ class TestBrowserImageBuilder:
         def _subprocess_side_effect(
             cmd: list[str], *args: object, **kwargs: object
         ) -> subprocess.CompletedProcess[str]:
-            if cmd[:2] == ["docker", "create"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout="container-id\n", stderr="")
+            if cmd[:2] in (["docker", "build"], ["docker", "create"]):
+                return _ok_subprocess_run(cmd, *args, **kwargs)
 
             if cmd[:2] == ["docker", "export"]:
                 tar_index = cmd.index("-o") + 1
@@ -702,8 +709,8 @@ class TestBrowserImageBuilder:
         def _subprocess_side_effect(
             cmd: list[str], *args: object, **kwargs: object
         ) -> subprocess.CompletedProcess[str]:
-            if cmd[:2] == ["docker", "create"]:
-                return subprocess.CompletedProcess(cmd, 0, stdout="container-id\n", stderr="")
+            if cmd[:2] in (["docker", "build"], ["docker", "create"]):
+                return _ok_subprocess_run(cmd, *args, **kwargs)
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         def _run_command_side_effect(
@@ -848,8 +855,10 @@ class TestFingerprintWithContent:
     "recipe",
     ["build_alpine_ssh", "build_alpine_ssh_key", "build_debian_ssh_key", "build_browser_rootfs"],
 )
+@pytest.mark.parametrize("layout", ["legacy", "new", "same-url"])
+@pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
 def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
-    recipe: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    recipe: str, layout: str, machine: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Legacy recipe builders must not overwrite a saved VM's kernel either."""
     import hashlib
@@ -861,6 +870,10 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
     monkeypatch.setattr(
         builder_mod, "_guest_agent_binary", lambda *args: _fake_guest_agent_binary(tmp_path)
     )
+    monkeypatch.setattr(builder, "_host_arch_key", lambda: machine)
+    arch: published.Arch = "amd64" if machine == "x86_64" else "arm64"
+    legacy = layout == "legacy"
+    old_tag = "kernels-2026.11.24.0" if arch == "amd64" else "kernels-arm64-2026.10.29.0"
     content = b"before"
     fail_build = False
 
@@ -881,8 +894,14 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
         builder._write_fingerprint(image_dir, kwargs["fingerprint_data"])
 
     monkeypatch.setattr(builder, "_do_build", build)
-    paths = []
-    for content in (b"before", b"after"):
+    paths: list[Path] = []
+    download = tmp_path / "download"
+    monkeypatch.setattr(published, "ensure_base_kernel", lambda *a, **kw: download)
+    for tag, content in [(old_tag, b"before"), ("kernels-next", b"after")]:
+        download.write_bytes(content)
+        # Exercise a URL change on upgrade and a digest-only refresh thereafter.
+        release = "fixed" if layout == "same-url" else tag
+        prefix = f"https://github.com/CelestoAI/Celesto/releases/download/{release}"
         digest = hashlib.sha256(content).hexdigest()
         monkeypatch.setattr(
             published,
@@ -890,8 +909,8 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
             {
                 arch: published.BaseKernel(
                     arch=arch,
-                    elf_url="https://example.invalid/kernel.elf",
-                    image_url="https://example.invalid/kernel.image",
+                    elf_url=f"{prefix}/vmlinux-{arch}.elf",
+                    image_url=f"{prefix}/vmlinux-{arch}.image",
                     elf_sha256=digest,
                     image_sha256=digest,
                 )
@@ -903,15 +922,62 @@ def test_recipe_kernel_pin_upgrade_preserves_saved_vm_kernel(
             if recipe == "build_alpine_ssh"
             else ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey user@test",)
         )
-        paths.append(getattr(builder, recipe)(*args, name="upgrade-proof")[0])
+        kernel, rootfs = getattr(builder, recipe)(*args, name="upgrade-proof")
+        if not paths:
+            rootfs.write_bytes(b"saved VM data")
+            previous = tmp_path / "upgrade-proof" / "rootfs.ext4"
+            if legacy:
+                # Reproduce 0.1.16's flat on-disk layout.
+                rootfs.replace(previous)
+                (rootfs.parent / ".fingerprint").replace(previous.parent / ".fingerprint")
+            else:
+                previous = rootfs
+        paths.append(kernel)
+    assert previous.read_bytes() == b"saved VM data"
+    assert rootfs != previous
+    assert rootfs.read_bytes() == b"rootfs"
     assert paths[0] != paths[1]
     assert [path.read_bytes() for path in paths] == [b"before", b"after"]
+
+    rootfs.write_bytes(b"saved VM data")
+    with (
+        patch.object(builder, "check_docker", return_value=False),
+        patch("tempfile.TemporaryDirectory", side_effect=PermissionError("read-only cache")),
+    ):
+        assert getattr(builder, recipe)(*args, name="upgrade-proof") == (kernel, rootfs)
+
+    # Never share a writable Firecracker disk with a fresh QEMU recipe.
+    image_url = published.BASE_KERNELS[arch].image_url
+    _, other_disk = getattr(builder, recipe)(*args, name="upgrade-proof", kernel_url=image_url)
+    assert other_disk != rootfs
+    assert other_disk.read_bytes() == b"rootfs"
+    assert rootfs.read_bytes() == b"saved VM data"
 
     fail_build = True
     with pytest.raises(ImageError, match="rootfs build failed"):
         getattr(builder, recipe)(*args, name="upgrade-proof", rootfs_size_mb=2049)
     assert [path.read_bytes() for path in paths] == [b"before", b"after"]
-    assert (paths[0].parent / "rootfs.ext4").read_bytes() == b"rootfs"
+    assert rootfs.read_bytes() == b"saved VM data"
+
+
+@pytest.mark.parametrize("asset", ["amd64", "arm64", "github-ci-amd64"])
+@pytest.mark.parametrize("fmt", ["elf", "image"])
+def test_explicit_previous_kernel_rejects_bad_bytes(tmp_path: Path, asset: str, fmt: str) -> None:
+    tag = "kernels-arm64-2026.10.29.0" if asset == "arm64" else "kernels-2026.11.24.0"
+    url = f"https://github.com/CelestoAI/Celesto/releases/download/{tag}/vmlinux-{asset}.{fmt}"
+    builder = ImageBuilder(cache_dir=tmp_path)
+    dest, _ = builder._kernel_cache_inputs(tmp_path, url)
+    bad = tmp_path / "unchecked"
+    bad.write_bytes(b"wrong kernel")
+    with (
+        patch("celesto.images.published.ensure_base_kernel", return_value=bad) as fetch,
+        patch("urllib.request.urlopen", side_effect=AssertionError("unverified download")),
+        pytest.raises(ImageError, match="SHA-256 mismatch"),
+    ):
+        builder._download_kernel(url, dest)
+    assert fetch.call_args.kwargs["cache_dir"] == tmp_path
+    assert not dest.exists()
+    assert dest.name.startswith("vmlinux-")
 
 
 class TestDoBuildReplacesRootfsOnlyAfterSuccess:
@@ -925,14 +991,9 @@ class TestDoBuildReplacesRootfsOnlyAfterSuccess:
     """
 
     @staticmethod
-    def _build(builder: ImageBuilder, image_dir: Path) -> None:
-        def fake_run(
-            cmd: list[str], *args: object, **kwargs: object
-        ) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(cmd, 0, stdout="container-id\n", stderr="")
-
+    def _build(builder: ImageBuilder, image_dir: Path, *, preserve: bool = False) -> None:
         with (
-            patch("celesto.images.builder.subprocess.run", side_effect=fake_run),
+            patch("celesto.images.builder.subprocess.run", side_effect=_ok_subprocess_run),
             patch.object(ImageBuilder, "_loopfs_helper_path", return_value=None),
             patch(
                 "celesto.images.builder._guest_agent_binary",
@@ -949,6 +1010,7 @@ class TestDoBuildReplacesRootfsOnlyAfterSuccess:
                 rootfs_size_mb=8,
                 kernel_url="https://example.invalid/vmlinux",
                 fingerprint_data={"recipe": "new"},
+                preserve_existing_rootfs=preserve,
             )
 
     @staticmethod
@@ -961,6 +1023,25 @@ class TestDoBuildReplacesRootfsOnlyAfterSuccess:
     @staticmethod
     def _write_new_rootfs(_tar: Path, rootfs_path: Path, _size: int, _tmp: Path) -> None:
         rootfs_path.write_bytes(b"new")
+
+    def test_first_completed_recipe_disk_survives_a_second_builder(self, tmp_path: Path) -> None:
+        builder = ImageBuilder(cache_dir=tmp_path / "images")
+        image_dir = tmp_path / "recipe"
+        image_dir.mkdir()
+        disk = image_dir / "rootfs.ext4"
+        with (
+            patch.object(
+                ImageBuilder, "_create_ext4_with_docker", side_effect=self._write_new_rootfs
+            ),
+            patch.object(ImageBuilder, "_download_kernel"),
+            # Docker can produce a root-owned ext4 file on Linux.
+            patch.object(Path, "hardlink_to", side_effect=PermissionError("protected hardlinks")),
+        ):
+            self._build(builder, image_dir, preserve=True)
+            assert disk.read_bytes() == b"new"
+            disk.write_bytes(b"saved VM data")
+            self._build(builder, image_dir, preserve=True)
+        assert disk.read_bytes() == b"saved VM data"
 
     def test_ext4_failure(self, tmp_path: Path) -> None:
         builder, image_dir = self._cached_image(tmp_path)

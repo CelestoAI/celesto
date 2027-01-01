@@ -153,8 +153,18 @@ def test_create_snapshot_pauses_vm_and_persists_metadata(
         snapshot_path.write_text("vmstate")
         mem_path.write_text("memory")
 
-    with patch("celesto.runtime.firecracker.FirecrackerClient") as mock_client_cls:
+    network = smol_vm.get("vm001").network
+    assert network is not None
+    with (
+        patch("celesto.runtime.firecracker.FirecrackerClient") as mock_client_cls,
+        patch.object(smol_vm.network, "apply_network_policy") as refresh,
+    ):
+
+        def check_refresh() -> None:
+            refresh.assert_called_once_with(network.tap_device, None, guest_ip=network.guest_ip)
+
         mock_client = MagicMock()
+        mock_client.pause_vm.side_effect = check_refresh
         mock_client.create_snapshot.side_effect = _write_snapshot
         mock_client_cls.return_value = mock_client
 
@@ -678,11 +688,17 @@ def test_restore_firecracker_disk_snapshot_boots_fresh_without_loading_vmstate(
     mock_client.start_instance.assert_called_once()
 
 
-@pytest.mark.parametrize("mode", ["open", "off", "restricted"])
+@pytest.mark.parametrize("mode", [None, "open", "off", "restricted"])
 @pytest.mark.parametrize("backend", ["firecracker", "qemu"])
 def test_restore_policy_failure_prevents_guest_execution(
     smol_vm, sample_config, monkeypatch, mode, backend
 ):
+    monkeypatch.setattr(smol_vm.state, "_host_interface_names", set)
+    monkeypatch.setattr(smol_vm, "_local_ssh_port_is_available", lambda port: True)
+    monkeypatch.setattr(smol_vm, "_managed_disk_backing_sidecars", lambda disk: [])
+    monkeypatch.setattr("celesto.comm.select.host_supports_vsock", lambda: False)
+    monkeypatch.setattr("celesto.vm.snapshot_host_key", lambda path: None)
+    monkeypatch.setattr("celesto.vm.resolve_domains_to_ips", lambda domains: ["203.0.113.7"])
     monkeypatch.setattr(smol_vm, "_materialize_rootfs", lambda config: config)
     monkeypatch.setattr(
         smol_vm, "_find_qemu_img_binary", lambda: pytest.fail("Unit test invoked qemu-img")
@@ -690,7 +706,9 @@ def test_restore_policy_failure_prevents_guest_execution(
     monkeypatch.setattr("celesto.vm.sys.platform", "linux")
     monkeypatch.setattr("celesto.comm.select.platform.system", lambda: "Linux")
     settings = InternetSettings(
-        mode=mode, allowed_cidrs=["203.0.113.7"] if mode == "restricted" else []
+        mode=mode,
+        allowed_domains=("example.invalid",) if mode is None else ("*",),
+        allowed_cidrs=["203.0.113.7"] if mode == "restricted" else [],
     )
     config = sample_config.model_copy(
         update={
@@ -744,11 +762,16 @@ def test_restore_policy_failure_prevents_guest_execution(
         call = smol_vm.network.apply_network_policy.call_args
         assert call.args == (
             info.network.tap_device,
-            list(settings.allowed_cidrs) if mode != "open" else None,
+            list(settings.allowed_cidrs) if settings.has_explicit_restrictions else None,
         )
-        assert call.kwargs == (
-            {"guest_ip": info.network.guest_ip} if backend == "qemu" and mode != "open" else {}
-        )
+        allow_replies = backend == "qemu" or not settings.has_explicit_restrictions
+        assert call.kwargs == ({"guest_ip": info.network.guest_ip} if allow_replies else {})
+        if mode is None:
+            smol_vm.network.apply_egress_allowlist.assert_called_once_with(
+                info.network.tap_device, ["203.0.113.7"]
+            )
+        else:
+            smol_vm.network.apply_egress_allowlist.assert_not_called()
         assert smol_vm.state.get_ip_lease(info.vm_id) == (
             info.network.guest_ip,
             info.network.tap_device,

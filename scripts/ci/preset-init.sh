@@ -10,7 +10,7 @@
 #   1. mounts the essential virtual filesystems
 #   2. starts the vsock guest-agent control plane
 #   3. brings up loopback + eth0 (DHCP-style static IP from kernel cmdline)
-#   4. generates a lightweight SSH host key on first boot
+#   4. generates a fresh SSH host key on each cold boot
 #   5. injects the launching user's pubkey from the kernel cmdline param
 #      celesto.authorized_key_b64=<base64>
 #   6. starts sshd
@@ -209,17 +209,29 @@ fi
 
 # ── SSH host keys ────────────────────────────────────────────
 log_ts "ssh-hostkey-check-start"
-if ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
-    ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N "" -q 2>/dev/null
+# /run is tmpfs. Rotate on cold boot, even when the disk contains old keys.
+# Use the same identity for console pinning and sshd.
+HOSTKEY=/run/ssh_host_ed25519_key
+if grep -q ' /run tmpfs ' /proc/mounts &&
+    ssh-keygen -t ed25519 -f "$HOSTKEY" -N "" -q </dev/null &&
+    read -r KEY_TYPE KEY_DATA _ < "$HOSTKEY.pub" && [ -n "$KEY_DATA" ]; then
+    # -h adds to HostKey directives, including those in included files.
+    # Check the effective configuration before publishing the boot identity.
+    if ! SSHD_CONFIG=$(/usr/sbin/sshd -T -h "$HOSTKEY"); then
+        HOSTKEY=
+        echo "Celesto init: SSH disabled. Check the sshd configuration error above." >&2
+    elif HOSTKEYS=$(printf '%s\n' "$SSHD_CONFIG" | awk 'tolower($1) == "hostkey" {print $2}') &&
+        [ "$HOSTKEYS" = "$HOSTKEY" ]; then
+        echo "CELESTO_SSH_HOST_KEY $KEY_TYPE $KEY_DATA"
+    else
+        HOSTKEY=
+        echo "Celesto init: SSH disabled. Remove extra HostKey entries from sshd_config." >&2
+    fi
+else
+    HOSTKEY=
+    echo "Celesto init: SSH host key generation failed. SSH is disabled." >&2
 fi
 log_ts "ssh-hostkey-check-done"
-# Publish the public identity before accepting SSH connections.
-for HOSTKEY in /etc/ssh/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ecdsa_key.pub /etc/ssh/ssh_host_rsa_key.pub; do
-    if [ -s "$HOSTKEY" ]; then
-        awk '{print "CELESTO_SSH_HOST_KEY " $1 " " $2; exit}' "$HOSTKEY"
-        break
-    fi
-done
 
 # ── Pubkey injection from kernel cmdline ─────────────────────
 # Format: celesto.authorized_key_b64=<base64-of-the-pubkey-line>. The legacy
@@ -269,11 +281,13 @@ else
     log_ts "clock-sync-disabled"
 fi
 
-log_ts "sshd-start"
-/usr/sbin/sshd -e &
-log_ts "sshd-invoked"
+if [ -n "$HOSTKEY" ]; then
+    log_ts "sshd-start"
+    /usr/sbin/sshd -e -h "$HOSTKEY" &
+    log_ts "sshd-invoked"
+fi
 
-echo "Celesto init complete: IP=${GUEST_IP}, SSH listening on port 22"
+echo "Celesto init complete: IP=${GUEST_IP}"
 log_ts "init-complete"
 
 # ── Keep PID 1 alive ────────────────────────────────────────

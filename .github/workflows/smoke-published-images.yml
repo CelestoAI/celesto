@@ -19,8 +19,7 @@
 #   - Waits for sshd, then logs in and asserts the vsock guest agent is
 #     baked in and running.
 #
-# accel note: GH-hosted x86 runners expose /dev/kvm; the arm64 runners do
-# not always. We use KVM when /dev/kvm is present and fall back to TCG
+# Use KVM when /dev/kvm is present and fall back to TCG
 # (software emulation) otherwise, with a longer readiness budget. macOS
 # HVF can't be exercised in CI (no nested virt on hosted macOS runners).
 
@@ -64,7 +63,7 @@ jobs:
         arch: [amd64, arm64]
         rootfs: [ubuntu, linux-desktop]
         os: [ubuntu]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'celesto-large' }}
     timeout-minutes: 20
 
     steps:
@@ -79,7 +78,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
               qemu-system-x86 qemu-system-arm qemu-utils \
               zstd openssh-client
-          # KVM access — GH runners ship /dev/kvm but the runner user isn't
+          # When KVM is available, the runner user is not
           # always in the kvm group. Add it; sudo on the qemu invocation also
           # works as a fallback.
           sudo usermod -a -G kvm $USER || true

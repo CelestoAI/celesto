@@ -1,1 +1,0 @@
-../../../.agents/skills/cli-docs-guidelines/SKILL.md

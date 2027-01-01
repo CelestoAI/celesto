@@ -1,1 +1,0 @@
-../../../.agents/skills/readme-guidelines/SKILL.md

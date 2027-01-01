@@ -60,7 +60,8 @@ class MemoryStateManager:
         if data_dir is None:
             raise ValueError("data_dir is required for secure resource locks")
         self._lock = threading.RLock()
-        self._lock_dir = data_dir / "locks" / "resources"
+        self.operation_lock_dir = data_dir / "locks"
+        self._lock_dir = self.operation_lock_dir / "resources"
         self._claims: dict[tuple[str, str], BinaryIO] = {}
         self._vms: dict[str, VMInfo] = {}
         self._ip_leases: dict[str, tuple[str, str]] = {}

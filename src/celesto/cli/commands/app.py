@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.metadata
+import re
 import shlex
+from datetime import date
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,7 +67,18 @@ def _before_command(*, json_output: bool = False, skip_update_notice: bool = Fal
         feature = "image"
     elif noun in {"setup", "doctor", "bridge"}:
         feature = "setup"
-    elif noun in {"auth", "ci", "update", "completion", "config", "server", "ui"}:
+    elif noun in {
+        "auth",
+        "bazel",
+        "billing",
+        "ci",
+        "update",
+        "completion",
+        "config",
+        "server",
+        "t3",
+        "ui",
+    }:
         return
     else:
         feature = "setup"
@@ -131,7 +144,7 @@ def computer_provider_options(function: Any, *, cloud_supported: bool = True) ->
         if local and cloud:
             raise click.UsageError("Choose either --local or --cloud, not both.")
         if cloud and not cloud_supported:
-            action = click.get_current_context().info_name
+            action = click.get_current_context().info_name or ""
             guidance = {
                 "open": "Open the computer",
                 "logs": "View the computer's logs",
@@ -186,17 +199,17 @@ def cli(ctx: click.Context) -> int | None:
     return None
 
 
-@cli.result_callback()  # type: ignore[misc]
-@click.pass_context  # type: ignore[misc]
-def _record_cli_result(ctx: click.Context, result: Any, **_kwargs: Any) -> Any:
+@cli.result_callback()
+@click.pass_context
+def _record_cli_result(ctx: click.Context, /, result: Any, **_kwargs: Any) -> Any:
     feature = (ctx.obj or {}).get("_telemetry_feature")
     if feature is not None and (result is None or result == 0):
         _telemetry.record_success("cli", feature)
     return result
 
 
-@cli.group(context_settings=CONTEXT_SETTINGS, invoke_without_command=True)  # type: ignore[misc]
-@click.pass_context  # type: ignore[misc]
+@cli.group(context_settings=CONTEXT_SETTINGS, invoke_without_command=True)
+@click.pass_context
 def config(ctx: click.Context) -> None:
     """View and change Celesto settings."""
     if ctx.invoked_subcommand is None:
@@ -204,8 +217,8 @@ def config(ctx: click.Context) -> None:
         click.echo(f"telemetry: {'on' if enabled else 'off'} ({source})")
 
 
-@config.group("telemetry", context_settings=CONTEXT_SETTINGS, invoke_without_command=True)  # type: ignore[misc]
-@click.pass_context  # type: ignore[misc]
+@config.group("telemetry", context_settings=CONTEXT_SETTINGS, invoke_without_command=True)
+@click.pass_context
 def telemetry_config(ctx: click.Context) -> None:
     """View or change local usage telemetry."""
     if ctx.invoked_subcommand is None:
@@ -213,7 +226,7 @@ def telemetry_config(ctx: click.Context) -> None:
         click.echo(f"Telemetry is {'on' if enabled else 'off'} ({source}).")
 
 
-@telemetry_config.command("on")  # type: ignore[misc]
+@telemetry_config.command("on")
 def telemetry_on() -> None:
     """Allow local usage telemetry after its first-use notice."""
     try:
@@ -230,7 +243,7 @@ def telemetry_on() -> None:
         click.echo(f"Telemetry preference is on, but {source} keeps it off.")
 
 
-@telemetry_config.command("off")  # type: ignore[misc]
+@telemetry_config.command("off")
 def telemetry_off() -> None:
     """Stop sending local usage telemetry."""
     try:
@@ -285,8 +298,156 @@ def auth_logout(json_output: bool) -> Any:
 
 
 @cli.group(context_settings=CONTEXT_SETTINGS)
+def bazel() -> None:
+    """Read your organization's Celesto Bazel cache from this machine."""
+
+
+@bazel.command("setup")
+@click.option(
+    "--repo",
+    "repository",
+    default=None,
+    metavar="OWNER/REPO",
+    help="GitHub repository whose cache to read. Defaults to the git remote.",
+)
+@click.option(
+    "--write",
+    is_flag=True,
+    help="Save the lines to user.bazelrc in the workspace instead of printing them.",
+)
+@click.option(
+    "--file",
+    default=None,
+    metavar="PATH",
+    help="With --write, the file to save the lines to.",
+)
+@json_option
+def bazel_setup(repository: str | None, write: bool, file: str | None, json_output: bool) -> Any:
+    """Print, or save, the .bazelrc lines that use the cache."""
+    _before_command(json_output=json_output)
+    if file is not None and not write:
+        raise click.UsageError("--file needs --write.")
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_setup(
+        repository=repository, write=write, file=file, json_output=json_output
+    )
+
+
+@bazel.command("credential-helper")
+@click.argument("action")
+def bazel_credential_helper(action: str) -> Any:
+    """Give Bazel a cache token (Bazel runs this; see 'celesto bazel setup')."""
+    from celesto.cli import bazel as handlers
+
+    return handlers.run_credential_helper(action)
+
+
+@cli.group(context_settings=CONTEXT_SETTINGS)
+def t3() -> None:
+    """Run T3 Code chats on cloud computers."""
+
+
+@t3.command("hub")
+@click.argument("computer_id", metavar="[COMPUTER]", required=False)
+@click.option(
+    "--env",
+    "env_names",
+    metavar="NAME",
+    multiple=True,
+    help="Copy this variable, such as ANTHROPIC_API_KEY, from your terminal to every chat.",
+)
+@click.option(
+    "--size",
+    "size_id",
+    default=None,
+    help="Size of each chat's computer, such as standard; omitted uses the account default.",
+)
+@click.option(
+    "--idle-minutes",
+    type=click.IntRange(1, 1440),
+    default=None,
+    help="Stop a chat's computer after this long without work (default 10).",
+)
+@click.option(
+    "--max-running",
+    type=click.IntRange(1, 100),
+    default=None,
+    help="Most chat computers to run at once (default 5).",
+)
+@json_option
+def t3_hub(
+    computer_id: str | None,
+    env_names: tuple[str, ...],
+    size_id: str | None,
+    idle_minutes: int | None,
+    max_running: int | None,
+    json_output: bool,
+) -> int:
+    """Run a T3 Code hub that gives every chat its own cloud computer.
+
+    Sets up a small computer for the hub and prints a link to pair with it.
+    Name an existing hub's COMPUTER to update it and pair another device.
+    """
+    _before_command(json_output=json_output)
+    from celesto.cli.t3_hub import run_hub
+
+    return run_hub(
+        computer_id=computer_id,
+        env_names=env_names,
+        size_id=size_id,
+        idle_minutes=idle_minutes,
+        max_running=max_running,
+        json_output=json_output,
+    )
+
+
+@t3.command("hub-serve", hidden=True)
+def t3_hub_serve() -> int:
+    """Serve the hub (the hub's computer runs this)."""
+    from celesto.cli.t3_hub import run_hub_serve
+
+    return run_hub_serve()
+
+
+@cli.group(context_settings=CONTEXT_SETTINGS)
+def billing() -> None:
+    """Check prepaid credit, rates and automatic purchases."""
+
+
+@billing.command("balance")
+@json_option
+def billing_balance(json_output: bool) -> int:
+    """Show remaining prepaid credit after recorded usage."""
+    _before_command(json_output=json_output)
+    from celesto.cli.billing import run
+
+    return run("balance", json_output=json_output)
+
+
+@billing.command("rates")
+@json_option
+def billing_rates(json_output: bool) -> int:
+    """List current hourly USD rates by size."""
+    _before_command(json_output=json_output)
+    from celesto.cli.billing import run
+
+    return run("rates", json_output=json_output)
+
+
+@billing.command("auto-topup")
+@json_option
+def billing_auto_topup(json_output: bool) -> int:
+    """Show automatic top-up settings and this month's automatic purchases."""
+    _before_command(json_output=json_output)
+    from celesto.cli.billing import run
+
+    return run("auto-topup", json_output=json_output)
+
+
+@cli.group(context_settings=CONTEXT_SETTINGS)
 def ci() -> None:
-    """See your Celesto CI jobs, their logs, and the machine sizes they run on."""
+    """See your Celesto CI jobs, their logs, machine sizes and billed usage."""
 
 
 def _at_most(limit: int) -> Any:
@@ -362,7 +523,7 @@ def ci_jobs_list(
 @click.argument("job_id", type=int)
 @json_option
 def ci_jobs_show(job_id: int, json_output: bool) -> Any:
-    """Show one CI job's status, repository, machine and GitHub link."""
+    """Show one CI job's status, repository, machine, peak memory and GitHub link."""
     _before_command(json_output=json_output)
     from celesto.cli import ci as handlers
 
@@ -379,6 +540,49 @@ def ci_logs(job_id: int, step: int | None, json_output: bool) -> Any:
     from celesto.cli import ci as handlers
 
     return handlers.run_logs(job_id=job_id, step=step, json_output=json_output)
+
+
+def _utc_day(_ctx: click.Context, _param: click.Parameter, value: str | None) -> date | None:
+    """A UTC calendar day written as YYYY-MM-DD."""
+    if value is None:
+        return None
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return date.fromisoformat(value)
+    except ValueError:
+        pass
+    raise click.BadParameter("use a date as YYYY-MM-DD, for example 2026-12-01.")
+
+
+@ci.command("usage")
+@click.option(
+    "--from",
+    "from_day",
+    default=None,
+    callback=_utc_day,
+    metavar="YYYY-MM-DD",
+    help="First UTC day. Default: the first of the --to month.",
+)
+@click.option(
+    "--to",
+    "to_day",
+    default=None,
+    callback=_utc_day,
+    metavar="YYYY-MM-DD",
+    help="Last UTC day, included. Default: today, or 91 days after --from if that is earlier.",
+)
+@json_option
+def ci_usage(from_day: date | None, to_day: date | None, json_output: bool) -> Any:
+    """Show billed CI runtime and its estimated cost, by repository.
+
+    Covers this UTC month so far unless you pass --from or --to; a range covers
+    at most 92 days, both ends included. Runners are billed only while they run
+    a job.
+    """
+    _before_command(json_output=json_output)
+    from celesto.cli import ci as handlers
+
+    return handlers.run_usage(from_day=from_day, to_day=to_day, json_output=json_output)
 
 
 @ci.group("runners", context_settings=CONTEXT_SETTINGS)
@@ -567,6 +771,7 @@ def sandbox_create(
             _ns(
                 computer_action="create",
                 provider="cloud",
+                cloud_recovery=cloud_recovery,
                 size_id=size_id,
                 template_id=template_id,
                 template_version=template_version,

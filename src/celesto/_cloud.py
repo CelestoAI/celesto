@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from datetime import UTC
+from email.utils import parsedate_to_datetime
+from threading import Event
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
 
@@ -102,6 +106,53 @@ _CONNECTION_TIMEOUT = 30.0
 _DEFAULT_CLOUD_BASE_URL = "https://api.celesto.ai"
 
 
+def _retry_after_seconds(value: str | None) -> float:
+    if not value:
+        return 0
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+        # HTTP asctime dates omit the zone but still represent UTC.
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        return max(0, date.timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        return 0
+
+
+def _resolve_cloud_connection(
+    api_key: str | None = None, base_url: str = _DEFAULT_CLOUD_BASE_URL
+) -> tuple[str | None, str]:
+    """Resolve the active API origin even for public requests that need no key."""
+    key = api_key if api_key is not None else os.environ.get("CELESTO_API_KEY")
+    if not isinstance(key, str) or not key.strip():
+        from celesto.cli._credentials import read_credentials
+
+        stored = read_credentials()
+        if stored and isinstance(stored["api_key"], str) and isinstance(stored["base_url"], str):
+            key = stored["api_key"]
+            if base_url == _DEFAULT_CLOUD_BASE_URL and stored["base_url"]:
+                base_url = stored["base_url"]
+        else:
+            key = None
+
+    url = urlsplit(base_url)
+    local_http = url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+    if (
+        not url.hostname
+        or (url.scheme != "https" and not local_http)
+        or url.username
+        or url.password
+        or url.query
+        or url.fragment
+        or url.path not in ("", "/")
+    ):
+        raise ValueError("base_url must be an HTTPS origin without /v1; HTTP is allowed locally.")
+    return key, base_url.rstrip("/")
+
+
 class _CloudComputer:
     def __init__(
         self,
@@ -110,6 +161,8 @@ class _CloudComputer:
         base_url: str = _DEFAULT_CLOUD_BASE_URL,
         organization_id: str | None = None,
         startup_timeout: float = 120,
+        capacity_retry_timeout: float = 30,
+        create_cancel_event: Event | None = None,
         cleanup_timeout: float = 120,
         size_id: str | None = None,
         network_policy: dict[str, Literal["open", "off"]] | None = None,
@@ -121,36 +174,11 @@ class _CloudComputer:
         template_version: str | None = None,
         external_volume_enabled: bool = False,
     ) -> None:
-        key = api_key if api_key is not None else os.environ.get("CELESTO_API_KEY")
-        if not isinstance(key, str) or not key.strip():
-            from celesto.cli._credentials import read_credentials
-
-            stored = read_credentials()
-            if stored:
-                key = stored["api_key"]
-                # Only substitute the stored base_url when the caller left
-                # base_url at its default; an explicit base_url (including an
-                # explicit production URL) always wins.
-                if base_url == _DEFAULT_CLOUD_BASE_URL and stored.get("base_url"):
-                    base_url = stored["base_url"]
-        if not isinstance(key, str) or not key.strip():
+        key, base_url = _resolve_cloud_connection(api_key, base_url)
+        if not key or not key.strip():
             raise ValueError(
                 "Set CELESTO_API_KEY, pass api_key=, or run "
                 "'celesto auth login' to use a cloud computer."
-            )
-        url = urlsplit(base_url)
-        local_http = url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
-        if (
-            not url.hostname
-            or (url.scheme != "https" and not local_http)
-            or url.username
-            or url.password
-            or url.query
-            or url.fragment
-            or url.path not in ("", "/")
-        ):
-            raise ValueError(
-                "base_url must be an HTTPS origin without /v1; HTTP is allowed locally."
             )
         for name, value in (
             ("startup_timeout", startup_timeout),
@@ -163,8 +191,20 @@ class _CloudComputer:
                 or value <= 0
             ):
                 raise ValueError(f"{name} must be a positive, finite number of seconds.")
+        if (
+            isinstance(capacity_retry_timeout, bool)
+            or not isinstance(capacity_retry_timeout, (int, float))
+            or not math.isfinite(capacity_retry_timeout)
+            or capacity_retry_timeout < 0
+        ):
+            raise ValueError(
+                "Set capacity_retry_timeout to a nonnegative, finite number of seconds. "
+                "Use 0 to disable retries."
+            )
+        self._capacity_retry_timeout = capacity_retry_timeout
+        self._create_cancel_event = create_cancel_event
         self._client = AuthenticatedClient(
-            base_url=base_url.rstrip("/"),
+            base_url=base_url,
             token=key,
             timeout=httpx.Timeout(30),
             raise_on_unexpected_status=True,
@@ -225,6 +265,8 @@ class _CloudComputer:
             request_id = self._request_id(response.headers)
             if response_context is not None:
                 response_context["request_id"] = request_id
+                if operation == "create":
+                    response_context["retry_after"] = response.headers.get("retry-after")
             if response.status_code >= 400:
                 # Capture HTTP errors before a generated error-body parser can
                 # fail and hide their status. Never retain raw request/response.
@@ -611,7 +653,11 @@ class _CloudComputer:
             "unknown" if status_code >= 500 and mutating else "none"
         )
         action: Literal["fix_and_retry", "inspect", "ask_human"] = "fix_and_retry"
-        if status_code >= 500:
+        if operation == "create" and status_code == 503 and raw_code == "capacity_unavailable":
+            recognized_code = "capacity_unavailable"
+            side_effects = "none"
+            recovery = "No host has room for this size right now. Try again shortly."
+        elif status_code >= 500:
             action = "inspect" if mutating else "ask_human"
             recovery = (
                 "The operation may have succeeded; inspect your computers in the cloud "
@@ -647,24 +693,84 @@ class _CloudComputer:
             retrieve.sync_detailed, ComputerResponse, operation="get", computer_id=self.vm_id
         )
 
-    def start(self) -> None:
-        # Exactly one create request. Never retry a potentially billable allocation.
-        computer = self._call(
-            create.sync_detailed,
-            ComputerResponse,
+    def _create(self, client: httpx.Client, started: float) -> ComputerResponse:
+        key = uuid.uuid4().hex
+        origin = client_origin.get()
+        cancel = self._create_cancel_event
+        startup_deadline = started + self._startup_timeout
+        retry_deadline = None
+        last_refusal = None
+        backoff = 1.0
+        while cancel is None or not cancel.is_set():
+            # Client setup counts toward startup, but retries start at the first POST.
+            now = time.monotonic()
+            if retry_deadline is None:
+                retry_deadline = min(startup_deadline, now + self._capacity_retry_timeout)
+            if last_refusal is not None and now >= retry_deadline:
+                raise last_refusal
+            remaining = startup_deadline - now
+            if remaining <= 0:
+                raise CloudOperationError(
+                    "The startup deadline expired before the create request was sent. "
+                    "Try again with a longer startup_timeout.",
+                    code="cloud_operation_timeout",
+                    operation="create",
+                    recovery_action="fix_and_retry",
+                    side_effects="none",
+                )
+            context: dict[str, str | None] = {}
+            client.timeout = httpx.Timeout(min(30, remaining))
+            try:
+                return self._call(
+                    create.sync_detailed,
+                    ComputerResponse,
+                    operation="create",
+                    body=self._body,
+                    idempotency_key=key,
+                    x_celesto_client=origin,
+                    response_context=context,
+                )
+            except CloudAPIError as error:
+                # Only this rejection is known to precede allocation.
+                if error.status_code != 503 or error.code != "capacity_unavailable":
+                    raise
+                delay = max(
+                    random.uniform(backoff / 2, backoff),
+                    _retry_after_seconds(context.get("retry_after")),
+                )
+                if time.monotonic() + delay >= retry_deadline:
+                    raise
+                last_refusal = error
+            if cancel is None:
+                time.sleep(delay)
+            elif cancel.wait(delay):
+                break
+            backoff = min(8, backoff * 2)
+        raise CloudOperationError(
+            "Computer creation was cancelled. Create a new CloudComputer to try again.",
+            code="cloud_create_cancelled",
             operation="create",
-            body=self._body,
-            idempotency_key=uuid.uuid4().hex,
-            # Lets the backend record whether the SDK or the CLI made it.
-            x_celesto_client=client_origin.get(),
+            recovery_action="fix_and_retry",
+            side_effects="none",
         )
-        self.vm_id = computer.id
-        deadline = time.monotonic() + self._startup_timeout
-        while computer.status != "running":
-            if computer.status not in {"creating", "starting", "restoring", "pending"}:
-                raise CelestoError(f"Computer '{self.vm_id}' is {computer.status}; call delete().")
-            self._wait(deadline, "start")
-            computer = self._get()
+
+    def start(self) -> None:
+        started = time.monotonic()
+        client = self._client.get_httpx_client()
+        original_timeout = client.timeout
+        try:
+            computer = self._create(client, started)
+            self.vm_id = computer.id
+            deadline = started + self._startup_timeout
+            while computer.status != "running":
+                if computer.status not in {"creating", "starting", "restoring", "pending"}:
+                    raise CelestoError(
+                        f"Computer '{self.vm_id}' is {computer.status}; call delete()."
+                    )
+                self._wait(deadline, "start")
+                computer = self._get()
+        finally:
+            client.timeout = original_timeout
 
     def stop(self) -> None:
         if self.vm_id is None:

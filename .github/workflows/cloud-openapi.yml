@@ -29,7 +29,7 @@ permissions:
 jobs:
   drift:
     name: Cloud client drift and contracts
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

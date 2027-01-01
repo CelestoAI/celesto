@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: celesto-standard
     permissions:
       id-token: write
     steps:

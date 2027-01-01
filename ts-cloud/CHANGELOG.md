@@ -1,5 +1,15 @@
 # Cloud TypeScript SDK changelog
 
+## Unreleased
+
+## 0.1.9
+
+- `Computer.create()` now retries when no host has room for the requested size (HTTP 503 `capacity_unavailable`). The retry window defaults to 30 seconds. Use `capacityRetryTimeoutMs` to shorten or extend it, or set it to `0` to disable retries. Retries reuse the same request and idempotency key, respect `Retry-After`, and share the configured `timeoutMs`. Pass an `AbortSignal` as `signal` to cancel.
+
+## 0.1.8
+
+- Read prepaid credit, hourly rates and automatic top-up settings with `Billing.balance()`, `Billing.rates()` and `Billing.autoTopup()`.
+
 ## 0.1.7
 
 - Moved the Cloud TypeScript SDK into the Celesto repository. The npm package

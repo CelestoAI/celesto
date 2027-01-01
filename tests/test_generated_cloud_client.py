@@ -2,10 +2,19 @@
 
 from importlib import import_module
 from pkgutil import walk_packages
+from typing import Any
+
+import httpx
+import pytest
 
 import _celesto_cloud_api
 from _celesto_cloud_api import AuthenticatedClient
+from _celesto_cloud_api.api.billing import (
+    get_ci_usage_v1_billing_usage_ci_get,
+    get_usage_spend_v1_billing_usage_spend_get,
+)
 from _celesto_cloud_api.models.computer_response import ComputerResponse
+from _celesto_cloud_api.models.usage_range_error_response import UsageRangeErrorResponse
 
 
 def test_every_generated_module_imports() -> None:
@@ -45,3 +54,46 @@ def test_computer_response_round_trips_required_fields() -> None:
 
     assert computer.id == "cmp-test"
     assert computer.to_dict() == payload
+
+
+# Both 422 bodies the backend's exception handlers send for a usage range
+# (CelestoAI/backend fix/usage-range-422-schema): a refused range, and a date
+# the request could not read.
+USAGE_REFUSALS = [
+    {"detail": "to must not be before from", "status_code": 422},
+    {"detail": "Date range is limited to 92 days", "status_code": 422},
+    {
+        "detail": "Validation error",
+        "errors": [
+            {
+                "type": "date_from_datetime_parsing",
+                "loc": ["query", "from"],
+                "msg": "Input should be a valid date",
+                "input": "2026-02-30",
+            }
+        ],
+        "status_code": 422,
+    },
+]
+
+
+@pytest.mark.parametrize("body", USAGE_REFUSALS)
+@pytest.mark.parametrize(
+    "endpoint",
+    [get_ci_usage_v1_billing_usage_ci_get, get_usage_spend_v1_billing_usage_spend_get],
+)
+def test_usage_refusals_parse_as_the_declared_422(endpoint: Any, body: dict[str, Any]) -> None:
+    client = AuthenticatedClient(base_url="https://api.example.test", token="test-token")
+    client.set_httpx_client(
+        httpx.Client(
+            base_url="https://api.example.test",
+            transport=httpx.MockTransport(lambda request: httpx.Response(422, json=body)),
+        )
+    )
+
+    response = endpoint.sync_detailed(client=client)
+
+    assert response.status_code == 422
+    assert isinstance(response.parsed, UsageRangeErrorResponse)
+    assert response.parsed.detail == body["detail"]
+    assert response.parsed.to_dict() == body

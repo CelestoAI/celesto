@@ -8,6 +8,7 @@ import {
   MISSING_CREDENTIALS_MESSAGE,
   resolveCelestoApiKey,
   resolveClientConfig,
+  resolvePublicBaseUrl,
 } from "../src/core/auth";
 import { CelestoError } from "../src/core/errors";
 
@@ -106,6 +107,12 @@ test("reads the CLI's actual saved login format and keeps the key on its saved o
   const config = await resolveClientConfig({ baseUrl: undefined }, options);
   assert.equal(config.token, "fixture-key");
   assert.equal(config.baseUrl, "https://saved.example.test");
+  assert.equal(await resolvePublicBaseUrl({}, options), config.baseUrl);
+  assert.equal(await resolvePublicBaseUrl({ baseUrl: "https://explicit.test" }, options), "https://explicit.test");
+  assert.equal(await resolvePublicBaseUrl({ apiKey: "explicit-key" }, options), undefined);
+  assert.equal(await resolvePublicBaseUrl({}, {
+    ...options, env: { CELESTO_API_KEY: "environment-key" },
+  }), undefined);
   await assert.rejects(
     resolveClientConfig({ baseUrl: "https://other.example.test" }, options),
     /different API URL/i,

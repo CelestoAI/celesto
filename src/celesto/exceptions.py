@@ -298,15 +298,18 @@ class OperationTimeoutError(CelestoError):
         timeout_seconds: float,
         *,
         recovery_command: str | None = None,
+        recovery_hint: str = "",
     ) -> None:
         details = {"operation": operation, "timeout_seconds": timeout_seconds}
         if recovery_command is None:
             message = f"Operation '{operation}' timed out after {timeout_seconds}s"
         else:
             message = (
-                f"{operation} timed out after {timeout_seconds}s; retry with "
-                f"'{recovery_command}' to allow a brief pause."
+                f"{operation} timed out after {timeout_seconds}s. Retry with '{recovery_command}'"
             )
+            if recovery_hint:
+                message += f" {recovery_hint}"
+            message += "."
             details["recovery_command"] = recovery_command
         super().__init__(message, details)
         self.operation = operation
